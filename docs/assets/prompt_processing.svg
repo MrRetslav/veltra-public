@@ -216,7 +216,7 @@ L 147.834147 290.16
 L 147.834147 147.494385 
 L 115.999858 147.494385 
 z
-" clip-path="url(#p3272f22f83)" style="fill: #f47230"/>
+" clip-path="url(#p3272f22f83)" style="fill: #f47230; fill-opacity: 0.42; stroke-dasharray: 3.3,2.2; stroke-dashoffset: 0; stroke: #f47230; stroke-width: 1.1; stroke-linejoin: miter"/>
    </g>
    <g id="patch_7">
     <path d="M 328.228452 290.16 
@@ -224,7 +224,7 @@ L 360.062741 290.16
 L 360.062741 117.874286 
 L 328.228452 117.874286 
 z
-" clip-path="url(#p3272f22f83)" style="fill: #f47230"/>
+" clip-path="url(#p3272f22f83)" style="fill: #f47230; fill-opacity: 0.42; stroke-dasharray: 3.3,2.2; stroke-dashoffset: 0; stroke: #f47230; stroke-width: 1.1; stroke-linejoin: miter"/>
    </g>
    <g id="patch_8">
     <path d="M 540.457045 290.16 
@@ -232,7 +232,7 @@ L 572.291334 290.16
 L 572.291334 139.07032 
 L 540.457045 139.07032 
 z
-" clip-path="url(#p3272f22f83)" style="fill: #f47230"/>
+" clip-path="url(#p3272f22f83)" style="fill: #f47230; fill-opacity: 0.42; stroke-dasharray: 3.3,2.2; stroke-dashoffset: 0; stroke: #f47230; stroke-width: 1.1; stroke-linejoin: miter"/>
    </g>
    <g id="patch_9">
     <path d="M 151.654262 290.16 
@@ -370,7 +370,7 @@ L 709.2 290.16
    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; fill: #555555" transform="translate(10.8 384.063427)">Model files differ: llama.cpp and ik_llama.cpp ran a GGUF with higher-precision attention; Veltra ran its own file (same expert weights, mostly 3-bit</text>
    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; fill: #555555" transform="translate(10.8 395.432642)">q/o attention, int8 output head and embeddings). Part of the speed difference comes from the file.</text>
    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; fill: #555555" transform="translate(10.8 406.565451)">The GGUF engines answered more of the 160 tasks correctly: 148 (llama.cpp) and 148 (ik_llama.cpp) against 145 (Veltra default) and 140 (--pareto-max).</text>
-   <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; fill: #555555" transform="translate(10.8 417.934666)">--pareto-max changes answers.</text>
+   <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; fill: #555555" transform="translate(10.8 417.934666)">--pareto-max is a beta research preview, off by default; it changes answers.</text>
   </g>
   <g id="text_29">
    <text style="font-weight: 700; font-size: 14px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #191919" x="10.8" y="19.277812" transform="rotate(-0 10.8 19.277812)">Prompt processing speed</text>
@@ -385,7 +385,7 @@ L 24.66 63.898594
 L 24.66 57.598594 
 L 13.86 57.598594 
 z
-" style="fill: #257de0; stroke: #257de0; stroke-linejoin: miter"/>
+" style="fill: #257de0"/>
    </g>
    <g id="text_31">
     <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #191919" x="31.86" y="63.898594" transform="rotate(-0 31.86 63.898594)">Veltra default</text>
@@ -396,43 +396,43 @@ L 116.028281 63.898594
 L 116.028281 57.598594 
 L 105.228281 57.598594 
 z
-" style="fill: #f47230; stroke: #f47230; stroke-linejoin: miter"/>
+" style="fill: #f47230; fill-opacity: 0.42; stroke-dasharray: 3.3,2.2; stroke-dashoffset: 0; stroke: #f47230; stroke-width: 1.1; stroke-linejoin: miter"/>
    </g>
    <g id="text_32">
-    <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #191919" x="123.228281" y="63.898594" transform="rotate(-0 123.228281 63.898594)">Veltra --pareto-max (changes answers)</text>
+    <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #191919" x="123.228281" y="63.898594" transform="rotate(-0 123.228281 63.898594)">Veltra --pareto-max (beta): changes answers</text>
    </g>
    <g id="patch_22">
-    <path d="M 311.495625 63.898594 
-L 322.295625 63.898594 
-L 322.295625 57.598594 
-L 311.495625 57.598594 
+    <path d="M 337.682812 63.898594 
+L 348.482812 63.898594 
+L 348.482812 57.598594 
+L 337.682812 57.598594 
 z
-" style="fill: #00b894; stroke: #00b894; stroke-linejoin: miter"/>
+" style="fill: #00b894"/>
    </g>
    <g id="text_33">
-    <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #191919" x="329.495625" y="63.898594" transform="rotate(-0 329.495625 63.898594)">llama.cpp</text>
+    <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #191919" x="355.682812" y="63.898594" transform="rotate(-0 355.682812 63.898594)">llama.cpp</text>
    </g>
    <g id="patch_23">
-    <path d="M 386.129531 63.898594 
-L 396.929531 63.898594 
-L 396.929531 57.598594 
-L 386.129531 57.598594 
+    <path d="M 412.316719 63.898594 
+L 423.116719 63.898594 
+L 423.116719 57.598594 
+L 412.316719 57.598594 
 z
-" style="fill: #f2a600; stroke: #f2a600; stroke-linejoin: miter"/>
+" style="fill: #f2a600"/>
    </g>
    <g id="text_34">
-    <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #191919" x="404.129531" y="63.898594" transform="rotate(-0 404.129531 63.898594)">ik_llama.cpp</text>
+    <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #191919" x="430.316719" y="63.898594" transform="rotate(-0 430.316719 63.898594)">ik_llama.cpp</text>
    </g>
    <g id="patch_24">
-    <path d="M 472.975313 63.898594 
-L 483.775313 63.898594 
-L 483.775313 57.598594 
-L 472.975313 57.598594 
+    <path d="M 499.1625 63.898594 
+L 509.9625 63.898594 
+L 509.9625 57.598594 
+L 499.1625 57.598594 
 z
-" style="fill: #ee7fac; stroke: #ee7fac; stroke-linejoin: miter"/>
+" style="fill: #ee7fac"/>
    </g>
    <g id="text_35">
-    <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #191919" x="490.975313" y="63.898594" transform="rotate(-0 490.975313 63.898594)">ik_llama.cpp -rtr</text>
+    <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #191919" x="517.1625" y="63.898594" transform="rotate(-0 517.1625 63.898594)">ik_llama.cpp -rtr</text>
    </g>
   </g>
  </g>

@@ -186,7 +186,7 @@ L 163.716217 262.430769
 L 163.716217 179.94291 
 L 121.231902 179.94291 
 z
-" clip-path="url(#p5d409fca59)" style="fill: #f47230"/>
+" clip-path="url(#p5d409fca59)" style="fill: #f47230; fill-opacity: 0.42; stroke-dasharray: 3.3,2.2; stroke-dashoffset: 0; stroke: #f47230; stroke-width: 1.1; stroke-linejoin: miter"/>
    </g>
    <g id="patch_7">
     <path d="M 236.054376 262.430769 
@@ -194,7 +194,7 @@ L 278.538691 262.430769
 L 278.538691 168.320354 
 L 236.054376 168.320354 
 z
-" clip-path="url(#p5d409fca59)" style="fill: #f47230"/>
+" clip-path="url(#p5d409fca59)" style="fill: #f47230; fill-opacity: 0.42; stroke-dasharray: 3.3,2.2; stroke-dashoffset: 0; stroke: #f47230; stroke-width: 1.1; stroke-linejoin: miter"/>
    </g>
    <g id="patch_8">
     <path d="M 350.87685 262.430769 
@@ -202,7 +202,7 @@ L 393.361165 262.430769
 L 393.361165 126.995712 
 L 350.87685 126.995712 
 z
-" clip-path="url(#p5d409fca59)" style="fill: #f47230"/>
+" clip-path="url(#p5d409fca59)" style="fill: #f47230; fill-opacity: 0.42; stroke-dasharray: 3.3,2.2; stroke-dashoffset: 0; stroke: #f47230; stroke-width: 1.1; stroke-linejoin: miter"/>
    </g>
    <g id="line2d_16">
     <path d="M 59.4 262.430769 
@@ -374,7 +374,7 @@ L 534.57214 262.430769
 L 534.57214 207.22363 
 L 492.087824 207.22363 
 z
-" clip-path="url(#pf8ef60d4fe)" style="fill: #f47230"/>
+" clip-path="url(#pf8ef60d4fe)" style="fill: #f47230; fill-opacity: 0.42; stroke-dasharray: 3.3,2.2; stroke-dashoffset: 0; stroke: #f47230; stroke-width: 1.1; stroke-linejoin: miter"/>
    </g>
    <g id="patch_16">
     <path d="M 606.910298 262.430769 
@@ -382,7 +382,7 @@ L 649.394614 262.430769
 L 649.394614 204.317992 
 L 606.910298 204.317992 
 z
-" clip-path="url(#pf8ef60d4fe)" style="fill: #f47230"/>
+" clip-path="url(#pf8ef60d4fe)" style="fill: #f47230; fill-opacity: 0.42; stroke-dasharray: 3.3,2.2; stroke-dashoffset: 0; stroke: #f47230; stroke-width: 1.1; stroke-linejoin: miter"/>
    </g>
    <g id="patch_17">
     <path d="M 721.732772 262.430769 
@@ -390,7 +390,7 @@ L 764.217087 262.430769
 L 764.217087 193.341134 
 L 721.732772 193.341134 
 z
-" clip-path="url(#pf8ef60d4fe)" style="fill: #f47230"/>
+" clip-path="url(#pf8ef60d4fe)" style="fill: #f47230; fill-opacity: 0.42; stroke-dasharray: 3.3,2.2; stroke-dashoffset: 0; stroke: #f47230; stroke-width: 1.1; stroke-linejoin: miter"/>
    </g>
    <g id="line2d_32">
     <path d="M 430.255922 262.430769 
@@ -621,7 +621,7 @@ L 163.716217 475.458278
 L 163.716217 359.871635 
 L 121.231902 359.871635 
 z
-" clip-path="url(#p5172a0e1cc)" style="fill: #f47230"/>
+" clip-path="url(#p5172a0e1cc)" style="fill: #f47230; fill-opacity: 0.42; stroke-dasharray: 3.3,2.2; stroke-dashoffset: 0; stroke: #f47230; stroke-width: 1.1; stroke-linejoin: miter"/>
    </g>
    <g id="patch_25">
     <path d="M 236.054376 475.458278 
@@ -629,7 +629,7 @@ L 278.538691 475.458278
 L 278.538691 351.354724 
 L 236.054376 351.354724 
 z
-" clip-path="url(#p5172a0e1cc)" style="fill: #f47230"/>
+" clip-path="url(#p5172a0e1cc)" style="fill: #f47230; fill-opacity: 0.42; stroke-dasharray: 3.3,2.2; stroke-dashoffset: 0; stroke: #f47230; stroke-width: 1.1; stroke-linejoin: miter"/>
    </g>
    <g id="patch_26">
     <path d="M 350.87685 475.458278 
@@ -637,7 +637,7 @@ L 393.361165 475.458278
 L 393.361165 346.893485 
 L 350.87685 346.893485 
 z
-" clip-path="url(#p5172a0e1cc)" style="fill: #f47230"/>
+" clip-path="url(#p5172a0e1cc)" style="fill: #f47230; fill-opacity: 0.42; stroke-dasharray: 3.3,2.2; stroke-dashoffset: 0; stroke: #f47230; stroke-width: 1.1; stroke-linejoin: miter"/>
    </g>
    <g id="line2d_51">
     <path d="M 59.4 475.458278 
@@ -809,7 +809,7 @@ L 534.57214 475.458278
 L 534.57214 457.883701 
 L 492.087824 457.883701 
 z
-" clip-path="url(#pde97f25451)" style="fill: #f47230"/>
+" clip-path="url(#pde97f25451)" style="fill: #f47230; fill-opacity: 0.42; stroke-dasharray: 3.3,2.2; stroke-dashoffset: 0; stroke: #f47230; stroke-width: 1.1; stroke-linejoin: miter"/>
    </g>
    <g id="patch_34">
     <path d="M 606.910298 475.458278 
@@ -817,7 +817,7 @@ L 649.394614 475.458278
 L 649.394614 433.955238 
 L 606.910298 433.955238 
 z
-" clip-path="url(#pde97f25451)" style="fill: #f47230"/>
+" clip-path="url(#pde97f25451)" style="fill: #f47230; fill-opacity: 0.42; stroke-dasharray: 3.3,2.2; stroke-dashoffset: 0; stroke: #f47230; stroke-width: 1.1; stroke-linejoin: miter"/>
    </g>
    <g id="patch_35">
     <path d="M 721.732772 475.458278 
@@ -825,7 +825,7 @@ L 764.217087 475.458278
 L 764.217087 428.142109 
 L 721.732772 428.142109 
 z
-" clip-path="url(#pde97f25451)" style="fill: #f47230"/>
+" clip-path="url(#pde97f25451)" style="fill: #f47230; fill-opacity: 0.42; stroke-dasharray: 3.3,2.2; stroke-dashoffset: 0; stroke: #f47230; stroke-width: 1.1; stroke-linejoin: miter"/>
    </g>
    <g id="line2d_67">
     <path d="M 430.255922 475.458278 
@@ -902,7 +902,7 @@ L 780.12 483.84
    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; fill: #555555" transform="translate(11.88 574.969404)">Model files differ: llama.cpp and ik_llama.cpp ran a GGUF with higher-precision attention; Veltra ran its own file (same expert weights, mostly 3-bit q/o attention,</text>
    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; fill: #555555" transform="translate(11.88 586.338619)">int8 output head and embeddings). Part of the speed difference comes from the file.</text>
    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; fill: #555555" transform="translate(11.88 597.471427)">The GGUF engines answered more of the 160 tasks correctly: 148 (llama.cpp) and 148 (ik_llama.cpp) against 145 (Veltra default) and 140 (--pareto-max). --pareto-max</text>
-   <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; fill: #555555" transform="translate(11.88 608.840642)">changes answers.</text>
+   <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; fill: #555555" transform="translate(11.88 608.840642)">is a beta research preview, off by default; it changes answers.</text>
    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; fill: #555555" transform="translate(11.88 619.973451)">--pareto-max passes fewer tasks than the GGUF engines and the difference is statistically significant (exact sign test, p = 0.008 against llama.cpp, p = 0.02 against</text>
    <text style="font-size: 8.5px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; fill: #555555" transform="translate(11.88 631.106259)">ik_llama.cpp without -rtr; -rtr was not scored).</text>
   </g>
@@ -919,7 +919,7 @@ L 25.236 63.898594
 L 25.236 57.598594 
 L 14.436 57.598594 
 z
-" style="fill: #257de0; stroke: #257de0; stroke-linejoin: miter"/>
+" style="fill: #257de0"/>
    </g>
    <g id="text_64">
     <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #191919" x="32.436" y="63.898594" transform="rotate(-0 32.436 63.898594)">Veltra default</text>
@@ -930,10 +930,10 @@ L 116.604281 63.898594
 L 116.604281 57.598594 
 L 105.804281 57.598594 
 z
-" style="fill: #f47230; stroke: #f47230; stroke-linejoin: miter"/>
+" style="fill: #f47230; fill-opacity: 0.42; stroke-dasharray: 3.3,2.2; stroke-dashoffset: 0; stroke: #f47230; stroke-width: 1.1; stroke-linejoin: miter"/>
    </g>
    <g id="text_65">
-    <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #191919" x="123.804281" y="63.898594" transform="rotate(-0 123.804281 63.898594)">Veltra --pareto-max (changes answers)</text>
+    <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #191919" x="123.804281" y="63.898594" transform="rotate(-0 123.804281 63.898594)">Veltra --pareto-max (beta): changes answers</text>
    </g>
    <g id="line2d_71">
     <defs>
@@ -945,11 +945,11 @@ z
 " style="stroke: #191919; stroke-linejoin: miter"/>
     </defs>
     <g>
-     <use xlink:href="#mb7a433ebbd" x="317.471625" y="60.748594" style="fill: #191919; stroke: #191919; stroke-linejoin: miter"/>
+     <use xlink:href="#mb7a433ebbd" x="343.658812" y="60.748594" style="fill: #191919; stroke: #191919; stroke-linejoin: miter"/>
     </g>
    </g>
    <g id="text_66">
-    <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #191919" x="330.071625" y="63.898594" transform="rotate(-0 330.071625 63.898594)">default, same-session pair (value in brackets)</text>
+    <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #191919" x="356.258812" y="63.898594" transform="rotate(-0 356.258812 63.898594)">default, same-session pair (value in brackets)</text>
    </g>
   </g>
  </g>

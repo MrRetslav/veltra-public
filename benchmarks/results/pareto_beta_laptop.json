@@ -1,0 +1,85 @@
+{
+  "status": "BETA research data: a small A/B run on one laptop; not part of the headline measurements",
+  "date": "2026-11-27",
+  "hardware": "Windows 11 laptop, Intel Core i7-1185G7, 16 GB RAM, CPU only",
+  "model": "Qwen3-1.7B (a dense model: it has no experts to skip)",
+  "build": "a local Windows development build of the engine, not the 0.1.0 release packages",
+  "method": "headless server, greedy, thinking off, 128 new tokens, a warm-up request after each start; two rounds in ABBA order (standard, pareto, pareto, standard); one request per mode, prompt length and round; both modes got the same prompt within a round; the only difference between the two settings was --pareto-max. Machine load and power state were not controlled.",
+  "not_included": "the answer texts and the one-off driver script are not published; an earlier attempt with another driver stopped on a connection timeout and is not used",
+  "failed_requests_retried": 0,
+  "metric": "decode: tokens per second as reported by the server; prompt processing: prompt tokens / prefill seconds",
+  "contexts": {
+    "ctx0": {
+      "prompt_tokens": 67,
+      "standard": {
+        "decode_tok_s_by_round": [
+          8.79,
+          7.68
+        ],
+        "pp_tok_s_by_round": [
+          42.5,
+          89.8
+        ]
+      },
+      "pareto_max": {
+        "decode_tok_s_by_round": [
+          20.23,
+          18.58
+        ],
+        "pp_tok_s_by_round": [
+          93.2,
+          84.9
+        ]
+      },
+      "identical_answers_between_modes": "2 of 2"
+    },
+    "ctx500": {
+      "prompt_tokens": 532,
+      "standard": {
+        "decode_tok_s_by_round": [
+          9.07,
+          7.07
+        ],
+        "pp_tok_s_by_round": [
+          33.1,
+          32.7
+        ]
+      },
+      "pareto_max": {
+        "decode_tok_s_by_round": [
+          7.94,
+          9.22
+        ],
+        "pp_tok_s_by_round": [
+          46.5,
+          36.0
+        ]
+      },
+      "identical_answers_between_modes": "2 of 2"
+    },
+    "ctx2000": {
+      "prompt_tokens": 2092,
+      "standard": {
+        "decode_tok_s_by_round": [
+          17.31,
+          15.16
+        ],
+        "pp_tok_s_by_round": [
+          33.8,
+          40.8
+        ]
+      },
+      "pareto_max": {
+        "decode_tok_s_by_round": [
+          17.72,
+          7.9
+        ],
+        "pp_tok_s_by_round": [
+          60.0,
+          32.4
+        ]
+      },
+      "identical_answers_between_modes": "2 of 2"
+    }
+  }
+}
