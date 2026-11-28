@@ -1,14 +1,25 @@
 # Veltra
 
-A CPU inference engine for quantised language models, written for Mixture-of-Experts models such as Qwen3-30B-A3B. Plain C++20, memory-mapped
-model files, hand-written AVX2 / AVX-512 / NEON kernels (only x86 was benchmarked), speculative decoding, an OpenAI-compatible HTTP server and a Windows desktop app
-(the app's interface is in Dutch).
+**A fast, zero-bloat C++20 inference engine built for Mixture-of-Experts models such as Qwen3-30B-A3B.** Memory-mapped `.vlt` weight files,
+hand-written AVX2 / AVX-512 / NEON kernels (only x86 was benchmarked), speculative decoding, an OpenAI-compatible HTTP server and a native
+Windows desktop app (the app's interface is in Dutch).
+<!-- TODO: update once v0.3-vulkan-en is merged -->
+The expert tensors reuse llama.cpp's K-quant formats; the kernels and the runtime that execute them are Veltra's own, with no external ML
+framework ([third-party notices](THIRD_PARTY_NOTICES.md)).
 
-Licence: Apache-2.0. Third-party material: [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). **No model weights are included**; see the
-[model card](MODEL_CARD.md).
+Licence: Apache-2.0. **No model weights are included**; see the [model card](MODEL_CARD.md).
 
-## Who builds Veltra
-Veltra is a collaboration between the companies Valtres and Retslav, and we work on it full-time.
+## Why Veltra
+Standard mode on Qwen3-30B-A3B, CPU only, 8 threads, one server; the engines run different model files
+([results](#measured-results), [limits](#limitations--methodology)).
+
+- **Faster than llama.cpp:** +15.0% to +45.2% decode and +46.9% to +63.8% prompt processing (63 to 2,088 prompt tokens). Against
+  ik_llama.cpp `-rtr`, decode at 2,088 tokens is roughly 12% faster (+11.6% in the same session, +12.7% across two sessions); at short prompts the
+  two are roughly equal.
+- **Smaller footprint:** 9.7 GiB peak RAM against 13.6 GiB (llama.cpp) and 12.2 GiB (ik_llama.cpp) in the speed run with default settings.
+  The server binary with its own libraries is 2.9 MB, against 26.4 MB and 57.6 MB.
+- **Open source by choice (Apache-2.0):** built by Valtres & Retslav and released openly with the raw benchmark logs, the reproduction scripts
+  and the experiments that failed, so that local AI infrastructure can stay fast, verifiable and community-owned.
 
 ## Status
 | part | status |
@@ -26,23 +37,8 @@ wherever it appears next to other settings.
 ## Measured results
 Qwen3-30B-A3B on an AMD Ryzen 9 3900 (Zen 2), CPU only, 8 threads, Ubuntu 24.04, 27 November 2026. llama.cpp is commit `c212d25`,
 ik_llama.cpp `ff9b96b0`, both built natively with GCC 13.3 and run on Unsloth's `UD-Q2_K_XL` GGUF; Veltra runs its own `.vlt` file. Speeds
-are medians; every prompt length was measured in two rounds of three repetitions per engine.
-
-> **Read this next to every speed number.**
-> - **llama.cpp and ik_llama.cpp answered more of the 160 test tasks correctly:** 148, against 145 for Veltra's default and 140 with
->   `--pareto-max`. For the default the gap cannot be told apart from chance (exact sign test p = 0.45 and 0.51). For `--pareto-max` it is
->   statistically significant (p = 0.008 against llama.cpp, p = 0.02 against ik_llama.cpp).
-> - **`--pareto-max` is a beta research preview and changes answers.** It is optional, off by default, and a speed-for-quality trade. See
->   [Pareto mode](#pareto-mode-beta-research-preview).
-> - **The model files differ.** The expert weights are the same; the GGUF keeps attention in higher precision, while Veltra's file mostly uses
->   3-bit `q`/`o` attention and an int8 output head and embedding. **Part of the speed difference comes from the file, not the kernels.**
-> - **One shared machine** that was running other work (load average about 8-14). Repeat it on yours before you rely on it.
-> - **Two sessions.** In the table and the bar charts, the Veltra and llama.cpp numbers come from one benchmark session and the ik_llama.cpp
->   numbers from a second one on the same machine, which had its own interleaved Veltra default run
->   ([same-session comparison](#improvement-in-percent)).
-> - **50 tok/s was not reached** with this 30B model.
-
-Speeds in tokens per second at prompts of 63 / 524 / 2088 tokens, 128 new tokens, greedy.
+are medians; every prompt length was measured in two rounds of three repetitions per engine. Speeds are in tokens per second at prompts of
+63 / 524 / 2088 tokens, 128 new tokens, greedy.
 
 | engine | decode | prompt processing | 160-task score | peak RAM |
 |---|---|---|---|---|
@@ -52,7 +48,13 @@ Speeds in tokens per second at prompts of 63 / 524 / 2088 tokens, 128 new tokens
 | ik_llama.cpp | 18.8 / 17.7 / 15.4 | 87 / 96 / 83 | **148 (92.5%)** | 12.2 GiB |
 | ik_llama.cpp `-rtr` | 19.1 / 18.2 / 15.4 | 93 / 97 / 82 | not run | 12.2 GiB |
 
-![Decode speed at three prompt lengths for five engine settings](docs/assets/decode_speed.png)
+Veltra runs its own `.vlt` file and scored 145 of 160 tasks against 148 for llama.cpp and ik_llama.cpp
+([Limitations & Methodology](#limitations--methodology)).
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/decode_speed_dark.png">
+  <img alt="Decode speed at three prompt lengths for five engine settings" src="docs/assets/decode_speed.png">
+</picture>
 
 ### Improvement in percent
 `(Veltra / other engine - 1) x 100`, computed from the raw measurements by `benchmarks/make_charts.py`; all values, including those against
@@ -67,21 +69,30 @@ prompt tokens.
 | `--pareto-max` (beta) vs llama.cpp (changes answers) | +51.1% / +58.3% / +83.9% | +85.5% / +91.8% / +95.1% |
 | `--pareto-max` (beta) vs ik_llama.cpp `-rtr` (changes answers, two sessions) | +34.2% / +36.0% / +42.8% | +13.0% / +30.7% / +35.0% |
 
-![Speed difference in percent against llama.cpp and ik_llama.cpp -rtr](docs/assets/improvement_percent.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/improvement_percent_dark.png">
+  <img alt="Speed difference in percent against llama.cpp and ik_llama.cpp -rtr" src="docs/assets/improvement_percent.png">
+</picture>
 
 **In words.**
 - Against ik_llama.cpp `-rtr`, the default mode is **roughly equal at short prompts** (a few percent, which is within run-to-run noise) and
   ahead at 2,088 tokens (decode about +12 to +13%, prompt processing about +6 to +7%). ik_llama.cpp without `-rtr` was marginally faster than
   `-rtr` at that length: against it the default is +12.4% decode and +5.6% prompt processing.
 - The default mode was faster than llama.cpp at all three prompt lengths, in both decode and prompt processing, and used less memory.
-- `--pareto-max` (beta) decoded 27-33% faster than the default **on this server**, and it scored 5 tasks below the default and 8 below the
-  GGUF engines. Other machines gave [different results](#pareto-mode-beta-research-preview).
+- `--pareto-max` (beta) decoded 27-33% faster than the default **on this server**, at a
+  [quality cost; other machines gave different results](#pareto-mode-beta-research-preview).
 
 ### Prompt processing
-![Prompt processing speed at three prompt lengths](docs/assets/prompt_processing.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/prompt_processing_dark.png">
+  <img alt="Prompt processing speed at three prompt lengths" src="docs/assets/prompt_processing.png">
+</picture>
 
 ### Quality next to speed
-![Decode speed next to the score on 160 tasks](docs/assets/quality_vs_speed.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/quality_vs_speed_dark.png">
+  <img alt="Decode speed next to the score on 160 tasks" src="docs/assets/quality_vs_speed.png">
+</picture>
 
 | score by category (of 40) | math | Python code | JSON / tool calls | long prompts |
 |---|---|---|---|---|
@@ -105,10 +116,32 @@ against 92.9% of positions). Treat differences of a few tasks with caution; the 
 Over the 160 tasks llama.cpp and ik_llama.cpp grew because llama-server keeps a prompt cache in memory by default (limit 8 GiB);
 `--cache-ram 0` turns it off, which was not measured here.
 
-![Peak memory, binary size and model file size](docs/assets/memory_and_footprint.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/memory_and_footprint_dark.png">
+  <img alt="Peak memory, binary size and model file size" src="docs/assets/memory_and_footprint.png">
+</picture>
 
 Raw runs, including every model answer: `benchmarks/results/raw/`. Summaries: `benchmarks/results/battle_3way.json` and
 `benchmarks/results/pareto_sweep.json`.
+
+## Limitations & Methodology
+- **Quality:** llama.cpp and ik_llama.cpp passed 148 of the 160 tasks, Veltra 145 by default and 140 with `--pareto-max` (beta). For the default
+  the gap cannot be told apart from chance (exact sign test p = 0.45 and 0.51). For `--pareto-max` it is statistically significant (p = 0.008
+  against llama.cpp, p = 0.02 against ik_llama.cpp).
+- **The model files differ, and part of the speed difference comes from the file, not the kernels.** Veltra takes the expert weights over from the
+  GGUF. The rest differs: the GGUF keeps attention in 4 to 6 bits (Q4_K, Q5_K, Q6_K), the output head in 6 bits and the embedding in 4 bits;
+  Veltra's file has 3-bit `q` and (in 42 of 48 layers) `o`, 4-bit for the other attention matrices, and an 8-bit embedding and head. Veltra
+  therefore reads less attention data per token. The GGUF's higher-precision attention is a likely reason for its higher score (not isolated by
+  a test).
+- **One shared machine** that was running other work (load average about 8-14). No second or idle machine was measured; repeat it on yours
+  before you rely on it.
+- **Two sessions.** In the table and the bar charts, the Veltra and llama.cpp numbers come from one benchmark session and the ik_llama.cpp
+  numbers from a second one on the same machine, which had its own interleaved Veltra default run
+  ([same-session comparison](#improvement-in-percent)).
+- **The 160-task set is small.** It compares settings; it is not a general intelligence benchmark.
+- **Not exactly reproducible yet.** The measured model file is not published and there is no one-command rebuild of it; the summaries and
+  charts can be rebuilt from the committed raw files (see the [model card](MODEL_CARD.md)).
+- GPU (CUDA) code exists but was not part of these measurements.
 
 ## Pareto mode: BETA research preview
 > **BETA — research preview; gains depend on hardware and model.** `--pareto-max` is optional, **off by default** and still being
@@ -117,7 +150,10 @@ Raw runs, including every model answer: `benchmarks/results/raw/`. Summaries: `b
 It is a preset of four flags that do less work per token or per pass: `--moe-k 6 --screen-head 2 --prefill-chunk 512 --lookup-n 8` (flags
 you give yourself win). What each one does is described under [What the engine does](#what-the-engine-does).
 
-![BETA research preview of --pareto-max: speed on the test server next to the 160-task quality cost, and the decode change on other hardware and models, drawn hazy; shaded ranges span measured values only](docs/assets/pareto_beta.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/pareto_beta_dark.png">
+  <img alt="BETA research preview of --pareto-max: speed on the test server next to the 160-task quality cost, and the decode change on other hardware and models, drawn hazy; shaded ranges span measured values only" src="docs/assets/pareto_beta.png">
+</picture>
 
 ### Speed gain and quality cost together
 Qwen3-30B-A3B on the test server described under [Measured results](#measured-results). Decode tok/s at 63 / 524 / 2088 prompt tokens.
@@ -157,21 +193,6 @@ not comparable with each other.
 - **Not measured:** an MoE model with `--pareto-max` on any other machine than the test server, any ARM machine, and an idle machine.
 - Measure standard mode against `--pareto-max` on your own hardware and model, and check the answers, before you rely on it.
 
-## What it does not do
-- It does not reach 50 tok/s with a 30B MoE model on a desktop-class CPU. On the machine above every token reads about 1.2 GB of weights and
-  the memory delivers about 33 GB/s.
-- It does not score higher than llama.cpp or ik_llama.cpp on the 160 tasks.
-- The comparison uses **different model files**. Veltra takes the expert weights over from the GGUF. The rest differs: the GGUF keeps
-  attention in 4 to 6 bits (Q4_K, Q5_K, Q6_K), the output head in 6 bits and the embedding in 4 bits; Veltra's file has 3-bit `q` and (in 42 of
-  48 layers) `o`, 4-bit for the other attention matrices, and an 8-bit embedding and head. Veltra therefore reads less attention data per
-  token. The GGUF's higher-precision attention is a likely reason for its higher score (not isolated by a test).
-- One machine, which also had other work running. No second machine and no idle machine was measured.
-- `--pareto-max` (beta) trades quality for speed, and its speed gain is not something to count on with other hardware or models.
-- The 160-task set is small. It compares settings; it is not a general intelligence benchmark.
-- The exact model file that was measured is not published, and there is no one-command rebuild of it yet, so the Veltra numbers cannot be
-  reproduced exactly (see the [model card](MODEL_CARD.md)).
-- GPU (CUDA) code exists but was not part of these measurements.
-
 ## What the engine does
 Only techniques that are in this source tree. Where a speed or quality effect was measured separately it is given; the others show up only
 in the combined results above.
@@ -202,20 +223,24 @@ in the combined results above.
   each other, not with the full head), and the 2-bit version decoded 4.8% / 5.1% / 5.6% faster at the three prompt lengths, with no clear
   gain in prompt processing.
 
-  ![Time in the output head and decode speed with and without screening](docs/assets/output_head.png)
-
-- **`--moe-k N`:** run only the N most probable of the 8 routed experts. **It changes the output.** Measured on 900 held-out positions against
-  all 8 experts:
-
-  | experts | KL divergence | same most likely token | 160-task score |
-  |---|---|---|---|
-  | 8 (default) | 0 (reference) | reference | 145 |
-  | `--moe-k 7` | 0.0132 | 95.67% | not run |
-  | `--moe-k 6` | 0.0350 | 92.89% | 139 |
-  | `--moe-k 5` | 0.0849 | 88.89% | 146 |
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/output_head_dark.png">
+    <img alt="Time in the output head and decode speed with and without screening" src="docs/assets/output_head.png">
+  </picture>
 
 - **`--prefill-chunk N`:** the prompt is processed in larger batches (default 64 tokens). Floating-point results can differ with the batch
   size, so tokens can differ after a while. Its effect was not benchmarked on its own in the published data.
+- **`--moe-k N`:** run only the N most probable of the 8 routed experts. **It changes the output**; see the table below.
+
+#### `--moe-k N` measured
+900 held-out positions, compared with all 8 experts.
+
+| experts | KL divergence | same most likely token | 160-task score |
+|---|---|---|---|
+| 8 (default) | 0 (reference) | reference | 145 |
+| `--moe-k 7` | 0.0132 | 95.67% | not run |
+| `--moe-k 6` | 0.0350 | 92.89% | 139 |
+| `--moe-k 5` | 0.0849 | 88.89% | 146 |
 
 ## What did not work
 Tried on this model and dropped, most of them against a rule written down before the run. Numbers and conditions:
@@ -309,7 +334,24 @@ The first command gives the same medians and peak RAM as the committed `benchmar
 The Pareto beta chart also reads two recorded measurements that `reproduce.sh` does not produce (`pareto_beta_laptop.json` and
 `gpu_offload_experimental.json`); without them `make_charts.py` skips that chart.
 
+## Roadmap
+Directions we are working on, without dates. **None of this is part of the current release**, and none of the numbers above include it.
+
+- **Vulkan GPU acceleration.** The goal is real GPU compute and VRAM tiering on Windows and Linux, so that AMD cards (such as the RX 7900 XT)
+  and NVIDIA cards can accelerate `.vlt` inference without heavy vendor SDKs. Where it stands: an early Windows offload in development has been
+  tested only on an Intel integrated GPU, where it was slower than the CPU. It has not been run on AMD or NVIDIA hardware, and VRAM tiering is
+  not built.
+- **Memory tiering and MoE models of about 120B.** The idea (working name `Strata`) is to combine hot experts in VRAM, system RAM and NVMe
+  streaming, to run larger sparse MoE models locally within a tight memory budget. This is at the research stage: no model of that size has
+  been run with Veltra.
+- **Multi-token execution and agentic workflows.** Wider multi-token verification and MTP paths, and reliable tool calling for local coding and
+  agent harnesses. Quality has to be shown along with speed: in our test, `--mtp` combined with `--moe-k 6` on Qwen3.6
+  [lost quality](#speed-gain-and-quality-cost-together).
+
 ## Research notes
+50 tok/s with this 30B model was an internal target for a desktop DDR4 machine. It was not reached: memory bandwidth caps decoding, and
+standard mode reads about 1.4 GB of weights per token (about 1.24 GB with the screened output head, the starting figure in the research log).
+
 What was tried to make it faster, including everything that failed: [docs/LBT50_LOG.md](docs/LBT50_LOG.md),
 [docs/LBT50_MATH.md](docs/LBT50_MATH.md), [docs/VELTRA_APEX_V2_SPEC.md](docs/VELTRA_APEX_V2_SPEC.md).
 

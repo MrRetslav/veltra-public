@@ -5,6 +5,8 @@ files (<results>/raw/ik2/speed/, skipped when a run of your own has none). It al
 paired p-value shown in the charts. Everything about --pareto-max (BETA) is drawn translucent. The pareto_beta chart also needs
 pareto_beta_laptop.json and gpu_offload_experimental.json and is skipped without them.
 
+Every chart is written twice on a transparent background: <name>.png/.svg for light pages and <name>_dark.png/.svg for dark pages.
+
   python3 benchmarks/make_charts.py --results benchmarks/results --out docs/assets
 """
 import argparse
@@ -12,6 +14,8 @@ import json
 import math
 import os
 import statistics
+import subprocess
+import sys
 import textwrap
 
 import matplotlib
@@ -19,15 +23,22 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import matplotlib.ticker  # noqa: E402
 import matplotlib.transforms  # noqa: E402
+from matplotlib.path import Path  # noqa: E402
 from matplotlib.colors import to_rgba  # noqa: E402
-from matplotlib.patches import FancyBboxPatch, Patch, Rectangle  # noqa: E402
+from matplotlib.patches import FancyBboxPatch, Patch, PathPatch, Rectangle  # noqa: E402
 from matplotlib.lines import Line2D  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--results", required=True)
 ap.add_argument("--out", required=True)
+ap.add_argument("--theme", choices=("both", "light", "dark"), default="both")
 a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
+if a.theme == "both":   # one process per theme keeps the drawing code free of theme switching
+    for theme in ("light", "dark"):
+        subprocess.run([sys.executable, os.path.abspath(__file__), "--results", a.results, "--out", a.out, "--theme", theme], check=True)
+    sys.exit(0)
+DARK = a.theme == "dark"
 
 
 def load(*parts):
@@ -48,8 +59,14 @@ HW = battle["hardware"]
 ORDER = ["veltra", "veltra-pm", "llamacpp", "ikllama", "ikllama-rtr"]
 NAME = {"veltra": "Veltra default", "veltra-pm": "Veltra --pareto-max (beta)", "llamacpp": "llama.cpp", "ikllama": "ik_llama.cpp",
         "ikllama-rtr": "ik_llama.cpp -rtr"}
-COLOR = {"veltra": "#257de0", "veltra-pm": "#f47230", "llamacpp": "#00b894", "ikllama": "#f2a600", "ikllama-rtr": "#ee7fac"}
-INK, INK2, GRID, AXIS = "#191919", "#555555", "#e7e7e7", "#9a9a9a"
+# categorical slots of a palette validated for colour-vision deficiency, stepped separately for light and dark pages; every bar carries its value
+SLOTS = ("#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b") if DARK else ("#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac")
+COLOR = dict(zip(ORDER, SLOTS))
+INK, INK2 = ("#f0f3f6", "#9da7b3") if DARK else ("#16181d", "#5b6270")
+GRID = to_rgba(INK2, 0.18)
+AXIS = to_rgba(INK2, 0.45)
+SURFACE = "#0d1117" if DARK else "#ffffff"   # only for rings around markers and behind labels; the background itself is transparent
+BADGE_INK = "#ffb38a" if DARK else "#8a3405"
 CTX = ["ctx0", "ctx500", "ctx2000"]
 BETA = "veltra-pm"   # research preview: drawn translucent with a dashed outline in every chart
 BETA_LABEL = "BETA \u2014 research preview; gains depend on hardware and model"
@@ -61,12 +78,12 @@ def bar_style(i):
     return {"facecolor": COLOR[i], "linewidth": 0}
 
 
-# an opaque white surface keeps every chart readable on GitHub's light and dark themes
-plt.rcParams.update({"font.size": 10, "text.color": INK, "axes.labelcolor": INK2, "xtick.color": INK2, "ytick.color": INK2,
-                     "axes.edgecolor": AXIS, "axes.spines.top": False, "axes.spines.right": False, "axes.axisbelow": True,
-                     "grid.color": GRID, "grid.linewidth": 0.8, "figure.facecolor": "white", "axes.facecolor": "white",
-                     "savefig.facecolor": "white", "svg.fonttype": "none", "svg.hashsalt": "veltra"})
-
+# transparent background; text is drawn as outlines so that it looks the same everywhere
+plt.rcParams.update({"font.family": ["Segoe UI", "DejaVu Sans"], "font.size": 10.5, "text.color": INK, "axes.labelcolor": INK2,
+                     "xtick.color": INK2, "ytick.color": INK2, "axes.edgecolor": AXIS, "axes.linewidth": 0.9, "axes.spines.top": False,
+                     "axes.spines.right": False, "axes.spines.left": False, "axes.axisbelow": True, "grid.color": GRID, "grid.linewidth": 0.8,
+                     "figure.facecolor": "none", "axes.facecolor": "none", "savefig.facecolor": "none", "savefig.transparent": True,
+                     "legend.labelcolor": INK, "hatch.linewidth": 0.8, "svg.fonttype": "path", "svg.hashsalt": "veltra"})
 speed_ids = [i for i in ORDER if E.get(i) and E[i].get("speed")]
 quality = {i: E[i]["quality"] for i in ORDER if E.get(i) and E[i].get("quality")}
 
@@ -130,33 +147,83 @@ def score_note():
                                                                  s["veltra-pm"]))
 
 
+def foot_lines():
+    """Two short lines under every speed chart: what was measured, and what has to be read next to it. The details are in the README."""
+    q = {i: quality[i]["passed"] for i in quality}
+    lines = ["Qwen3-30B-A3B  \u00b7  %s, CPU only, 8 threads  \u00b7  the engines run different model files" % HW.split(" (")[0]]
+    if all(i in q for i in ("veltra", "veltra-pm", "llamacpp", "ikllama")):
+        lines.append("Tasks passed of %d: Veltra %d, llama.cpp %d, ik_llama.cpp %d  \u00b7  --pareto-max (beta) %d, changes answers"
+                     % (quality["veltra"]["total"], q["veltra"], q["llamacpp"], q["ikllama"], q["veltra-pm"]))
+    return lines
+
+
 def caption(fig, notes, width=150):
-    """Wraps the notes below the plot; returns the height in inches that they need."""
+    """Writes the footnote below the plot; returns the height in inches that it needs."""
     lines = []
     for n in notes:
         if n:
             lines += textwrap.wrap(n, width)
-    fig.text(0.015, 0.012, "\n".join(lines), ha="left", va="bottom", fontsize=8.5, color=INK2, linespacing=1.45)
-    return 0.155 * len(lines) + 0.18
+    h = fig.get_size_inches()[1]
+    fig.text(0.015, 0.1 / h, "\n".join(lines), ha="left", va="bottom", fontsize=8.6, color=INK2, linespacing=1.6)
+    return 0.165 * len(lines) + 0.14
 
 
 def frame(fig, title, subtitle, notes, left=0.07, right=0.985, legend=None, ncol=5, width=150, **adjust):
     w, h = fig.get_size_inches()
     cap = caption(fig, notes, width)
-    fig.text(0.015, 1 - 0.12 / h, title, ha="left", va="top", fontsize=14, fontweight="bold", color=INK)
-    fig.text(0.015, 1 - 0.45 / h, subtitle, ha="left", va="top", fontsize=10, color=INK2)
-    top = 1.05
+    fig.text(0.015, 1 - 0.10 / h, title, ha="left", va="top", fontsize=18, fontweight="bold", color=INK)
+    fig.text(0.015, 1 - 0.52 / h, subtitle, ha="left", va="top", fontsize=10.5, color=INK2)
+    top = 1.15
     if legend:
-        fig.legend(handles=legend, loc="upper left", bbox_to_anchor=(0.008, 1 - 0.68 / h), ncol=ncol, frameon=False, fontsize=9,
-                   handlelength=1.2, columnspacing=1.4)
-        top = 1.35
-    fig.subplots_adjust(left=left, right=right, top=1 - top / h, bottom=(cap + 0.45) / h, **adjust)
+        fig.legend(handles=legend, loc="upper left", bbox_to_anchor=(0.008, 1 - 0.80 / h), ncol=ncol, frameon=False, fontsize=9.5,
+                   handlelength=1.0, handleheight=1.0, columnspacing=1.6)
+        top = 1.55
+    fig.subplots_adjust(left=left, right=right, top=1 - top / h, bottom=(cap + 0.5) / h, **adjust)
+
+
+def tag(artists, direction):
+    """Marks bars whose far end gets rounded when the figure is saved: "up" for columns, "right" for horizontal bars."""
+    for r in artists:
+        r.set_gid(direction)
+
+
+def round_bars(fig):
+    """Replaces the tagged rectangles by shapes with two rounded corners at the data end; the baseline end stays square."""
+    fig.canvas.draw()
+    radius = 5.0 * fig.dpi / 100.0
+    for ax in fig.axes:
+        for r in [x for x in ax.patches if isinstance(x, Rectangle) and x.get_gid() in ("up", "right")]:
+            x, y, w, h = r.get_x(), r.get_y(), r.get_width(), r.get_height()
+            if w == 0 or h == 0:
+                continue
+            (x0, y0), (x1, y1) = ax.transData.transform([(x, y), (x + w, y + h)])
+            lo_x, hi_x, lo_y, hi_y = min(x0, x1), max(x0, x1), min(y0, y1), max(y0, y1)
+            q = min(radius, (hi_x - lo_x) / 2, (hi_y - lo_y) / 2)
+            if r.get_gid() == "up" and h > 0:
+                v = [(lo_x, lo_y), (lo_x, hi_y - q), (lo_x, hi_y), (lo_x + q, hi_y), (hi_x - q, hi_y), (hi_x, hi_y), (hi_x, hi_y - q),
+                     (hi_x, lo_y), (lo_x, lo_y)]
+            elif r.get_gid() == "up":   # a negative column: round the bottom
+                v = [(lo_x, hi_y), (lo_x, lo_y + q), (lo_x, lo_y), (lo_x + q, lo_y), (hi_x - q, lo_y), (hi_x, lo_y), (hi_x, lo_y + q),
+                     (hi_x, hi_y), (lo_x, hi_y)]
+            else:
+                v = [(lo_x, hi_y), (hi_x - q, hi_y), (hi_x, hi_y), (hi_x, hi_y - q), (hi_x, lo_y + q), (hi_x, lo_y), (hi_x - q, lo_y),
+                     (lo_x, lo_y), (lo_x, hi_y)]
+            codes = [Path.MOVETO, Path.LINETO, Path.CURVE3, Path.CURVE3, Path.LINETO, Path.CURVE3, Path.CURVE3, Path.LINETO,
+                     Path.CLOSEPOLY]
+            shape = PathPatch(Path(ax.transData.inverted().transform(v), codes), transform=ax.transData, facecolor=r.get_facecolor(),
+                              edgecolor=r.get_edgecolor(), linewidth=r.get_linewidth(), linestyle=r.get_linestyle(), hatch=r.get_hatch(),
+                              zorder=r.get_zorder())
+            r.remove()
+            ax.add_patch(shape)
 
 
 def save(fig, name):
+    round_bars(fig)
+    if DARK:
+        name += "_dark"
     for ext in ("png", "svg"):
         meta = {"Date": None} if ext == "svg" else {"Software": None}
-        fig.savefig(os.path.join(a.out, "%s.%s" % (name, ext)), dpi=170, metadata=meta)
+        fig.savefig(os.path.join(a.out, "%s.%s" % (name, ext)), dpi=200, metadata=meta)
     plt.close(fig)
     print("wrote", name)
 
@@ -171,14 +238,14 @@ def grouped_bars(ax, ids, value, spread=None):
     for n, i in enumerate(ids):
         for j, c in enumerate(CTX):
             x, v = j - 0.42 + w * (n + 0.5), value(i, c)
-            ax.bar(x, v, w - 0.018, **bar_style(i))
+            tag(ax.bar(x, v, w - 0.026, **bar_style(i)), "up")
             hi = v
             if spread:
                 lo, hi = spread(i, c)
-                ax.errorbar(x, v, yerr=[[v - lo], [hi - v]], fmt="none", ecolor=INK, elinewidth=0.9, capsize=2.5, capthick=0.9)
+                ax.errorbar(x, v, yerr=[[v - lo], [hi - v]], fmt="none", ecolor=to_rgba(INK, 0.5), elinewidth=0.9, capsize=2, capthick=0.9)
             top = max(top, hi)
-            ax.annotate("%.1f" % v if v < 40 else "%.0f" % v, (x, hi), textcoords="offset points", xytext=(0, 2), ha="center",
-                        va="bottom", fontsize=8.5, color=INK)
+            ax.annotate("%.1f" % v if v < 40 else "%.0f" % v, (x, hi), textcoords="offset points", xytext=(0, 3), ha="center",
+                        va="bottom", fontsize=9.5, color=INK, fontweight="bold" if i.startswith("veltra") else "normal")
     ax.set_xticks(range(len(CTX)))
     ax.set_xticklabels(ctx_labels())
     ax.tick_params(axis="x", length=0)
@@ -187,22 +254,24 @@ def grouped_bars(ax, ids, value, spread=None):
 
 
 # 1) decode speed
-fig, ax = plt.subplots(figsize=(10, 6.0))
+cross = "llama.cpp and ik_llama.cpp come from two sessions on the same machine." if SAME else ""
+fig, ax = plt.subplots(figsize=(10, 5.4))
 grouped_bars(ax, speed_ids, decode, spread=lambda i, c: (min(E[i]["speed"][c]["decode_all"]), max(E[i]["speed"][c]["decode_all"])))
-ax.set_ylabel("tokens per second")
-cross = ("The Veltra and llama.cpp bars come from one benchmark session, the two ik_llama.cpp bars from a second one on the same machine; "
-         "see the percentage chart for the same-session comparison." if SAME else "")
-frame(fig, "Decode speed: Qwen3-30B-A3B on CPU", "Tokens per second at three prompt lengths; higher is better. Whiskers: slowest and fastest repetition.",
-      [RUN_NOTE, cross, FILE_NOTE, score_note()], legend=engine_legend(speed_ids))
+ax.set_yticklabels([])
+ax.grid(False)
+ax.tick_params(axis="y", length=0)
+frame(fig, "Decode speed", "Tokens per second, higher is better. Medians; thin lines show the slowest and fastest repetition.", foot_lines(),
+      left=0.02, legend=engine_legend(speed_ids), ncol=3)
 save(fig, "decode_speed")
 
 # 2) prompt processing
-fig, ax = plt.subplots(figsize=(10, 5.9))
+fig, ax = plt.subplots(figsize=(10, 5.4))
 grouped_bars(ax, speed_ids, pp)
-ax.set_ylabel("tokens per second")
-frame(fig, "Prompt processing speed", "Tokens of prompt read per second; higher is better. Median of the per-round medians (two rounds).",
-      [RUN_NOTE, cross, FILE_NOTE, score_note()],
-      legend=engine_legend(speed_ids))
+ax.set_yticklabels([])
+ax.grid(False)
+ax.tick_params(axis="y", length=0)
+frame(fig, "Prompt processing", "Prompt tokens read per second, higher is better. Medians.", foot_lines(), left=0.02,
+      legend=engine_legend(speed_ids), ncol=3)
 save(fig, "prompt_processing")
 
 # 3) improvement in percent
@@ -229,64 +298,51 @@ with open(os.path.join(a.results, "improvements.json"), "w", encoding="utf-8", n
 
 cols = [b for b in ("llamacpp", "ikllama-rtr") if b in speed_ids]
 if cols and modes:
-    fig, axes = plt.subplots(2, len(cols), figsize=(11, 8.9), sharey="row", squeeze=False)
-    for r, (key, rowname) in enumerate((("decode_pct", "decode"), ("pp_pct", "prompt processing"))):
+    fig, axes = plt.subplots(2, len(cols), figsize=(10, 7.6), sharey="row", squeeze=False)
+    for r, (key, rowname) in enumerate((("decode_pct", "Decode"), ("pp_pct", "Prompt processing"))):
         vals = [improvements["published_medians"]["%s_vs_%s" % (m, b)][key][c] for m in modes for b in cols for c in CTX]
-        if SAME:
-            vals += list(improvements["same_session_default"]["veltra_vs_ikllama-rtr"][key].values())
         for k, b in enumerate(cols):
             ax = axes[r][k]
             for n, m in enumerate(modes):
                 for j, c in enumerate(CTX):
                     v = improvements["published_medians"]["%s_vs_%s" % (m, b)][key][c]
                     x = j + (-0.2 if n == 0 else 0.2)
-                    ax.bar(x, v, 0.37, **bar_style(m))
-                    y_text = max(v, 0)
-                    if SAME and m == "veltra" and b == "ikllama-rtr":
-                        s = improvements["same_session_default"]["veltra_vs_ikllama-rtr"][key][c]
-                        ax.plot([x], [s], marker="D", markersize=6.5, color=INK, markeredgecolor="white", markeredgewidth=1.2, zorder=5)
-                        y_text = max(y_text, s)
-                        ax.annotate("(%+.1f)" % s, (x, y_text), textcoords="offset points", xytext=(0, 15), ha="center", va="bottom",
-                                    fontsize=8.5, color=INK2)
-                    ax.annotate("%+.1f%%" % v, (x, y_text), textcoords="offset points", xytext=(0, 4), ha="center", va="bottom",
-                                fontsize=9, color=INK)
-            ax.axhline(0, color=INK, linewidth=0.9)
-            ax.set_ylim(min(0.0, min(vals) - 4.0 if min(vals) < 0 else 0.0), max(vals) * 1.22)
+                    tag(ax.bar(x, v, 0.37, **bar_style(m)), "up")
+                    ax.annotate(("%+.1f%%" % v if m == "veltra" else "%+.0f%%" % v).replace("-", "\u2212"), (x, max(v, 0)),
+                                textcoords="offset points", xytext=(0, 4), ha="center", va="bottom", fontsize=12 if m == "veltra" else 10,
+                                color=INK if m == "veltra" else INK2, fontweight="bold" if m == "veltra" else "normal")
+            ax.axhline(0, color=AXIS, linewidth=1.0)
+            ax.set_ylim(min(0.0, min(vals) - 4.0 if min(vals) < 0 else 0.0), max(vals) * 1.2)
             ax.set_xticks(range(len(CTX)))
             ax.set_xticklabels(ctx_labels(), fontsize=9)
-            ax.tick_params(axis="x", length=0)
-            ax.grid(axis="y")
-            ax.set_title("%s: Veltra vs %s" % (rowname.capitalize(), NAME[b]), fontsize=10.5, color=INK, loc="left")
-            if k == 0:
-                ax.set_ylabel("difference in percent")
-    leg = engine_legend(modes)
+            ax.tick_params(axis="both", length=0)
+            ax.set_yticklabels([])
+            ax.spines["bottom"].set_visible(False)
+            ax.set_title("%s  vs %s" % (rowname, NAME[b]), fontsize=11.5, color=INK, loc="left", fontweight="bold", pad=8)
+    leg = [Patch(label="Veltra standard", **bar_style("veltra"))]
+    if "veltra-pm" in modes:
+        leg.append(Patch(label="--pareto-max (beta, changes answers)", **bar_style("veltra-pm")))
+    snote = ""
     if SAME:
-        leg.append(Line2D([], [], marker="D", linestyle="", color=INK, markersize=6.5, label="default, same-session pair (value in brackets)"))
-    pnote = ""
-    if all(k in improvements["paired_sign_tests"] for k in ("veltra-pm_vs_llamacpp", "veltra-pm_vs_ikllama")):
-        t = improvements["paired_sign_tests"]
-        pnote = ("--pareto-max passes fewer tasks than the GGUF engines and the difference is statistically significant (exact sign test, "
-                 "p = %s against llama.cpp, p = %s against ik_llama.cpp without -rtr; -rtr was not scored)."
-                 % (fmt_p(t["veltra-pm_vs_llamacpp"]["p"]), fmt_p(t["veltra-pm_vs_ikllama"]["p"])))
-    xnote = ("Against -rtr the bars compare medians from two different sessions on the same shared machine. For the default mode the diamonds "
-             "use the Veltra run that was interleaved with -rtr; --pareto-max has no same-session -rtr run. Differences of a few percent are "
-             "within run-to-run noise." if SAME else "Differences of a few percent can be run-to-run noise.")
-    frame(fig, "Speed difference in percent", "(Veltra / other engine - 1) x 100, from the median speeds. 0% = equal; below 0 = Veltra slower.",
-          [RUN_NOTE, xnote, FILE_NOTE, score_note(), pnote], left=0.075, legend=leg, ncol=3, width=165, hspace=0.34, wspace=0.06)
+        s = improvements["same_session_default"]["veltra_vs_ikllama-rtr"]
+        snote = ("Standard vs -rtr in one session: decode %s, prompt %s."
+                 % tuple(" / ".join("%+.1f%%" % s[key][c] for c in CTX).replace("-", "\u2212") for key in ("decode_pct", "pp_pct")))
+    frame(fig, "How much faster is Veltra?", "Median speed compared with the other engine. 0% = equal, higher = Veltra faster.",
+          foot_lines() + [snote], left=0.02, legend=leg, ncol=2, hspace=0.42, wspace=0.07)
     save(fig, "improvement_percent")
 
 # 4) quality right next to speed
 qids = [i for i in speed_ids]
 if quality:
-    fig, (a1, a2) = plt.subplots(1, 2, figsize=(11, 5.4), sharey=True)
+    fig, (a1, a2) = plt.subplots(1, 2, figsize=(10, 4.6), sharey=True)
     ys = range(len(qids))
     for y, i in zip(ys, qids):
         v = decode(i, "ctx500")
-        a1.barh(y, v, 0.64, **bar_style(i))
+        tag(a1.barh(y, v, 0.62, **bar_style(i)), "right")
         a1.text(v, y, "  %.1f" % v, va="center", fontsize=9.5)
         q = quality.get(i)
         if q:
-            a2.barh(y, q["passed"], 0.64, **bar_style(i))
+            tag(a2.barh(y, q["passed"], 0.62, **bar_style(i)), "right")
             a2.text(q["passed"], y, "  %d (%.1f%%)" % (q["passed"], q["pct"]), va="center", fontsize=9.5)
         else:
             a2.text(2, y, "quality not run", va="center", fontsize=9, color=INK2, style="italic")
@@ -299,37 +355,30 @@ if quality:
     a2.set_xticks(range(0, total + 1, 40))
     for ax, title, unit in ((a1, "Speed", "decode tokens per second, %s" % ctx_labels()[1]),
                             (a2, "Quality", "tasks answered correctly, out of %d" % total)):
-        ax.set_title(title, fontsize=11.5, loc="left", fontweight="bold")
-        ax.set_xlabel(unit)
-        ax.grid(axis="x")
-        ax.tick_params(axis="y", length=0)
-    t = improvements["paired_sign_tests"]
-    stats = ""
-    if len([k for k in t if k.endswith(("llamacpp", "ikllama"))]) == 4:
-        stats = ("Exact sign test on the same tasks: default against llama.cpp p = %s, against ik_llama.cpp p = %s (not distinguishable from "
-                 "chance). --pareto-max against llama.cpp p = %s, against ik_llama.cpp p = %s (significant). Single comparisons, not corrected."
-                 % (fmt_p(t["veltra_vs_llamacpp"]["p"]), fmt_p(t["veltra_vs_ikllama"]["p"]), fmt_p(t["veltra-pm_vs_llamacpp"]["p"]),
-                    fmt_p(t["veltra-pm_vs_ikllama"]["p"])))
-    frame(fig, "Read speed and quality together", "--pareto-max (beta, off by default) does less work per token: faster in this run, and it changes answers.",
-          [RUN_NOTE, "Quality: the public 160-task set in benchmarks/eval_public/, greedy, thinking off. A small set that compares settings, not a "
-           "general intelligence benchmark.", stats, FILE_NOTE], left=0.185, width=165, wspace=0.08)
+        ax.set_title(title, fontsize=12, loc="left", fontweight="bold")
+        ax.set_xlabel(unit, fontsize=9)
+        ax.set_xticklabels([])
+        ax.spines["bottom"].set_visible(False)
+        ax.tick_params(axis="both", length=0)
+    frame(fig, "Speed and quality together", "--pareto-max (beta, off by default) is faster in this run, and it changes answers.", foot_lines()[:1]
+          + ["A small public set of 160 tasks: it compares settings, it is not a general intelligence benchmark."], left=0.22, wspace=0.08)
     save(fig, "quality_vs_speed")
 
 # 5) memory and footprint
 mem = [i for i in ORDER if E.get(i) and E[i].get("peak_rss_gb") and E[i].get("file_bytes")]
 if mem:
-    fig, (a1, a2, a3) = plt.subplots(1, 3, figsize=(11.5, 5.7), gridspec_kw={"width_ratios": [1.5, 1, 1]})
+    fig, (a1, a2, a3) = plt.subplots(1, 3, figsize=(10, 4.9), gridspec_kw={"width_ratios": [1.5, 1, 1]})
     for y, i in enumerate(mem):
         v, long_run = E[i]["peak_rss_gb"], E[i].get("eval_peak_rss_gb")
-        a1.barh(y - 0.19, v, 0.36, **bar_style(i))
+        tag(a1.barh(y - 0.19, v, 0.35, **bar_style(i)), "right")
         a1.text(v, y - 0.19, " %.1f" % v, va="center", fontsize=9)
         if long_run:
-            a1.barh(y + 0.19, long_run, 0.36, color="white", edgecolor=COLOR[i], hatch="////", linewidth=1.0)
+            tag(a1.barh(y + 0.19, long_run, 0.35, color="none", edgecolor=COLOR[i], hatch="////", linewidth=1.0), "right")
             a1.text(long_run, y + 0.19, " %.1f" % long_run, va="center", fontsize=9)
         else:
             a1.text(0.3, y + 0.19, "160-task run not done", va="center", fontsize=8, color=INK2, style="italic")
         for ax, val, f in ((a2, (E[i].get("binary_bytes") or 0) / 1e6, " %.1f"), (a3, E[i]["file_bytes"] / 1e9, " %.2f")):
-            ax.barh(y, val, 0.62, **bar_style(i))
+            tag(ax.barh(y, val, 0.6, **bar_style(i)), "right")
             ax.text(val, y, f % val, va="center", fontsize=9)
     for ax, title, unit, key in ((a1, "Peak RAM", "GiB (lower is better)",
                                   lambda i: max(E[i]["peak_rss_gb"], E[i].get("eval_peak_rss_gb") or 0)),
@@ -340,17 +389,16 @@ if mem:
         ax.set_yticklabels([NAME[i] for i in mem] if ax is a1 else [], fontsize=9.5, color=INK)
         ax.set_ylim(len(mem) - 0.45, -0.55)
         ax.set_xlim(0, max(key(i) for i in mem) * 1.2)
-        ax.set_title(title, fontsize=10.5, loc="left", fontweight="bold")
-        ax.set_xlabel(unit, fontsize=9)
-        ax.grid(axis="x")
-        ax.tick_params(axis="y", length=0)
-    leg = [Patch(facecolor="#777777", label="RAM: solid = peak during the speed run (same short requests for every engine)"),
-           Patch(facecolor="white", edgecolor="#777777", hatch="////", label="RAM: hatched = peak during the 160-task run")]
-    frame(fig, "Memory and size", "Peak resident memory of the server process (includes the mapped model pages), program size and model file.",
-          [RUN_NOTE.split(". %d repetitions" % reps)[0] + ".",
-           "In the 160-task run llama.cpp and ik_llama.cpp grew because llama-server keeps a prompt cache in memory by default (limit 8 GiB); "
-           "--cache-ram 0 turns it off and was not measured. The -rtr rows use the same binary and file as ik_llama.cpp.", FILE_NOTE],
-          left=0.175, legend=leg, ncol=2, width=175, wspace=0.1)
+        ax.set_title(title, fontsize=11, loc="left", fontweight="bold")
+        ax.set_xlabel(unit, fontsize=8.5)
+        ax.set_xticklabels([])
+        ax.spines["bottom"].set_visible(False)
+        ax.tick_params(axis="both", length=0)
+    leg = [Patch(facecolor=INK2, label="RAM, solid: speed run"), Patch(facecolor="none", edgecolor=INK2, hatch="////",
+                                                                      label="RAM, hatched: 160-task run")]
+    frame(fig, "Memory and size", "Smaller is better.", foot_lines()[:1]
+          + ["In the 160-task run llama-server keeps a prompt cache in memory by default (up to 8 GiB); without it was not measured."],
+          left=0.19, legend=leg, ncol=2, wspace=0.1)
     save(fig, "memory_and_footprint")
 
 # 6) one technique, measured on its own: screening the output head
@@ -358,13 +406,13 @@ feas = load("apex_feasibility.json")
 if feas and feas.get("C_lm_head"):
     cfg = feas["C_lm_head"]["configs"]
     keys = [("unscreened", "full int8 head"), ("screen4", "4-bit screen, then exact"), ("screen2", "2-bit screen, then exact")]
-    shade = ["#9a9a9a", "#84b9f3", "#257de0"]
+    shade = [to_rgba(INK2, 0.55), to_rgba(SLOTS[0], 0.5), SLOTS[0]]
     fig, (a1, a2) = plt.subplots(1, 2, figsize=(10, 3.9), sharey=True)
     for y, ((k, label), col) in enumerate(zip(keys, shade)):
-        a1.barh(y, cfg[k]["head_ms_per_token"], 0.62, color=col)
+        tag(a1.barh(y, cfg[k]["head_ms_per_token"], 0.6, color=col), "right")
         a1.text(cfg[k]["head_ms_per_token"], y, "  %.2f ms (%.1f%% of the token)" % (cfg[k]["head_ms_per_token"], cfg[k]["head_share_pct"]),
                 va="center", fontsize=9)
-        a2.barh(y, cfg[k]["decode_tok_s"], 0.62, color=col)
+        tag(a2.barh(y, cfg[k]["decode_tok_s"], 0.6, color=col), "right")
         a2.text(cfg[k]["decode_tok_s"], y, "  %.2f" % cfg[k]["decode_tok_s"], va="center", fontsize=9)
     a1.set_yticks(range(len(keys)))
     a1.set_yticklabels([label for _, label in keys], color=INK)
@@ -373,28 +421,21 @@ if feas and feas.get("C_lm_head"):
     a2.set_xlim(0, max(cfg[k]["decode_tok_s"] for k, _ in keys) * 1.17)
     for ax, title, unit in ((a1, "Time in the output head", "milliseconds per token (lower is better)"),
                             (a2, "Decode speed", "tokens per second (higher is better)")):
-        ax.set_title(title, fontsize=10.5, loc="left", fontweight="bold")
-        ax.set_xlabel(unit, fontsize=9)
-        ax.grid(axis="x")
-        ax.tick_params(axis="y", length=0)
-    frame(fig, "Screened output head", "All experts, only the output-head setting changes. A separate probe: do not compare with the other charts.",
-          ["Qwen3-30B-A3B, AMD Ryzen 9 3900, CPU only, 8 threads, shared machine (load %.1f), median of %d repetitions of %d tokens. Source: "
-           "benchmarks/results/apex_feasibility.json." % (feas["C_lm_head"]["load"], feas["C_lm_head"]["reps"],
-                                                          cfg["unscreened"]["generated_tokens"]),
-           "Screening uses a probabilistic error margin: there is no proof that it picks the same token as the full head for every input."],
-          left=0.2, wspace=0.08, width=150)
+        ax.set_title(title, fontsize=11, loc="left", fontweight="bold")
+        ax.set_xlabel(unit, fontsize=8.8)
+        ax.set_xticklabels([])
+        ax.spines["bottom"].set_visible(False)
+        ax.tick_params(axis="both", length=0)
+    frame(fig, "Screened output head", "A separate probe with all experts: do not compare with the other charts.",
+          ["Qwen3-30B-A3B  \u00b7  Ryzen 9 3900, CPU, 8 threads, shared machine  \u00b7  median of %d runs" % feas["C_lm_head"]["reps"],
+           "Screening uses a probabilistic margin: no proof that it always picks the same token as the full head."],
+          left=0.2, wspace=0.08)
     save(fig, "output_head")
 
 # 7) Pareto mode (BETA): the speed gain, its quality cost, and what was measured on other hardware and models
 lap = load("pareto_beta_laptop.json")
 gpu = load("gpu_offload_experimental.json")
 sweep = load("pareto_sweep.json")
-
-
-def mix(c, t):
-    """Colour c blended towards white (t = 0 keeps c)."""
-    r, g, b = to_rgba(c)[:3]
-    return (r + (1 - r) * t, g + (1 - g) * t, b + (1 - b) * t)
 
 
 def hazy_bar(ax, left, bottom, width, height, grow):
@@ -456,7 +497,7 @@ def pareto_beta_chart(std_rounds, pm_rounds, raw_std, raw_pm):
     same_n, same_of = sum(int(x) for x, _ in same_answers), sum(int(y) for _, y in same_answers)
     lap_singles = [v for row in laptop_rows for v in row[1]]
 
-    W, H = 11.0, 13.85
+    W, H = 11.0, 12.75
     fig = plt.figure(figsize=(W, H))
 
     def axes_in(left, top, width, height):
@@ -468,8 +509,8 @@ def pareto_beta_chart(std_rounds, pm_rounds, raw_std, raw_pm):
         return fig.text(x / W, 1 - y / H, s, **kw)
 
     text_in(0.17, 0.14, "Pareto mode (--pareto-max): speed gain and quality cost", fontsize=15, fontweight="bold", color=INK)
-    text_in(0.27, 0.60, BETA_LABEL, fontsize=11.5, fontweight="bold", color="#8a3405",
-            bbox={"boxstyle": "round,pad=0.5", "facecolor": mix(COLOR[BETA], 0.86), "edgecolor": COLOR[BETA], "linestyle": (0, (3, 2)),
+    text_in(0.27, 0.60, BETA_LABEL, fontsize=11.5, fontweight="bold", color=BADGE_INK,
+            bbox={"boxstyle": "round,pad=0.5", "facecolor": to_rgba(COLOR[BETA], 0.16), "edgecolor": COLOR[BETA], "linestyle": (0, (3, 2)),
                   "linewidth": 1.3})
     text_in(0.17, 1.00, "Optional and off by default. Standard mode (solid) is the working default; Pareto (hazy) is still research.",
             fontsize=10, color=INK2)
@@ -477,7 +518,7 @@ def pareto_beta_chart(std_rounds, pm_rounds, raw_std, raw_pm):
            Patch(facecolor=to_rgba(COLOR[BETA], 0.28), edgecolor=COLOR[BETA], hatch="///", linestyle=(0, (3, 2)),
                  label="Veltra --pareto-max (beta, changes answers)"),
            Patch(color=COLOR["llamacpp"], label="llama.cpp"),
-           Line2D([], [], marker="o", linestyle="", markerfacecolor="white", markeredgecolor=INK, markersize=4.5,
+           Line2D([], [], marker="o", linestyle="", markerfacecolor=SURFACE, markeredgecolor=INK, markersize=4.5,
                   label="one repetition")]
     fig.legend(handles=leg, loc="upper left", bbox_to_anchor=(0.012, 1 - 1.24 / H), ncol=4, frameon=False, fontsize=9, handlelength=1.4,
                columnspacing=1.6)
@@ -495,10 +536,10 @@ def pareto_beta_chart(std_rounds, pm_rounds, raw_std, raw_pm):
             if i == BETA:
                 hazy_bar(ax, left, 0, wid, v, (0.012, 0))
             else:
-                ax.add_patch(Rectangle((left, 0), wid, v, facecolor=COLOR[i], linewidth=0, zorder=2))
+                ax.add_patch(Rectangle((left, 0), wid, v, facecolor=COLOR[i], linewidth=0, zorder=2, gid="up"))
             reps_i = E[i]["speed"][c]["decode_all"]
             ax.plot([left + wid * (0.2 + 0.6 * k / max(1, len(reps_i) - 1)) for k in range(len(reps_i))], reps_i, linestyle="",
-                    marker="o", markersize=3.2, markerfacecolor="white", markeredgecolor=INK, markeredgewidth=0.7, zorder=4)
+                    marker="o", markersize=3.2, markerfacecolor=SURFACE, markeredgecolor=INK, markeredgewidth=0.7, zorder=4)
             top = max(reps_i + [v])
             top_value = max(top_value, top)
             ax.annotate("%.1f" % v, (left + wid / 2, top), textcoords="offset points", xytext=(0, 4), ha="center", va="bottom",
@@ -529,7 +570,7 @@ def pareto_beta_chart(std_rounds, pm_rounds, raw_std, raw_pm):
         if style == BETA:
             hazy_bar(q, 0, y, passed, 0.62, (0, 0.045))
         else:
-            q.add_patch(Rectangle((0, y), passed, 0.62, facecolor=COLOR[style], linewidth=0))
+            q.add_patch(Rectangle((0, y), passed, 0.62, facecolor=COLOR[style], linewidth=0, gid="right"))
         q.text(passed + 3, y + 0.31, "%d%s" % (passed, extra), fontsize=9.5, va="center", color=INK,
                fontweight="bold" if style == BETA else "normal")
 
@@ -557,7 +598,7 @@ def pareto_beta_chart(std_rounds, pm_rounds, raw_std, raw_pm):
     key = [Patch(facecolor=to_rgba(COLOR[BETA], 0.07), edgecolor=to_rgba(COLOR[BETA], 0.45), hatch="\\\\\\",
                  label="hatched column: range of all single results, %s to %s" % (signed(lo), signed(hi))),
            Patch(facecolor=to_rgba(COLOR[BETA], 0.38), linewidth=0, label="glow: between the 2 rounds"),
-           Line2D([], [], marker="o", linestyle="", markerfacecolor="white", markeredgecolor=INK, markersize=6.4, label="one round"),
+           Line2D([], [], marker="o", linestyle="", markerfacecolor=SURFACE, markeredgecolor=INK, markersize=6.4, label="one round"),
            Line2D([], [], marker="D", linestyle="", color=INK, markersize=5.6, label="reported value")]
     fig.legend(handles=key, loc="upper left", bbox_to_anchor=(0.012, 1 - 6.47 / H), ncol=4, frameon=False, fontsize=8.8,
                handlelength=1.5, columnspacing=1.4)
@@ -594,7 +635,7 @@ def pareto_beta_chart(std_rounds, pm_rounds, raw_std, raw_pm):
            fontweight="bold")
     for head_y, header, rs in pos:
         r.text(to_x(0.17), head_y, header, transform=row_tf, fontsize=9.3, fontweight="bold", color=INK, ha="left", va="center",
-               zorder=6, bbox={"facecolor": "white", "edgecolor": "none", "pad": 1.5})
+               zorder=6, bbox={"facecolor": SURFACE, "edgecolor": "none", "pad": 1.5, "alpha": 0.9})
         for row_y, (label, singles, reported, s_tok, p_tok) in rs:
             r.text(to_x(1.34), row_y, label, transform=row_tf, fontsize=9, color=INK2, ha="right", va="center")
             if len(singles) > 1:
@@ -604,25 +645,19 @@ def pareto_beta_chart(std_rounds, pm_rounds, raw_std, raw_pm):
                     r.add_patch(FancyBboxPatch((first - 0.45 * k, row_y - half), last - first + 0.9 * k, 2 * half,
                                                boxstyle="round,pad=0,rounding_size=0.12", facecolor=to_rgba(COLOR[BETA], 0.10),
                                                linewidth=0, mutation_aspect=0.1, zorder=2))
-                r.plot(singles, [row_y] * len(singles), linestyle="", marker="o", markersize=6.6, markerfacecolor="white",
+                r.plot(singles, [row_y] * len(singles), linestyle="", marker="o", markersize=6.6, markerfacecolor=SURFACE,
                        markeredgecolor=INK, markeredgewidth=0.9, zorder=4)
-            r.plot([reported], [row_y], linestyle="", marker="D", markersize=5.4, color=INK, markeredgecolor="white",
+            r.plot([reported], [row_y], linestyle="", marker="D", markersize=5.4, color=INK, markeredgecolor=SURFACE,
                    markeredgewidth=0.7, zorder=5)
             r.text(to_x(col_gain), row_y, signed(reported), transform=row_tf, fontsize=9.3, color=INK, ha="left", va="center")
             r.text(to_x(col_tok), row_y, "%.1f → %.1f" % (s_tok, p_tok), transform=row_tf, fontsize=9.3, color=INK2, ha="left",
                    va="center")
 
     notes = [
-        "Reported value: test server = ratio of the medians over 6 repetitions; i7 laptop = ratio of the means of 2 rounds; external "
-        "tester = its single run (spread unknown).",
-        "The i7 laptop is too noisy for a gain estimate: with the same setting and prompt length its two rounds differed by up to %.1fx, "
-        "and single rounds ranged from %s to %s. Pareto gave the same answer text as standard in %d of %d pairs there. It ran a Windows "
-        "development build, not a release package." % (swing, signed(min(lap_singles)), signed(max(lap_singles)), same_n, same_of),
-        "Qwen3-1.7B is a dense model: it has no experts to skip, so only other parts of the preset can have had an effect (not measured one "
-        "by one). Models, machines and methods differ between groups: compare each row only with its own baseline.",
-        "Test server: %s. %s" % (HW, FILE_NOTE),
-        "Sources in benchmarks/results/: battle_3way.json, pareto_sweep.json, pareto_beta_laptop.json, gpu_offload_experimental.json, raw/. "
-        "p values: exact sign test on the same tasks, single comparisons, not corrected.",
+        "The i7 laptop is too noisy for a gain estimate: its two rounds differed by up to %.1fx. Compare each row only with its own "
+        "baseline." % swing,
+        "Qwen3-1.7B is dense (no experts to skip) and was not scored on the tasks. Test server: %s; the engines run different model files."
+        % HW.split(" (")[0],
     ]
     caption(fig, notes, 172)
     save(fig, "pareto_beta")
