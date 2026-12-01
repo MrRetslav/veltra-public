@@ -29,10 +29,28 @@ Standard mode on Qwen3-30B-A3B, CPU only, 8 threads, one server; the engines run
 | **Pareto mode** (`--pareto-max`) | **BETA, research preview:** optional, off by default, changes answers; [gains depend on hardware and model](#pareto-mode-beta-research-preview) |
 | GPU offload | [experimental](#experimental-gpu-offload-not-part-of-this-release), not part of this release |
 
-**All charts:** [Pareto mode (beta)](#pareto-mode-beta-research-preview) · [decode speed](#measured-results) ·
+**All charts:** [APEX (upcoming)](#upcoming-apex) · [Pareto mode (beta)](#pareto-mode-beta-research-preview) · [decode speed](#measured-results) ·
 [difference in percent](#improvement-in-percent) · [prompt processing](#prompt-processing) · [quality next to speed](#quality-next-to-speed) ·
 [memory and size](#memory-and-size) · [screened output head](#what-the-engine-does). Pareto is drawn hazy (translucent, dashed outline)
 wherever it appears next to other settings.
+
+## Upcoming: APEX
+APEX is the next Veltra engine release: the CPU engine plus a new set of speed features for Mixture-of-Experts models. **It is not part of
+the current release**; the code is still in development and the numbers below are a preview.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/apex_preview_dark.png">
+  <img alt="Decode speed of llama.cpp, Veltra, Pareto mode and the upcoming APEX engine on Qwen3-30B-A3B" src="docs/assets/apex_preview.png">
+</picture>
+
+- **35.1 tok/s decode** on Qwen3-30B-A3B on the same 8-thread Ryzen 9 3900 as the results below: about 2.2x llama.cpp, 1.9x Veltra's default
+  mode and 1.4x Pareto mode.
+- How: EAGLE-3 speculative decoding with a screened draft output layer, the top 5 instead of 8 routed experts per token, and kernel and
+  scheduling work in the engine.
+- **APEX changes answers**, like Pareto mode. In an internal run it passed 148 of the 160 tasks.
+- The APEX value comes from a separate run (1 December 2026, 9 internal prompts with about 0, 500 and 2,000 tokens of context), so the
+  comparison with the table below is indicative. Full benchmarks and reproduction scripts will ship with the release. Chart script:
+  [benchmarks/make_apex_preview.py](benchmarks/make_apex_preview.py).
 
 ## Measured results
 Qwen3-30B-A3B on an AMD Ryzen 9 3900 (Zen 2), CPU only, 8 threads, Ubuntu 24.04, 27 November 2026. llama.cpp is commit `c212d25`,
