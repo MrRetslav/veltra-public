@@ -215,7 +215,7 @@ int main(int argc, char** argv) {
         std::string k = argv[i];
         if (k.rfind("--", 0) != 0) continue;
         if (k == "--bench-draft" || k == "--bench-batch" || k == "--help" || k == "--apex-tune" || k == "--apex-info") { a[k] = "1"; continue; }
-        if (k == "--int8-head" || k == "--exact-head" || k == "--screen-head" || k == "--apex" || k == "--apex-exact" || k == "--apex-dtc") {  // bare flag = on; optional 0/1 value
+        if (k == "--int8-head" || k == "--exact-head" || k == "--screen-head" || k == "--apex" || k == "--apex-exact" || k == "--apex-dtc" || k == "--pareto-max") {  // bare flag = on; optional 0/1 value
             if (i + 1 < argc && (std::string(argv[i + 1]) == "0" || std::string(argv[i + 1]) == "1" || (k == "--screen-head" && std::string(argv[i + 1]) == "2"))) a[k] = argv[++i]; else a[k] = "1";
             continue;
         }
