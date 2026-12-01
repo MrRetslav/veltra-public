@@ -7,6 +7,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "apex_moe.h"
 #include "binary_gemv.h"
 #include "engine.h"
 #include "i3_gemv.h"
@@ -155,6 +156,8 @@ struct LinJob {
     const float* x = nullptr;   // [T][n]
     int T = 0;
     float* y[2] = {nullptr, nullptr};   // [T][m_i]
+    const ApexPrep* prep = nullptr;     // APEX_PREP: row i of this job = prepared row ptok[i] of *prep (x is not read)
+    const int* ptok = nullptr;
 };
 // Tokens per weight pass of the nibble / K-quant paths (default 32, env LB_SUBTOK, <= kMaxSub): bigger chunks stream every expert's / linear's
 // weights fewer times during prefill (results do not depend on it: every slot is evaluated independently).
@@ -169,6 +172,10 @@ struct NibSub {
     int slot1[kMaxSub], slot2[kMaxSub];
     float sscale[2 * kMaxSub];
     size_t qoff, aoff, ssoff, yoff[2];
+    const ApexPrep* prep;
+    const int* ptok;
+    const int8_t* qp;      // set when the slots are read straight from *prep
+    const int16_t* bp;
 };
 struct NibTask { int sub, li, b0, b1; };
 

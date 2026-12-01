@@ -177,6 +177,7 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
     const int want_k = layer_k > 0 ? layer_k : moe_k;
     const int Kfull = cfg_.num_experts_per_tok, K = want_k > 0 ? std::min(want_k, Kfull) : Kfull;
     constexpr int kMoeChunk = 256;
+    const int KS = K;   // stride of the per-token expert lists
     if ((int)moe_list_.size() != E) { moe_list_.assign(E, {}); moe_off_.assign(E + 1, 0); }
     for (int c0 = 0; c0 < T; c0 += kMoeChunk) {
         const int Tc = std::min(kMoeChunk, T - c0);
@@ -186,15 +187,27 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
         ProfScope psr(8);
         moe_lg_.resize((size_t)Tc * E);
         const int ech = (E + 15) / 16;
+        {
+            static const bool rb = lb::env_get("ROUTER_BATCH") && std::atoi(lb::env_get("ROUTER_BATCH")) != 0;
+            static const int rbe = lb::env_get("ROUTER_BATCH_E") ? std::max(1, std::atoi(lb::env_get("ROUTER_BATCH_E"))) : 8;
+            if (rb && Tc > 1) {
+                const int nch = (E + rbe - 1) / rbe;
+                pool_.run(nch, [&](int cc) {
+                    for (int e = cc * rbe; e < std::min(E, cc * rbe + rbe); e++) {
+                        for (int t = 0; t < Tc; t++) moe_lg_[(size_t)t * E + e] = dot_f16(hc + (size_t)t * H, w.router + (size_t)e * H, H);
+                    }
+                });
+            } else
         pool_.run(Tc * ech, [&](int ti) {
             const int t = ti / ech, cc = ti % ech;
             const float* x = hc + (size_t)t * H;
             for (int e = cc * 16; e < std::min(E, cc * 16 + 16); e++) moe_lg_[(size_t)t * E + e] = dot_f16(x, w.router + (size_t)e * H, H);
         });
+        }
         psr.stop();
         ProfScope psq(9);
         for (auto& l : moe_list_) l.clear();
-        moe_tk_e_.resize((size_t)Tc * K); moe_tk_w_.resize((size_t)Tc * K); moe_tk_i_.resize((size_t)Tc * K); moe_tk_n_.resize(Tc);
+        moe_tk_e_.resize((size_t)Tc * KS); moe_tk_w_.resize((size_t)Tc * KS); moe_tk_i_.resize((size_t)Tc * KS); moe_tk_n_.resize(Tc);
         // turbo routing (decode T=1 only unless prefill_prune): keep expert j >= min_k only while p[j] >= alpha * p[0] (and cumulative mass < cap)
         const MoeTurbo& mt = moe_turbo;
         const bool prune = mt.active() && (T == 1 || mt.prefill_prune);
@@ -238,12 +251,13 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
                 for (int j = 0; j < Kfull; j++) { full += pr[ord[j]]; if (j < nk) kept += pr[ord[j]]; }
                 norm = kept / full;
             }
-            for (int j = 0; j < nk; j++) { moe_tk_e_[(size_t)t * K + j] = ord[j]; moe_tk_w_[(size_t)t * K + j] = pr[ord[j]] / norm; }
+            if (cfg_.norm_topk_prob && rc3_nrm > nk) { float m = 0.f; for (int j = 0; j < std::min(rc3_nrm, Kfull); j++) m += pr[ord[j]]; norm += rc3_nrm_g * (m - norm); }   // rc3a top-N normalisation
+            for (int j = 0; j < nk; j++) { moe_tk_e_[(size_t)t * KS + j] = ord[j]; moe_tk_w_[(size_t)t * KS + j] = pr[ord[j]] / norm; }
         });
         if (g_dump_prefix) if (FILE* fe = dump_file(2)) {
             for (int t = 0; t < Tc; t++) {
                 int ex[64]; const int n = moe_tk_n_[t];
-                for (int j = 0; j < K; j++) ex[j] = j < n ? moe_tk_e_[(size_t)t * K + j] : -1;
+                for (int j = 0; j < K; j++) ex[j] = j < n ? moe_tk_e_[(size_t)t * KS + j] : -1;
                 std::sort(ex, ex + K);
                 std::fwrite(ex, 4, K, fe); std::fwrite(&dbg_gap[t], 4, 1, fe);
             }
@@ -251,9 +265,9 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
         if (T == 1) { moe_stat_sel_ += moe_tk_n_[0]; moe_stat_tok_++; }
         for (int t = 0; t < Tc; t++)
             for (int j = 0; j < moe_tk_n_[t]; j++) {
-                auto& l = moe_list_[moe_tk_e_[(size_t)t * K + j]];
-                moe_tk_i_[(size_t)t * K + j] = (int)l.size();
-                l.push_back({t, moe_tk_w_[(size_t)t * K + j]});
+                auto& l = moe_list_[moe_tk_e_[(size_t)t * KS + j]];
+                moe_tk_i_[(size_t)t * KS + j] = (int)l.size();
+                l.push_back({t, moe_tk_w_[(size_t)t * KS + j]});
             }
         // gather rows per expert (contiguous), offsets in routed-row units
         int tot = 0;
@@ -265,6 +279,37 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
         moe_off_[E] = tot;
         eh_.resize((size_t)tot * H); ey_.resize((size_t)tot * H);
         moe_g_.resize((size_t)tot * I); moe_u_.resize((size_t)tot * I); moe_t_.resize((size_t)tot * I);
+        // APEX (LB_APEX_PREP / LB_APEX_FLOW): decode and verify sized forwards only (prefill keeps the reference path and its wst kernel)
+        const ApexOpts& ao = apex_opts();
+        bool apx = (ao.prep || ao.flow) && !lscratch_.fast_prefill && T < 16 && !gpu_be_ && !teal_mode_ && !(shadow_full > 0 && !shadow_mask.empty()) && tot > 0;
+        for (int e = 0; apx && e < E; e++) apx = moe_list_[e].empty() || apex_experts_supported(w.egate[e], w.eup[e], w.edown[e], H, I);
+        if (apx) {
+            apex_tok_.resize(tot);
+            for (int e = 0; e < E; e++) for (int i = 0; i < (int)moe_list_[e].size(); i++) apex_tok_[moe_off_[e] + i] = moe_list_[e][i].first;
+        }
+        if (apx && ao.flow && pool_.size() > 1) {
+            apex_ex_.clear();
+            for (int e = 0; e < E; e++) {
+                const int n = (int)moe_list_[e].size();
+                if (n == 0) continue;
+                const size_t off = (size_t)moe_off_[e];
+                apex_ex_.push_back({&w.egate[e], &w.eup[e], &w.edown[e], n, &apex_tok_[off], &moe_g_[off * I], &moe_u_[off * I], &moe_t_[off * I], &ey_[off * H]});
+            }
+            ApexSpan pf[3];
+            int npf = 0;
+            if (ao.prefetch_kb > 0 && moe_layer_ >= 0 && moe_layer_ + 1 < cfg_.num_layers) {
+                const LayerWeights& nx = layers_[moe_layer_ + 1];
+                for (const LbLinear* lw : {&nx.q, &nx.k, &nx.v}) if (lw->is_nibble()) pf[npf++] = {lw->nib.w, (size_t)pad_rows(lw->m) * lw->n / 2};
+            }
+            if (!apex_flow_) apex_flow_.reset(apex_flow_new());
+            psq.stop();
+            { ProfScope p10(10); apex_moe_flow(*apex_flow_, apex_ex_.data(), (int)apex_ex_.size(), hc, Tc, H, I, apex_hp_, isa_, pool_, pf, npf); }
+        } else {
+        if (apx) {   // APEX_PREP: quantise every token of h once; the gate/up jobs read these planes (no gather)
+            apex_hp_.resize(Tc, H);
+            if (Tc <= 2) for (int t = 0; t < Tc; t++) apex_hp_.run(hc, t);
+            else pool_.run(Tc, [&](int t) { apex_hp_.run(hc, t); });
+        }
         moe_jobs_.clear();
         for (int e = 0; e < E; e++) {
             const auto& list = moe_list_[e];
@@ -273,10 +318,12 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
             LinJob jb;
             jb.nw = 2; jb.w[0] = &w.egate[e]; jb.w[1] = &w.eup[e];
             jb.x = &eh_[(size_t)moe_off_[e] * H]; jb.T = n;
+            if (apx) { jb.prep = &apex_hp_; jb.ptok = &apex_tok_[moe_off_[e]]; }
             jb.y[0] = &moe_g_[(size_t)moe_off_[e] * I]; jb.y[1] = &moe_u_[(size_t)moe_off_[e] * I];
             moe_jobs_.push_back(jb);
         }
-        if (tot > 1) pool_.run(E, [&](int e) {
+        if (apx) {}   // the jobs read apex_hp_
+        else if (tot > 1) pool_.run(E, [&](int e) {
             const auto& list = moe_list_[e];
             for (int i = 0; i < (int)list.size(); i++) std::memcpy(&eh_[(size_t)(moe_off_[e] + i) * H], hc + (size_t)list[i].first * H, (size_t)H * 4);
         });
@@ -291,9 +338,9 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
           if (shadow_full > 0 && !shadow_mask.empty() && moe_layer_ >= 0 && moe_layer_ < cfg_.num_layers)
               pool_.run(Tc, [&](int t) {   // every (token, expert) pair owns its own row of moe_t_
                   for (int j = shadow_full; j < moe_tk_n_[t]; j++) {
-                      const int e = moe_tk_e_[(size_t)t * K + j];
+                      const int e = moe_tk_e_[(size_t)t * KS + j];
                       const uint8_t* m = &shadow_mask[((size_t)moe_layer_ * E + e) * I];
-                      float* v = &moe_t_[(size_t)(moe_off_[e] + moe_tk_i_[(size_t)t * K + j]) * I];
+                      float* v = &moe_t_[(size_t)(moe_off_[e] + moe_tk_i_[(size_t)t * KS + j]) * I];
                       for (int i = 0; i < I; i++) v[i] = m[i] ? v[i] : 0.f;
                   }
               });
@@ -309,11 +356,12 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
             moe_jobs_.push_back(jb);
         }
         { ProfScope p12(12); run_moe_jobs(); }
+        }   // end of the barrier path
         ProfScope p13(13);
         pool_.run(Tc, [&](int t) {   // per token: experts in ascending order (same summation order as the per-expert loop)
             int ex[64], ix[64], n = moe_tk_n_[t];
             float wt[64];
-            for (int j = 0; j < n; j++) { ex[j] = moe_tk_e_[(size_t)t * K + j]; ix[j] = moe_tk_i_[(size_t)t * K + j]; wt[j] = moe_tk_w_[(size_t)t * K + j]; }
+            for (int j = 0; j < n; j++) { ex[j] = moe_tk_e_[(size_t)t * KS + j]; ix[j] = moe_tk_i_[(size_t)t * KS + j]; wt[j] = moe_tk_w_[(size_t)t * KS + j]; }
             for (int a = 1; a < n; a++) for (int b = a; b > 0 && ex[b] < ex[b - 1]; b--) { std::swap(ex[b], ex[b - 1]); std::swap(ix[b], ix[b - 1]); std::swap(wt[b], wt[b - 1]); }
             float* o = oc + (size_t)t * H;
             std::fill(o, o + H, 0.f);
@@ -1233,6 +1281,20 @@ void Transformer::lm_head(const float* hidden, int Tl, float* logits) {
     });
 }
 
+void Transformer::embed_row(int id, float* dst) const {
+    const int H = cfg_.hidden_size;
+    if (id < 0 || id >= cfg_.vocab_size) fail("token id out of range");
+    if (tok_emb_->dtype == DT_I8) {
+        const int8_t* r = (const int8_t*)tok_emb_->data + (size_t)id * H;
+        float s = 1.f;
+        if (tok_scale_) { uint16_t hs; std::memcpy(&hs, tok_scale_->data + 2 * (size_t)id, 2); s = f16_to_f32(hs); }
+        for (int i = 0; i < H; i++) dst[i] = (float)r[i] * s;
+    } else {
+        const uint16_t* r = (const uint16_t*)tok_emb_->data + (size_t)id * H;
+        for (int i = 0; i < H; i++) dst[i] = f16_to_f32(r[i]);
+    }
+}
+
 void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts& o, float* logits) {
     const int H = cfg_.hidden_size, NH = cfg_.num_heads, KVH = cfg_.num_kv_heads, hd = cfg_.head_dim;
     const int qd = NH * hd, kvd = KVH * hd, half = hd / 2;
@@ -1330,6 +1392,13 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
         for (size_t i = 0; i < (size_t)T * H; i++) x_[i] += o_[i];
         if (g_dump_prefix) if (FILE* f = dump_file(0)) std::fwrite(x_.data(), 4, (size_t)T * H, f);
         if (!probe_layers.empty()) probe_capture(l, T);
+        if (!aux_layers.empty()) {
+            const size_t na = aux_layers.size();
+            aux_rows.resize((size_t)T * na * H);
+            for (size_t a = 0; a < na; a++)
+                if (aux_layers[a] == l + 1)
+                    for (int t = 0; t < T; t++) std::memcpy(&aux_rows[((size_t)t * na + a) * H], &x_[(size_t)t * H], (size_t)H * 4);
+        }
     }
     if (g_dump_prefix) for (FILE* f : g_dump_f) if (f) std::fflush(f);
 

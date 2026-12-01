@@ -188,6 +188,12 @@ public:
     // LAST token after layer L (= after L layers, L in 1..num_layers) into probe_x[i*H..]. probe_logits = output_norm + head on such a vector: mode 0 = the normal head
     // (full logits), mode 1 = the raw 4-bit screening scores of enable_screen_head() (no int8 rerank).
     std::vector<int> probe_layers;
+    // EAGLE drafter (apex_eagle.h): if aux_layers is non-empty forward() copies the residual stream after each listed layer for EVERY token into aux_rows
+    // [T][aux_layers.size()][H] (read-only side copy, no effect on the computation).
+    std::vector<int> aux_layers;
+    std::vector<float> aux_rows;
+    int hidden_size() const { return cfg_.hidden_size; }
+    void embed_row(int id, float* dst) const;
     std::vector<float> probe_x;
     void probe_logits(const float* x, int mode, float* logits);
     // Turbo MoE routing (decode T=1; opt-in, default off = strict top-k, bit-identical): keep expert j (j >= min_k) only while p[j] >= alpha * p[0]
@@ -237,6 +243,10 @@ public:
     // hid: [T][H] hidden rows of positions start..start+T-1, next: the tokens at start+1..start+T. hnorm: 0 = hid as is, 1 = output_norm(hid), 2 = mtp.norm(hid).
     // Writes the MTP K/V of those positions. out_hidden (optional): [H] layer output of the last row (pre mtp.norm).
     // draft: returns the argmax of the last row over the draft head (ids [0, mtp_vocab) + set_mtp_extra ids), else -1.
+    // rc3a weight normalisation (all forwards, batch-invariant): rc3_nrm N > kept: kept router weights are divided by kept + g * (top-N mass - kept) instead of
+    // the kept mass (N = 6 with k5: the kept experts keep their k6 weights). 0 = off (renormalise over the kept experts as before).
+    int rc3_nrm = 0;
+    float rc3_nrm_g = 1.f;
     bool mtp_available() const { return mtp_l_ >= 0; }
     int mtp_step(const float* hid, const int* next, int T, int start, int hnorm, bool draft, float* out_hidden);
     void set_mtp_extra(const std::vector<int>& ids) { mtp_extra_ = ids; }
@@ -354,6 +364,10 @@ private:
     std::vector<float> moe_lg_, moe_pr_, moe_g_, moe_u_, moe_t_, moe_tk_w_;
     std::vector<int> moe_tk_e_, moe_tk_i_;                       // per (token, k): expert, row within the expert's list; weight in moe_tk_w_
     std::vector<LinJob> moe_jobs_;
+    ApexPrep apex_hp_;                  // APEX_PREP / APEX_FLOW: int8 planes of the MoE input of one layer
+    ApexFlowPtr apex_flow_;
+    std::vector<int> apex_tok_;         // token index of every routed row (order of moe_off_)
+    std::vector<ApexExpert> apex_ex_;
     bool all_moe_ = false;                                       // every layer is MoE: dense MLP scratch is never needed
     LinearScratch lscratch_;
     // CUDA builds only (engine/backend.h): MoE experts whose weights are resident in VRAM run on the GPU, one grouped launch per

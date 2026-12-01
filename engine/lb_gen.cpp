@@ -35,6 +35,19 @@
 #include "aux_dump.h"
 #include "exit_probe.h"
 #include "lb_common.h"
+#include "apex_switch.h"
+#include "apex_calib.h"
+#include "platform.h"
+#include <thread>
+#include "apex_dtc.h"
+
+static void veltra_set_env(const char* name, const char* value) {   // read by the engine when it builds the model / thread pool
+#if defined(_WIN32)
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
 
 namespace lb { extern double g_prof_ms[16]; extern double g_prof2_ms[4]; }
 using namespace lb;
@@ -201,15 +214,57 @@ int main(int argc, char** argv) {
     for (int i = 1; i + 1 < argc + 1; i++) {
         std::string k = argv[i];
         if (k.rfind("--", 0) != 0) continue;
-        if (k == "--bench-draft" || k == "--bench-batch") { a[k] = "1"; continue; }
-        if (k == "--int8-head" || k == "--exact-head" || k == "--screen-head") {  // bare flag = on; optional 0/1 value
+        if (k == "--bench-draft" || k == "--bench-batch" || k == "--help" || k == "--apex-tune" || k == "--apex-info") { a[k] = "1"; continue; }
+        if (k == "--int8-head" || k == "--exact-head" || k == "--screen-head" || k == "--apex" || k == "--apex-exact" || k == "--apex-dtc") {  // bare flag = on; optional 0/1 value
             if (i + 1 < argc && (std::string(argv[i + 1]) == "0" || std::string(argv[i + 1]) == "1" || (k == "--screen-head" && std::string(argv[i + 1]) == "2"))) a[k] = argv[++i]; else a[k] = "1";
             continue;
         }
         if (i + 1 < argc) a[k] = argv[++i];
     }
     auto get = [&](const char* k, const char* d) { auto it = a.find(k); return it == a.end() ? std::string(d) : it->second; };
-    if (!a.count("--model")) { std::fprintf(stderr, "usage: veltra-gen --model m.vlt --ids 1,2,3 ...  (legacy .lbt files load too; env VELTRA_<NAME> or LB_<NAME>)\n"); return 2; }
+    if (a.count("--apex-info")) {   // what APEX would use on this machine (no model needed)
+        std::string how;
+        const int phys = veltra::plat::physical_perf_cores(&how);
+        const uint64_t avail = veltra::plat::available_ram_bytes();
+        const Isa best = best_isa();
+        std::printf("cpu: %s\n", lb::apex_cpu_brand().c_str());
+        std::printf("isa: %s (avx2 %s, avx512 %s)\n", isa_name(best), isa_available(Isa::Avx2) ? "yes" : "no", isa_available(Isa::Avx512) ? "yes" : "no");
+        std::printf("logical cpus: %u\n", std::thread::hardware_concurrency());
+        std::printf("apex threads: %d (%s; --threads N overrides)\n", phys, how.c_str());
+        std::printf("screened draft head: %s\n", isa_available(Isa::Avx2) ? "available (AVX2)" : "not available, full draft head is used");
+        std::printf("available ram: %.1f GiB\n", avail / 1073741824.0);
+        const std::string cf = lb::apex_calib_file();
+        std::printf("verify-cost timing cache: %s\n", cf.empty() ? "(no writable data folder: measured per process)" : cf.c_str());
+        return 0;
+    }
+    if (!a.count("--model") || a.count("--help")) { std::fprintf(stderr, "usage: veltra-gen --model m.vlt --ids 1,2,3 ...  (legacy .lbt files load too; env VELTRA_<NAME> or LB_<NAME>)\n"
+        "  --apex         APEX, fastest setting (top-5 experts, EAGLE-3 drafter, copy drafts). Changes answers, like --pareto-max\n"
+        "  --apex-exact   APEX, lossless: same greedy tokens as --pareto-max (top-6 experts), faster through EAGLE-3 drafts\n"
+        "  --apex-eagle FILE  EAGLE-3 drafter (.egl, scripts/eagle_convert.py); default: <model name>.egl next to the model\n"
+        "  --apex-tune    measure the verify-cost timings of this machine again (cached in the app data folder; also done on first use)\n"
+        "  --apex-dtc [0|1]  diff-tracking copy drafts on/off (on in --apex)\n"
+        "  --apex-info    print what APEX would use on this machine (CPU features, threads, free RAM, timing cache) and exit\n"
+        "  Without --threads APEX uses the physical cores (performance cores on hybrid CPUs). Explicit flags (--moe-k, ...) win.\n"); return a.count("--help") ? 0 : 2; }
+    const ApexMode apex_mode = get("--apex", "0") != "0" ? ApexMode::Fast : get("--apex-exact", "0") != "0" ? ApexMode::Exact : ApexMode::Off;
+    const bool apex = apex_mode != ApexMode::Off;
+    if (a.count("--apex-eagle")) veltra_set_env("VELTRA_APEX_EAGLE", get("--apex-eagle", "0").c_str());
+    if (a.count("--apex-dtc")) {   // explicit on / off wins over the preset
+        const bool on = get("--apex-dtc", "0") != "0";
+        veltra_set_env("VELTRA_APEX_DTC", on ? "1" : "0");
+        veltra_set_env("VELTRA_APEX_DTC_EDGE", on ? "1" : "0");
+        if (on && !apex && !lb::env_get("APEX_CHAIN")) std::fprintf(stderr, "[apex] --apex-dtc has no effect without --apex (it drafts next to the APEX chains)\n");
+    }
+    if (a.count("--apex-tune")) veltra_set_env("VELTRA_APEX_CALIB", "2");
+    std::string apex_on, apex_drafter;
+    if (apex) {   // before the model / thread pool exists
+        apex_on = lb::apex_enable_product(apex_mode, veltra_set_env);
+        apex_drafter = lb::apex_find_drafter(a["--model"]);
+        if (!apex_drafter.empty()) veltra_set_env("VELTRA_APEX_EAGLE", apex_drafter.c_str());
+        else std::fprintf(stderr, "[apex] no EAGLE-3 drafter found (--apex-eagle FILE, or <model name>.egl next to the model): APEX runs without it, slower\n");
+        const char* mc = lb::env_get("APEX_MEMCHECK");
+        const std::string mem = (mc && std::atoi(mc) == 0) ? std::string() : lb::apex_memory_check(a["--model"], apex_drafter);
+        if (!mem.empty()) { std::fprintf(stderr, "[apex] %s\n", mem.c_str()); return 1; }
+    }
     try {
         LbtFile f;
         std::string err;
@@ -268,8 +323,16 @@ int main(int argc, char** argv) {
                               std::atoi(get("--moe-min-k", "-1").c_str()), std::atoi(get("--moe-kmax", "-1").c_str()),
                               a.count("--moe-mass") ? (float)std::atof(a["--moe-mass"].c_str()) : -1.f,
                               std::atoi(get("--moe-edge", "-1").c_str()), std::atoi(get("--moe-edge-k", "-1").c_str()), std::atoi(get("--moe-prefill-prune", "-1").c_str()));
-        const bool pareto = get("--pareto-max", "0") != "0";   // --pareto-max 1: the locked preset; the single flags below win
-        model.moe_k = std::atoi(get("--moe-k", pareto ? std::to_string(ParetoMaxPreset::moe_k).c_str() : "0").c_str());
+        const bool pareto = apex || get("--pareto-max", "0") != "0";   // --pareto-max 1: the locked preset (also part of the APEX presets); the single flags below win
+        const int preset_k = apex ? apex_preset(apex_mode).moe_k : ParetoMaxPreset::moe_k;
+        model.moe_k = std::atoi(get("--moe-k", pareto ? std::to_string(preset_k).c_str() : "0").c_str());
+        if (apex) {
+            model.rc3_nrm = apex_preset(apex_mode).rc3_nrm;
+            auto eff = [&](const char* k, int d) { return get(k, std::to_string(d).c_str()); };
+            std::fprintf(stderr, "[apex] %s: moe-k %d, screen-head %s, prefill-chunk %s, lookup-n %s, drafter %s; %s\n", apex_mode_name(apex_mode), model.moe_k,
+                         eff("--screen-head", ParetoMaxPreset::screen_head).c_str(), eff("--prefill-chunk", ParetoMaxPreset::prefill_chunk).c_str(),
+                         eff("--lookup-n", ParetoMaxPreset::lookup_n).c_str(), apex_drafter.empty() ? "none" : apex_drafter.c_str(), apex_on.c_str());
+        }
         set_prefill_chunk(std::atoi(get("--prefill-chunk", pareto ? std::to_string(ParetoMaxPreset::prefill_chunk).c_str() : "0").c_str()));
         if (a.count("--moe-k-layers")) {
             const std::string list = a["--moe-k-layers"];
@@ -592,6 +655,16 @@ int main(int argc, char** argv) {
             o.spec.rest_k = std::atoi(get("--rest-k", "2").c_str());
             o.spec.rest_min_gain = (float)std::atof(get("--rest-min-gain", "1.30").c_str());
             if (get("--rest", "0") != "session" && !rest_load(get("--rest", "0"), &err)) { std::fprintf(stderr, "rest: %s\n", err.c_str()); return 1; }
+        }
+        if (apex_dtc_wanted()) {   // APEX DTC re-tokenises replaced identifiers: needs the embedded tokenizer
+            const TensorRef* tj = f.find("tokenizer.json");
+            const TensorRef* tc = f.find("tokenizer_config.json");
+            if (!tj) { std::fprintf(stderr, "dtc: the model has no embedded tokenizer.json\n"); return 1; }
+            std::shared_ptr<Tokenizer> tok = Tokenizer::from_json(std::string((const char*)tj->data, (size_t)tj->nbytes),
+                                                                  tc ? std::string((const char*)tc->data, (size_t)tc->nbytes) : std::string(), &err);
+            if (!tok) { std::fprintf(stderr, "tokenizer: %s\n", err.c_str()); return 1; }
+            apex_dtc_set_tokenizer({[tok](int id) { std::string s; tok->append_token_bytes(id, &s, false); return s; },
+                                    [tok](const std::string& s) { return tok->encode(s, false); }});
         }
         SpecDecoder dec(model);
         struct TealPrint { Transformer& m; ~TealPrint() { if (m.teal_active()) std::fprintf(stderr, "%s\n", m.teal_report().c_str()); } } teal_print{model};

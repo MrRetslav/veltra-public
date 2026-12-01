@@ -120,6 +120,7 @@ struct EngineOptions {
     int moe_min_k = -1, moe_kmax = -1, moe_edge = -1, moe_edge_k = -1, moe_prefill_prune = -1;   // --moe-min-k / --moe-kmax / --moe-edge / --moe-edge-k / --moe-prefill-prune
     // CPU accelerators (all off by default; --pareto-max sets the locked preset, see apply_pareto_max)
     int moe_k = 0;                      // --moe-k N: top-N routed experts for every token (0 = all)
+    int rc3_nrm = 0;                    // --apex preset (approximate): with --moe-k below N, kept experts keep their top-N router weights
     std::string moe_k_layers;           // --moe-k-layers "8,6,..": per-layer budget (0 or missing entries fall back to moe_k)
     float teal_sparsity = 0.f;          // --teal-sparsity P: magnitude sparsity on the MoE down_proj input, calibrated at load on built-in public text
     int shadow_full = 0;                // --shadow-full R with --shadow-masks FILE: experimental shadow-expert quality emulation (Transformer::shadow_full)

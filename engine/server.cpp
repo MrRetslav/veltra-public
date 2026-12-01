@@ -85,6 +85,16 @@
 #include "rest_index.h"
 #include "speculative.h"
 #include "lb_common.h"
+#include "apex_switch.h"   // --apex / --apex-exact presets
+#include "apex_dtc.h"
+
+static void veltra_set_env(const char* name, const char* value) {   // read by the engine when it builds the model / thread pool
+#if defined(_WIN32)
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
 #include "relay.h"
 #include "remote_client.h"
 #include "test_runner.h"
@@ -133,6 +143,7 @@ struct Options {
     int lookup_n = 0;       // --lookup-n K: prompt-lookup (n-gram) drafting with up to K tokens per verify pass (0 = engine default)
     int prefill_chunk = 0;  // --prefill-chunk N: tokens per prefill forward (0 = default 64)
     bool pareto_max = false;
+    lb::ApexMode apex = lb::ApexMode::Off;   // --apex / --apex-exact: pareto_max + the APEX features (apex_switch.h)
     bool screen_given = false, moe_k_given = false;   // explicit flags win over --pareto-max
     lb::EngineOptions eng;  // --int8-head / --exact-head / --head-vocab / --head-vocab-file (+ threads)
     std::string bench_json; // --bench-json PATH: served at GET /api/benchmarks, "quick" updated by POST /api/benchmarks/run
@@ -1198,7 +1209,30 @@ std::string load_status_json(Server& srv) {
            ",\"error\":" + (srv.load_error.empty() ? std::string("null") : q(srv.load_error)) + "}";
 }
 
+bool g_apex_user_drafter = false;   // --apex-eagle / VELTRA_APEX_EAGLE given: never replaced by the per-model lookup
+// APEX: EAGLE-3 drafter of this model (<model name>.egl next to it unless --apex-eagle was given) and the free-memory check.
+// Returns "" when the model can be loaded, else the message for the user.
+std::string apex_prepare_model(const std::string& path) {
+    std::string drafter;
+    if (g_apex_user_drafter) drafter = lb::apex_find_drafter(path);
+    else {
+        veltra_set_env("VELTRA_APEX_EAGLE", "0");
+        const std::string saved = lb::env_get("APEX_EAGLE") ? "" : "";
+        (void)saved;
+        drafter = lb::apex_find_drafter_next_to(path);
+        veltra_set_env("VELTRA_APEX_EAGLE", drafter.empty() ? "0" : drafter.c_str());
+    }
+    if (drafter.empty()) std::fprintf(stderr, "[apex] no EAGLE-3 drafter for %s (<model name>.egl next to the model or --apex-eagle FILE): APEX runs without it\n", path.c_str());
+    else std::fprintf(stderr, "[apex] drafter: %s\n", drafter.c_str());
+    const char* mc = lb::env_get("APEX_MEMCHECK");
+    return (mc && std::atoi(mc) == 0) ? std::string() : lb::apex_memory_check(path, drafter);
+}
+
 std::string load_model_holding_gen(Server& srv, const std::string& path) {   // caller holds gen_mu
+    if (srv.opt.apex != lb::ApexMode::Off) {
+        const std::string mem = apex_prepare_model(path);
+        if (!mem.empty()) return mem;
+    }
     const std::string prev = srv.model_path;
     {
         std::lock_guard<std::mutex> lk(srv.info_mu);
@@ -2615,6 +2649,13 @@ void usage(std::FILE* f) {
                  "  --mtp [0|1]  native MTP drafts (Qwen3.6 MTP block) for greedy requests; lossless, byte-accounted; request field \"mtp\" overrides\n"
                  "  --pareto-max CPU speed preset for MoE models (top-6 experts, screened head, 512-token prefill, prompt lookup); trades a\n"
                  "               little quality for speed. Flags given explicitly win. Off by default.\n"
+                 "  --apex       APEX, fastest setting for Qwen3-30B-A3B: --pareto-max with top-5 experts, EAGLE-3 drafter and copy drafts.\n"
+                 "               Changes answers, like --pareto-max. Off by default.\n"
+                 "  --apex-exact APEX, lossless: same greedy tokens as --pareto-max (top-6 experts), faster through EAGLE-3 drafts.\n"
+                 "  --apex-eagle FILE  EAGLE-3 drafter (.egl, scripts/eagle_convert.py); default: <model name>.egl next to the model\n"
+                 "  --apex-tune  measure the verify-cost timings of this machine again (also done on first use, cached in the data folder)\n"
+                 "  --apex-dtc [0|1]  diff-tracking copy drafts on/off (on in --apex). Without --threads APEX uses the physical\n"
+                 "               (performance) cores; explicit flags (--moe-k, ...) win.\n"
                  "  --moe-k N / --lookup-n K / --prefill-chunk N / --teal-sparsity P   the individual knobs\n"
                  "  --search-n N test-time search: N sampled branches over one shared prompt, a blind verifier picks the answer (1 = off);\n"
                  "               request fields \"search_n\", \"search_temperature\" (0.65), \"search_top_p\" (0.95), \"seed\"\n"
@@ -2742,6 +2783,19 @@ ArgResult parse_args(int argc, char** argv, Options& o, std::string& err) {
         } else if (a == "--mtp") {   // bare flag = on; optional 0/1 value
             o.mtp = true;
             if (i + 1 < argc && (std::string(argv[i + 1]) == "0" || std::string(argv[i + 1]) == "1")) o.mtp = argv[++i][0] == '1';
+        } else if (a == "--apex-dtc") {   // diff-tracking copy drafts (apex_dtc.h); bare flag = on, optional 0/1; explicit value wins over the preset
+            bool on = true;
+            if (i + 1 < argc && (std::string(argv[i + 1]) == "0" || std::string(argv[i + 1]) == "1")) on = argv[++i][0] == '1';
+            veltra_set_env("VELTRA_APEX_DTC", on ? "1" : "0");
+            veltra_set_env("VELTRA_APEX_DTC_EDGE", on ? "1" : "0");
+        } else if (a == "--apex-eagle" && i + 1 < argc) {   // EAGLE-3 drafter (apex_eagle.h)
+            veltra_set_env("VELTRA_APEX_EAGLE", argv[++i]);
+        } else if (a == "--apex") {
+            o.apex = lb::ApexMode::Fast; o.pareto_max = true;
+        } else if (a == "--apex-exact") {
+            o.apex = lb::ApexMode::Exact; o.pareto_max = true;
+        } else if (a == "--apex-tune") {
+            veltra_set_env("VELTRA_APEX_CALIB", "2");
         } else if (a == "--pareto-max") {
             o.pareto_max = true;
         } else if (a == "--moe-k-layers") {
@@ -2902,12 +2956,25 @@ int veltra_server_main(int argc, char** argv) {
     }
     if (opt.pareto_max) {
         using P = lb::ParetoMaxPreset;
-        if (!opt.moe_k_given) opt.eng.moe_k = P::moe_k;
+        if (!opt.moe_k_given) opt.eng.moe_k = opt.apex != lb::ApexMode::Off ? lb::apex_preset(opt.apex).moe_k : P::moe_k;
         if (!opt.screen_given) opt.eng.screen_head = P::screen_head;
         if (opt.prefill_chunk <= 0) opt.prefill_chunk = P::prefill_chunk;
         if (opt.lookup_n <= 0) opt.lookup_n = P::lookup_n;
         std::fprintf(stderr, "[veltra-server] --pareto-max: moe-k %d, screen-head %d, prefill-chunk %d, lookup-n %d\n", opt.eng.moe_k, opt.eng.screen_head,
                      opt.prefill_chunk, opt.lookup_n);
+    }
+    if (lb::apex_dtc_wanted() && opt.apex == lb::ApexMode::Off && !lb::env_get("APEX_CHAIN"))
+        std::fprintf(stderr, "[apex] --apex-dtc has no effect without --apex (it drafts next to the APEX chains)\n");
+    if (opt.apex != lb::ApexMode::Off) {   // before the model / thread pool exists
+        opt.eng.rc3_nrm = lb::apex_preset(opt.apex).rc3_nrm;
+        g_apex_user_drafter = lb::env_get("APEX_EAGLE") != nullptr;
+        const std::string on = lb::apex_enable_product(opt.apex, veltra_set_env);
+        std::fprintf(stderr, "[apex] %s: pareto-max (moe-k %d, screen-head %d, prefill-chunk %d, lookup-n %d) + %s\n", lb::apex_mode_name(opt.apex),
+                     opt.eng.moe_k, opt.eng.screen_head, opt.prefill_chunk, opt.lookup_n, on.c_str());
+        if (!opt.model_path.empty()) {
+            const std::string mem = apex_prepare_model(opt.model_path);
+            if (!mem.empty()) { std::fprintf(stderr, "veltra-server: %s\n", mem.c_str()); return 1; }
+        }
     }
     lb::set_prefill_chunk(opt.prefill_chunk);
 

@@ -59,6 +59,7 @@ public:
     GenStats run(const std::vector<int>& prompt, const GenOptions& opt, const std::vector<int>& eos_ids, const TokenSink& sink, int reuse = 0);
     // Tokens whose K/V are valid in the KV cache after the last run() (prompt + generated, minus the not-yet-fed last token).
     const std::vector<int>& committed() const { return committed_; }
+    int kv_slot = 0;   // which prefix-cache slot the KV cache in use belongs to (the EAGLE drafter keeps one draft state per slot)
 private:
     std::vector<int> committed_;
     Transformer& m_;
