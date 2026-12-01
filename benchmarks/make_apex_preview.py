@@ -1,29 +1,27 @@
-"""Chart for the upcoming APEX engine next to llama.cpp, Veltra and Pareto mode.
+"""Chart of the APEX release candidate (0.2.0) next to Veltra's default mode and Pareto mode, from one measuring round.
 
-Writes docs/assets/apex_preview.png (light pages) and docs/assets/apex_preview_dark.png (dark pages), transparent.
-llama.cpp, Veltra and Pareto: median of the decode speeds at 63 / 524 / 2088 prompt tokens from the README table
-(27 November 2026). APEX: median over 9 internal prompts (contexts of about 0, 500 and 2,000 tokens), measured
-on 1 December 2026 on the same machine. Different runs, so the comparison is indicative.
+Reads benchmarks/results/apex_release.json (written from the release-build yardstick run) and writes docs/assets/apex_preview.png
+(light pages) and docs/assets/apex_preview_dark.png (dark pages), transparent. Every bar is the geometric mean over the 9 yardstick prompts
+of the per-prompt median over 3 repetitions, same machine, same model file, same round.
 """
+import json
 import os
-import statistics as S
+import textwrap
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-ROWS = [  # name, decode tok/s, note
-    ("llama.cpp", S.median([17.0, 15.6, 11.9]), "UD-Q2_K_XL GGUF"),
-    ("Veltra", S.median([19.5, 18.6, 17.3]), "default mode"),
-    ("Pareto", S.median([25.6, 24.7, 22.0]), "--pareto-max (beta)"),
-    ("APEX (upcoming)", 35.09, "not released yet"),
-]
-COLORS = ["#8a8a85", "#4f8fd8", "#7a63c9", "#eb6834"]
-NOTES = ("Qwen3-30B-A3B, AMD Ryzen 9 3900 (Zen 2), DDR4, CPU only, 8 threads, 128 new tokens, greedy. "
-         "llama.cpp, Veltra and Pareto: median of 63 / 524 / 2088-token prompts, 27 Nov 2026 (Measured results table). "
-         "APEX: median of 9 internal prompts (about 0 / 500 / 2,000 tokens of context), 1 Dec 2026, separate run, "
-         "so the comparison is indicative. Like Pareto, APEX changes answers: it runs the top 5 instead of 8 routed experts per token, an EAGLE-3 "
-         "draft head with a screened output layer and speculative decoding. Internal quality run: 148 of 160 tasks.")
+HERE = os.path.dirname(os.path.abspath(__file__))
+R = json.load(open(os.path.join(HERE, "results", "apex_release.json"), encoding="utf-8"))
+ARMS = [("default", "Veltra", "default mode, greedy"), ("pareto", "Pareto", "--pareto-max (beta), changes answers"),
+        ("apex_exact", "APEX exact", "--apex-exact, tokens of --pareto-max"), ("apex", "APEX", "--apex, changes answers")]
+ROWS = [(name, R["arms"][k]["geomean_tok_s"], note) for k, name, note in ARMS]
+COLORS = ["#4f8fd8", "#7a63c9", "#d98b45", "#eb6834"]
+NOTES = ("%s. %s, CPU only, %d threads, %d new tokens, greedy; geometric mean over %d prompts (about 0 / 500 / 2,000 tokens of context) of the "
+         "median of %d repetitions, all settings in the same round (%s). Model file: %s. --pareto-max and --apex change answers; --apex-exact "
+         "gives the same tokens as --pareto-max. Internal quality run: --apex 148 of 160 tasks, --pareto-max 147."
+         % (R["model"], R["machine"], R["threads"], R["new_tokens"], len(R["prompts"]), R["reps"], R["date"], R["model_file"]))
 
 
 def draw(dark, path):
@@ -34,15 +32,13 @@ def draw(dark, path):
     y = list(range(len(ROWS)))[::-1]
     for yi, (name, v, note), c in zip(y, ROWS, COLORS):
         ax.barh(yi, v, color=c, height=0.6)
-        ax.text(v + 0.5, yi, "%.1f tok/s" % v, va="center", color=ink, fontsize=11,
+        ax.text(v + 0.4, yi, "%.1f tok/s  (%.2fx default)" % (v, v / ROWS[0][1]), va="center", color=ink, fontsize=10.5,
                 fontweight="bold" if name.startswith("APEX") else "normal")
     ax.set_yticks(y)
-    ax.set_yticklabels(["%s\n%s" % (n, note) for n, _, note in ROWS], color=ink, fontsize=10.5)
-    base = ROWS[0][1]
-    ax.text(ROWS[-1][1] + 0.5, y[-1] - 0.38, "%.1fx llama.cpp" % (ROWS[-1][1] / base), color=muted, fontsize=9.5)
-    ax.set_xlim(0, 44)
+    ax.set_yticklabels(["%s\n%s" % (n, note) for n, _, note in ROWS], color=ink, fontsize=10)
+    ax.set_xlim(0, max(v for _, v, _ in ROWS) * 1.45)
     ax.set_xlabel("decode speed, tokens per second (higher is better)", color=ink)
-    ax.set_title("Upcoming: APEX, Veltra's next engine release", loc="left", color=ink, fontsize=13)
+    ax.set_title("APEX release candidate (Veltra 0.2.0), decode speed", loc="left", color=ink, fontsize=13)
     for s in ("top", "right"):
         ax.spines[s].set_visible(False)
     for s in ("left", "bottom"):
@@ -50,7 +46,6 @@ def draw(dark, path):
     ax.tick_params(colors=muted)
     ax.grid(axis="x", color=grid, lw=0.6)
     ax.set_axisbelow(True)
-    import textwrap
     fig.text(0.01, 0.01, "\n".join(textwrap.wrap(NOTES, 150)), fontsize=7.8, color=muted, va="bottom")
     plt.tight_layout(rect=(0, 0.17, 1, 1))
     fig.savefig(path, dpi=200, transparent=True)
@@ -58,7 +53,7 @@ def draw(dark, path):
 
 
 if __name__ == "__main__":
-    out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "assets")
+    out = os.path.join(HERE, "..", "docs", "assets")
     draw(False, os.path.join(out, "apex_preview.png"))
     draw(True, os.path.join(out, "apex_preview_dark.png"))
     print("written to", os.path.normpath(out))

@@ -27,30 +27,46 @@ Standard mode on Qwen3-30B-A3B, CPU only, 8 threads, one server; the engines run
 | **Standard mode** (the default, with n-gram speculation) | working; speed, quality and memory are measured below on one x86 server |
 | x86 kernels, speculative decoding, OpenAI-compatible server | working; the ARM (NEON) kernels are only compile-checked |
 | **Pareto mode** (`--pareto-max`) | **BETA, research preview:** optional, off by default, changes answers; [gains depend on hardware and model](#pareto-mode-beta-research-preview) |
+| **APEX** (`--apex`, `--apex-exact`) | **release candidate (0.2.0):** optional, off by default; `--apex` changes answers, `--apex-exact` keeps the tokens of `--pareto-max`; [measured on one machine](#apex-release-candidate-020) |
 | GPU offload | [experimental](#experimental-gpu-offload-not-part-of-this-release), not part of this release |
 
-**All charts:** [APEX (upcoming)](#upcoming-apex) · [Pareto mode (beta)](#pareto-mode-beta-research-preview) · [decode speed](#measured-results) ·
+**All charts:** [APEX (release candidate)](#apex-release-candidate-020) · [Pareto mode (beta)](#pareto-mode-beta-research-preview) · [decode speed](#measured-results) ·
 [difference in percent](#improvement-in-percent) · [prompt processing](#prompt-processing) · [quality next to speed](#quality-next-to-speed) ·
 [memory and size](#memory-and-size) · [screened output head](#what-the-engine-does). Pareto is drawn hazy (translucent, dashed outline)
 wherever it appears next to other settings.
 
-## Upcoming: APEX
-APEX is the next Veltra engine release: the CPU engine plus a new set of speed features for Mixture-of-Experts models. **It is not part of
-the current release**; the code is still in development and the numbers below are a preview.
+## APEX: release candidate (0.2.0)
+APEX is the speed release of the Veltra CPU engine for Qwen3-30B-A3B: two presets on top of `--pareto-max`. **This is a release candidate**:
+the numbers come from one machine, and both presets are off by default. Details, flags and the drafter set-up: [docs/APEX.md](docs/APEX.md).
+
+| preset | what it runs | output |
+|---|---|---|
+| `--apex-exact` | top-6 experts, EAGLE-3 drafts with a screened draft output layer, adaptive lookup chains, faster expert pipeline | the same greedy tokens as `--pareto-max` |
+| `--apex` | as `--apex-exact`, plus top-5 experts (router weights of the top 6) and diff-tracking copy drafts | **changes answers**, like `--pareto-max` |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/apex_preview_dark.png">
-  <img alt="Decode speed of llama.cpp, Veltra, Pareto mode and the upcoming APEX engine on Qwen3-30B-A3B" src="docs/assets/apex_preview.png">
+  <img alt="Decode speed of llama.cpp, Veltra, Pareto mode and the APEX presets on Qwen3-30B-A3B" src="docs/assets/apex_preview.png">
 </picture>
 
-- **35.1 tok/s decode** on Qwen3-30B-A3B on the same 8-thread Ryzen 9 3900 as the results below: about 2.2x llama.cpp, 1.9x Veltra's default
-  mode and 1.4x Pareto mode.
-- How: EAGLE-3 speculative decoding with a screened draft output layer, the top 5 instead of 8 routed experts per token, and kernel and
-  scheduling work in the engine.
-- **APEX changes answers**, like Pareto mode. In an internal run it passed 148 of the 160 tasks.
-- The APEX value comes from a separate run (1 December 2026, 9 internal prompts with about 0, 500 and 2,000 tokens of context), so the
-  comparison with the table below is indicative. Full benchmarks and reproduction scripts will ship with the release. Chart script:
-  [benchmarks/make_apex_preview.py](benchmarks/make_apex_preview.py).
+**Speed table: the release-build measurement (9 prompts, 3 repetitions, same round) is still running and will be added here.**
+
+- **`--apex` changes answers**, like Pareto mode: in an internal 160-task run it passed 148 tasks (`--pareto-max` 147 in the same run, on
+  the research build; the release build was checked for identical tokens, not scored again).
+- **`--apex-exact` is lossless only relative to `--pareto-max`**, which itself runs the top 6 of 8 experts and a screened output head.
+- The drafter is a published EAGLE-3 head (MIT) that you convert once with `scripts/eagle_convert.py`; no weights ship with Veltra.
+  Its draft vocabulary covers English and code better than Dutch, so the speed-up on Dutch text is smaller (see `nl_*` above).
+- The APEX table uses its own model file (INT4 attention without calibration, [model card](MODEL_CARD.md)) and its own run; the comparison
+  with the 0.1.0 table below, which used another export, is indicative.
+
+### Running APEX on your own machine
+- **Needs** an x86-64 CPU (AVX2 recommended), Windows 10/11 or Linux, about 14 GB of free RAM and 12 GB of disk for the model plus 93 MB
+  for the drafter. APEX checks the free RAM before loading and stops with a message instead of paging the model from disk.
+- **Threads and CPU features are chosen automatically:** the physical cores (only the performance cores on Intel hybrid CPUs), no core
+  pinning; AVX-512, AVX2 or plain code is picked at run time, so one binary runs everywhere. `veltra-gen --apex-info` shows the choice.
+- **Tuning is automatic:** the first greedy answer measures how long verify passes of 1..15 tokens take on your machine (about 1.5 s) and
+  caches that timing table in the Veltra data folder. It is not a model calibration; `--apex-tune` measures again.
+- **Speed depends on memory bandwidth** more than on the core count. **Laptop numbers are not measured yet.**
 
 ## Measured results
 Qwen3-30B-A3B on an AMD Ryzen 9 3900 (Zen 2), CPU only, 8 threads, Ubuntu 24.04, 27 November 2026. llama.cpp is commit `c212d25`,
@@ -312,6 +328,14 @@ curl http://127.0.0.1:8099/v1/chat/completions -H 'Content-Type: application/jso
 ```
 Chat page: `http://127.0.0.1:8099/chat`. The server listens on the loopback address unless you tell it otherwise.
 
+APEX (Qwen3-30B-A3B, needs the converted EAGLE-3 drafter next to the model, see [docs/APEX.md](docs/APEX.md)):
+```sh
+python scripts/eagle_convert.py eagle3-qwen3-30b-a3b models/qwen3-30b-a3b.egl      # once; downloads are in docs/APEX.md
+build/veltra-server --model models/qwen3-30b-a3b.vlt --port 8099 --apex-exact      # same tokens as --pareto-max, faster
+build/veltra-server --model models/qwen3-30b-a3b.vlt --port 8099 --apex            # fastest, changes answers
+build/veltra-gen --apex-info                                                       # threads, CPU features, free RAM APEX would use
+```
+
 ### Speed options
 | flag | effect | output |
 |---|---|---|
@@ -321,6 +345,8 @@ Chat page: `http://127.0.0.1:8099/chat`. The server listens on the loopback addr
 | `--moe-k N` | use only the N most probable experts | **changes the output** |
 | `--prefill-chunk N` | larger prompt batches | tokens can differ |
 | `--pareto-max` | **BETA**, off by default: preset of the four flags above | **changes the output**, see [Pareto mode](#pareto-mode-beta-research-preview) |
+| `--apex-exact` | `--pareto-max` plus EAGLE-3 drafts and the APEX engine features ([APEX](#apex-release-candidate-020)) | the same greedy tokens as `--pareto-max` |
+| `--apex` | as `--apex-exact` with top-5 experts and copy drafts; the fastest setting | **changes the output** |
 | `--teal-sparsity`, `--shadow-full` | experiments that did not give speed | quality changes, no speed gain |
 
 ## Model files
