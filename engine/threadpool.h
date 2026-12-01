@@ -84,8 +84,7 @@ public:
     template <class F>
     void run(int n_tasks, F&& fn) {
         if (n_tasks <= 0) return;
-        if (n_ == 1 || n_tasks == 1 || n_tasks > 0xffff) {
-            for (int i = 0; i < n_tasks; i++) fn(i); return; }
+        if (n_ == 1 || n_tasks == 1 || n_tasks > 0xffff) { for (int i = 0; i < n_tasks; i++) fn(i); return; }
         using Fn = std::remove_reference_t<F>;
         FnRef ref{(const void*)&fn, [](const void* o, int i) { (*(const Fn*)o)(i); }};
         run_ref(n_tasks, ref);
