@@ -1216,9 +1216,6 @@ std::string apex_prepare_model(const std::string& path) {
     std::string drafter;
     if (g_apex_user_drafter) drafter = lb::apex_find_drafter(path);
     else {
-        veltra_set_env("VELTRA_APEX_EAGLE", "0");
-        const std::string saved = lb::env_get("APEX_EAGLE") ? "" : "";
-        (void)saved;
         drafter = lb::apex_find_drafter_next_to(path);
         veltra_set_env("VELTRA_APEX_EAGLE", drafter.empty() ? "0" : drafter.c_str());
     }

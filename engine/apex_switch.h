@@ -74,19 +74,22 @@ inline std::string apex_find_drafter(const std::string& model_path) {
     return apex_find_drafter_next_to(model_path);
 }
 
-// Memory check before a model is loaded with APEX. The model file is memory-mapped: if it does not fit into the available RAM the OS pages
+// Memory check before a model is loaded with APEX (--apex / --apex-exact). The model file is memory-mapped: if it does not fit into the available RAM the OS pages
 // weights in from disk on every token, which is 10-100x slower. Returns "" when it fits (or RAM is unknown), else a message for the user.
 inline std::string apex_memory_check(const std::string& model_path, const std::string& drafter_path) {
     const uint64_t model = apex_file_bytes(model_path), drafter = apex_file_bytes(drafter_path);
     const uint64_t avail = veltra::plat::available_ram_bytes();
     if (model == 0 || avail == 0) return std::string();
-    const uint64_t need = model + drafter + ((uint64_t)1536 << 20);   // + ~1.5 GiB KV cache, activations, drafter state
+    // + working memory: KV cache, activations, drafter state and buffers. Measured peak RSS of --apex on Qwen3-30B-A3B at a 4096 context:
+    // model file + about 0.6 GiB; 0.5 GiB + 5 % of the model leaves a margin without blocking small models.
+    const uint64_t work = ((uint64_t)512 << 20) + model / 20;
+    const uint64_t need = model + drafter + work;
     if (avail >= need) return std::string();
     char b[512];
     std::snprintf(b, sizeof b,
-                  "not enough free memory for this model: it needs about %.1f GiB (model %.1f GiB + drafter %.2f GiB + ~1.5 GiB working memory), "
-                  "%.1f GiB is available. Close other programs, use a smaller model, or run without --apex. Set VELTRA_APEX_MEMCHECK=0 to start anyway.",
-                  need / 1073741824.0, model / 1073741824.0, drafter / 1073741824.0, avail / 1073741824.0);
+                  "not enough free memory for this model: it needs about %.1f GiB (model %.1f GiB + drafter %.2f GiB + %.1f GiB working memory), "
+                  "%.1f GiB is available. Close other programs, use a smaller model, or run without APEX. Set VELTRA_APEX_MEMCHECK=0 to start anyway.",
+                  need / 1073741824.0, model / 1073741824.0, drafter / 1073741824.0, work / 1073741824.0, avail / 1073741824.0);
     return b;
 }
 
