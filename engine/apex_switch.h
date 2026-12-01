@@ -80,8 +80,9 @@ inline std::string apex_memory_check(const std::string& model_path, const std::s
     const uint64_t model = apex_file_bytes(model_path), drafter = apex_file_bytes(drafter_path);
     const uint64_t avail = veltra::plat::available_ram_bytes();
     if (model == 0 || avail == 0) return std::string();
-    // + working memory: KV cache, activations, drafter state and buffers. Measured peak RSS of --apex on Qwen3-30B-A3B at a 4096 context:
-    // model file + about 0.6 GiB; 0.5 GiB + 5 % of the model leaves a margin without blocking small models.
+    // + working memory: KV cache, activations, drafter state and buffers. Measured: --apex on Qwen3-30B-A3B (11.2 GiB file), 2,000-token
+    // prompt + 128 new tokens, 4096 context: peak RSS 10.4 GiB (not every expert page is touched in one answer). The check asks for the
+    // whole file + 0.5 GiB + 5 % so that a long session does not start paging; it does not block small models.
     const uint64_t work = ((uint64_t)512 << 20) + model / 20;
     const uint64_t need = model + drafter + work;
     if (avail >= need) return std::string();
