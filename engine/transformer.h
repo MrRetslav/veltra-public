@@ -111,6 +111,23 @@ struct KvCache {
     size_t bytes() const;
 };
 
+// Snapshot of a hybrid model's per-sequence state at token position `pos` (prefix cache): the committed DeltaNet state (S + conv per DeltaNet layer) and a
+// copy of the KV positions [0, pos) of every KV layer (full-attention layers + the MTP layer). Restoring it makes forward(start = pos) valid again.
+struct HybSnapshot {
+    int pos = 0;
+    KvMode mode = KvMode::Int8;
+    int kv_layers = 0, kv_heads = 0, head_dim = 0, nb = 1, max_seq = 0;
+    std::vector<AlignedVec<float>> S, conv;      // per layer (empty for full-attention layers)
+    std::vector<int8_t> k8, v8;                  // [layer*kv_head][pos][head_dim] (compact: stride pos, not max_seq)
+    std::vector<float> ks, vs, kf, vf;
+    size_t bytes() const {
+        size_t n = k8.size() + v8.size() + (ks.size() + vs.size() + kf.size() + vf.size()) * 4;
+        for (const auto& v : S) n += v.size() * 4;
+        for (const auto& v : conv) n += v.size() * 4;
+        return n;
+    }
+};
+
 struct ForwardOpts {
     bool draft = false;               // draft model: primary path only (use_res ignored)
     bool skip_layers = true;          // draft only: also skip the draft_layer_skip layers
@@ -220,6 +237,10 @@ public:
     long moe_stat_tokens() const { return moe_stat_tok_; }
     int head_mode = -1;                                      // -1 = env/default, 0 = float x i8, 1 = two-plane s8, 2 = fast i8 x i8 head
     ThreadPool& pool() { return pool_; }
+    // ---- hybrid prefix cache (engine/hybrid_forward.cpp): save the state right after a forward that ended at `pos` (commits the pending chain), restore it later.
+    // save: false when this is not a hybrid model or the model is not at `pos`. restore: false when the snapshot does not fit this model's KV layout.
+    bool hyb_snapshot_save(HybSnapshot* s, int pos);
+    bool hyb_snapshot_restore(const HybSnapshot& s);
     // ---- batched decode (batch_forward.cpp)
     int add_kv_slice(int max_seq);                       // new empty KV slice (same layout as kv()); returns its id (>= 0)
     // New slice that shares the first prefix_len positions of the main kv() (which must hold them and stay unchanged while the slice lives) and has

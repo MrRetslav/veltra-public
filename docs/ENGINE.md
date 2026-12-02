@@ -79,3 +79,19 @@ What was tried to make it faster, including everything that failed: [docs/LBT50_
 ## Environment variables
 Every tuning or debug variable is read as `VELTRA_<NAME>` first and `LB_<NAME>` second. Binaries were once called `lb_server`, `lb_gen` and
 `lb_selftest`; Linux builds create those names as links. Older `.lbt` model files load unchanged.
+
+### Prompt cache for hybrid models (Qwen3.6)
+A request whose prompt starts with the previous prompt of the same conversation reads only the new tokens. The server keeps snapshots of the
+DeltaNet state and the KV cache at the end of a prompt (about 63 MB plus 11 KB per cached token each, three conversations by default). The answers are
+identical with and without the cache. Measured on Qwen3.6-35B-A3B, 1.7-2.0k-token agent-style prompts: 15.5-19 s of prefill without the cache, 1.5 s with it.
+
+| variable | default | |
+|---|---|---|
+| `VELTRA_PREFIX_CACHE` | `1` | `0` turns the cache off |
+| `VELTRA_PREFIX_CACHE_SLOTS` | `3` | snapshots kept (least recently used is dropped) |
+| `VELTRA_PREFIX_MARGIN` | `16` | tokens before the end of the prompt where the snapshot is taken |
+| `VELTRA_DEBUG_PC` | off | prints one `[pc-hyb]` line per request |
+
+Limits: one snapshot per conversation chain, taken at the end of the prompt (the previous answer and the new tool output are read again), no hit when more
+conversations are live than slots, requests with `search.n > 1` bypass it. A prefill piece shorter than 16 tokens runs other kernels, so the cache only
+resumes where the remaining tail is long enough. `veltra-pctest` compares full logits bit by bit.
