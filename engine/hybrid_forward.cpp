@@ -88,12 +88,13 @@ void Transformer::hyb_commit(int n) {
         const int a = st.cur, bnew = st.cur ^ 1;
         if (n < dn_pend_T_) {
             if (!dn_logged_) fail("hybrid state: partial rollback of a chain longer than the replay log");
-            const size_t ns = (size_t)VH * dk * dv;
-            std::memcpy(st.S[bnew].data(), st.S[a].data(), ns * 4);
+            // the first replayed token reads the committed buffer and writes the new one (no copy of the whole state first), the rest runs in place
             pool_.run(VH, [&](int h) {
-                float* S = st.S[bnew].data() + (size_t)h * dk * dv;
+                const size_t off = (size_t)h * dk * dv;
                 const int kh = h / (VH / KH);
-                for (int t = 0; t < n; t++) dn_head_replay(dk, dv, S, &st.lk[(size_t)t * KH * dk + (size_t)kh * dk], &st.ld[(size_t)t * VH * dv + (size_t)h * dv], st.la[(size_t)t * VH + h]);
+                for (int t = 0; t < n; t++)
+                    dn_head_replay2(dk, dv, (t == 0 ? st.S[a].data() : st.S[bnew].data()) + off, st.S[bnew].data() + off,
+                                    &st.lk[(size_t)t * KH * dk + (size_t)kh * dk], &st.ld[(size_t)t * VH * dv + (size_t)h * dv], st.la[(size_t)t * VH + h]);
             });
             // conv state after n tokens: the last Km1 inputs of [old state (Km1), x_0 .. x_{n-1}]
             for (int j = 0; j < Km1; j++) {

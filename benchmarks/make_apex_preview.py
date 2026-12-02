@@ -1,64 +1,67 @@
-"""Chart for the upcoming APEX engine next to llama.cpp, Veltra and Pareto mode.
+#!/usr/bin/env python3
+"""Draws docs/assets/apex_preview.png (light) and apex_preview_dark.png: decode speed of llama.cpp, Veltra, Pareto and the APEX release candidate.
 
-Writes docs/assets/apex_preview.png (light pages) and docs/assets/apex_preview_dark.png (dark pages), transparent.
-llama.cpp, Veltra and Pareto: median of the decode speeds at 63 / 524 / 2088 prompt tokens from the README table
-(27 November 2026). APEX: median over 9 internal prompts (contexts of about 0, 500 and 2,000 tokens), measured
-on 1 December 2026 on the same machine. Different runs, so the comparison is indicative.
+Input, no number is typed in here: results/battle_3way.json (median over the three prompt lengths, APEX included).
+
+  python3 benchmarks/make_apex_preview.py --results benchmarks/results --out docs/assets
 """
+import argparse
+import json
 import os
-import statistics as S
+import statistics
+import sys
 
 import matplotlib
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt
+import matplotlib.pyplot as plt  # noqa: E402
+from matplotlib.colors import to_rgba  # noqa: E402
 
-ROWS = [  # name, decode tok/s, note
-    ("llama.cpp", S.median([17.0, 15.6, 11.9]), "UD-Q2_K_XL GGUF"),
-    ("Veltra", S.median([19.5, 18.6, 17.3]), "default mode"),
-    ("Pareto", S.median([25.6, 24.7, 22.0]), "--pareto-max (beta)"),
-    ("APEX (upcoming)", 35.09, "not released yet"),
-]
-COLORS = ["#8a8a85", "#4f8fd8", "#7a63c9", "#eb6834"]
-NOTES = ("Qwen3-30B-A3B, AMD Ryzen 9 3900 (Zen 2), DDR4, CPU only, 8 threads, 128 new tokens, greedy. "
-         "llama.cpp, Veltra and Pareto: median of 63 / 524 / 2088-token prompts, 27 Nov 2026 (Measured results table). "
-         "APEX: median of 9 internal prompts (about 0 / 500 / 2,000 tokens of context), 1 Dec 2026, separate run, "
-         "so the comparison is indicative. Like Pareto, APEX changes answers: it runs the top 5 instead of 8 routed experts per token, an EAGLE-3 "
-         "draft head with a screened output layer and speculative decoding. Internal quality run: 148 of 160 tasks.")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from chartlib import round_bars, tag  # noqa: E402
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--results", required=True)
+ap.add_argument("--out", required=True)
+a = ap.parse_args()
+
+battle = json.load(open(os.path.join(a.results, "battle_3way.json"), encoding="utf-8"))
+E = {e["id"]: e for e in battle["entries"]}
+median = lambda i: statistics.median(statistics.median(E[i]["speed"][c]["decode_all"]) for c in ("ctx0", "ctx500", "ctx2000"))
+ROWS = [("llama.cpp", median("llamacpp"), "#00b894", False), ("Veltra", median("veltra"), "#257de0", False),
+        ("Veltra Pareto (beta)", median("veltra-pm"), "#f47230", True), ("Veltra APEX (RC)", median("apex"), "#7a63c9", True)]
+BASE = ROWS[0][1]
+NOTE = "Qwen3-30B-A3B  ·  %s, CPU only, 8 threads  ·  APEX ran another model file" % battle["hardware"].split(" (")[0]
 
 
 def draw(dark, path):
-    ink, muted, grid = ("#e8e8e3", "#a3a39e", "#3a3a37") if dark else ("#222222", "#6b6b66", "#d9d9d4")
-    fig, ax = plt.subplots(figsize=(10, 4.6))
-    fig.patch.set_alpha(0)
-    ax.set_facecolor("none")
-    y = list(range(len(ROWS)))[::-1]
-    for yi, (name, v, note), c in zip(y, ROWS, COLORS):
-        ax.barh(yi, v, color=c, height=0.6)
-        ax.text(v + 0.5, yi, "%.1f tok/s" % v, va="center", color=ink, fontsize=11,
-                fontweight="bold" if name.startswith("APEX") else "normal")
-    ax.set_yticks(y)
-    ax.set_yticklabels(["%s\n%s" % (n, note) for n, _, note in ROWS], color=ink, fontsize=10.5)
-    base = ROWS[0][1]
-    ax.text(ROWS[-1][1] + 0.5, y[-1] - 0.38, "%.1fx llama.cpp" % (ROWS[-1][1] / base), color=muted, fontsize=9.5)
+    ink, ink2 = ("#f0f3f6", "#9da7b3") if dark else ("#16181d", "#5b6270")
+    plt.rcParams.update({"font.family": ["Segoe UI", "DejaVu Sans"], "font.size": 10.5, "text.color": ink, "xtick.color": ink2, "ytick.color": ink,
+                         "axes.edgecolor": to_rgba(ink2, 0.45), "axes.spines.top": False, "axes.spines.right": False, "axes.spines.left": False,
+                         "figure.facecolor": "none", "axes.facecolor": "none", "savefig.transparent": True, "svg.fonttype": "path"})
+    fig, ax = plt.subplots(figsize=(10, 3.9))
+    ys = list(range(len(ROWS)))[::-1]
+    bars = []
+    for y, (name, v, color, hazy) in zip(ys, ROWS):
+        kw = {"facecolor": to_rgba(color, 0.42), "edgecolor": color, "linestyle": (0, (3, 2)), "linewidth": 1.1} if hazy else {"facecolor": color, "linewidth": 0}
+        bars += ax.barh(y, v, height=0.58, **kw)
+        label = "%.1f" % v if name == "llama.cpp" else "%.1f  ·  %.1fx" % (v, v / BASE)
+        ax.text(v + 0.5, y, label, va="center", fontsize=11, fontweight="bold" if "APEX" in name else "normal")
+    tag(bars, "right")
+    ax.set_yticks(ys)
+    ax.set_yticklabels([r[0] for r in ROWS], fontsize=11)
     ax.set_xlim(0, 44)
-    ax.set_xlabel("decode speed, tokens per second (higher is better)", color=ink)
-    ax.set_title("Upcoming: APEX, Veltra's next engine release", loc="left", color=ink, fontsize=13)
-    for s in ("top", "right"):
-        ax.spines[s].set_visible(False)
-    for s in ("left", "bottom"):
-        ax.spines[s].set_color(muted)
-    ax.tick_params(colors=muted)
-    ax.grid(axis="x", color=grid, lw=0.6)
-    ax.set_axisbelow(True)
-    import textwrap
-    fig.text(0.01, 0.01, "\n".join(textwrap.wrap(NOTES, 150)), fontsize=7.8, color=muted, va="bottom")
-    plt.tight_layout(rect=(0, 0.17, 1, 1))
-    fig.savefig(path, dpi=200, transparent=True)
+    ax.set_xticks([])                                  # every bar carries its value: no axis numbers to collide with the labels
+    ax.spines["bottom"].set_visible(False)
+    ax.tick_params(axis="both", length=0)
+    fig.text(0.015, 0.95, "Decode speed", fontsize=18, fontweight="bold", va="top")
+    fig.text(0.015, 0.86, "Tokens per second, higher is better. Multiplier: against llama.cpp.", fontsize=10.5, color=ink2, va="top")
+    fig.text(0.015, 0.03, NOTE, fontsize=8.6, color=ink2, va="bottom")
+    fig.subplots_adjust(left=0.2, right=0.985, top=0.74, bottom=0.17)
+    round_bars(fig)
+    fig.savefig(path, dpi=200, metadata={"Software": None})
     plt.close(fig)
+    print("wrote", path)
 
 
-if __name__ == "__main__":
-    out = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "docs", "assets")
-    draw(False, os.path.join(out, "apex_preview.png"))
-    draw(True, os.path.join(out, "apex_preview_dark.png"))
-    print("written to", os.path.normpath(out))
+draw(False, os.path.join(a.out, "apex_preview.png"))
+draw(True, os.path.join(a.out, "apex_preview_dark.png"))

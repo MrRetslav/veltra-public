@@ -74,6 +74,13 @@ int run_qk_selftest(std::string& report) {
                 for (size_t i = 0; i < ya.size(); i++) ea = std::fmax(ea, std::fabs(ya[i] - ys[i]));
                 if (!(ea <= 2e-4 * nrm)) { fails++; std::snprintf(buf, sizeof buf, "FAIL qk %s n=%d avx2 vs scalar err %g (max %g)\n", tn[type], n, ea, nrm); report += buf; }
                 if (std::memcmp(ya.data(), y1.data(), ya.size() * 4) != 0) { fails++; std::snprintf(buf, sizeof buf, "FAIL qk %s n=%d batched != single-slot bits\n", tn[type], n); report += buf; }
+                if (type == QK_Q2K) {   // APEX Q2KPS: the pre-scaled Q2_K kernel must give the same bits as the default kernel
+                    std::vector<float> yp(ya.size());
+                    qk_set_q2ps(true);
+                    qk_avx2(v, q.data(), n, b.data(), n / 16, E, yp.data(), rows, 0, rows / 4);
+                    qk_set_q2ps(false);
+                    if (std::memcmp(ya.data(), yp.data(), ya.size() * 4) != 0) { fails++; std::snprintf(buf, sizeof buf, "FAIL qk %s n=%d APEX Q2KPS kernel != default bits\n", tn[type], n); report += buf; }
+                }
                 // weight-stationary prefill kernel: same integers, float order differs -> equal to the scalar reference within float rounding, for slot counts 1..E and split row ranges
                 for (int Ew : {1, 3, E}) {
                     std::vector<float> yw((size_t)Ew * rows, 0.f);

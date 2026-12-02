@@ -60,6 +60,17 @@ static void replay_avx2(int dk, int dv, float* S, const float* k, const float* d
             _mm256_storeu_ps(s + j, _mm256_fmadd_ps(kb, _mm256_loadu_ps(delta + j), _mm256_mul_ps(va, _mm256_loadu_ps(s + j))));
     }
 }
+__attribute__((target("avx2,fma")))
+static void replay2_avx2(int dk, int dv, const float* Sin, float* Sout, const float* k, const float* delta, float a) {
+    const __m256 va = _mm256_set1_ps(a);
+    for (int i = 0; i < dk; i++) {
+        const __m256 kb = _mm256_set1_ps(k[i]);
+        const float* s = Sin + (size_t)i * dv;
+        float* so = Sout + (size_t)i * dv;
+        for (int j = 0; j < dv; j += 8)
+            _mm256_storeu_ps(so + j, _mm256_fmadd_ps(kb, _mm256_loadu_ps(delta + j), _mm256_mul_ps(va, _mm256_loadu_ps(s + j))));
+    }
+}
 #endif
 
 static bool simd_ok(int dv) {
@@ -99,6 +110,17 @@ void dn_head_replay(int dk, int dv, float* S, const float* k, const float* delta
     for (int i = 0; i < dk; i++) {
         float* s = S + (size_t)i * dv;
         for (int j = 0; j < dv; j++) s[j] = std::fmaf(k[i], delta[j], a * s[j]);
+    }
+}
+
+void dn_head_replay2(int dk, int dv, const float* Sin, float* Sout, const float* k, const float* delta, float a) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (simd_ok(dv)) { replay2_avx2(dk, dv, Sin, Sout, k, delta, a); return; }
+#endif
+    for (int i = 0; i < dk; i++) {
+        const float* s = Sin + (size_t)i * dv;
+        float* so = Sout + (size_t)i * dv;
+        for (int j = 0; j < dv; j++) so[j] = std::fmaf(k[i], delta[j], a * s[j]);
     }
 }
 
@@ -156,7 +178,10 @@ int run_deltanet_selftest(std::string& report) {
         }
         // replay from the initial state reproduces the state bit for bit
         for (int t = 0; t < T; t++) dn_head_replay(dk, dv, S3.data(), &lk[(size_t)t * dk], &ld[(size_t)t * dv], la[t]);
-        const bool replay_ok = std::memcmp(S3.data(), Sout.data(), Sout.size() * 4) == 0;
+        // the out-of-place replay (first token reads the committed buffer, writes the new one) gives the same state
+        std::vector<float> S4(S.size());
+        for (int t = 0; t < T; t++) dn_head_replay2(dk, dv, t == 0 ? S.data() : S4.data(), S4.data(), &lk[(size_t)t * dk], &ld[(size_t)t * dv], la[t]);
+        const bool replay_ok = std::memcmp(S3.data(), Sout.data(), Sout.size() * 4) == 0 && std::memcmp(S4.data(), Sout.data(), Sout.size() * 4) == 0;
         const bool num_ok = worst < 2e-5 && worst_s < 2e-5;
         checks += 3;
         if (!inplace_ok) { failures++; std::snprintf(buf, sizeof buf, "FAIL deltanet in-place != out-of-place dk=%d dv=%d\n", dk, dv); report += buf; }

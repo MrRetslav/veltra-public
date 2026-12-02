@@ -1,4 +1,10 @@
 #include "speculative.h"
+#include "apex_chain.h"
+#include "apex_calib.h"
+#include "apex_dtc.h"
+#include "apex_eagle.h"
+#include <cstring>
+#include <memory>
 
 #include <algorithm>
 #include <chrono>
@@ -156,6 +162,61 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
         m_.set_mtp_extra(ex);
     }
 
+    // EAGLE-3 drafter (apex_eagle.h): only next to plain greedy lookup chains (--apex); proposals only, every token comes from the target's verify pass
+    EagleDrafter* eag = nullptr;
+    bool eag_tracks_only = false;   // sampling request: keep the residual rows for the next greedy request, build and draft nothing
+    {
+        const char* ep = lb::env_get("APEX_EAGLE");
+        const bool wanted = ep && *ep && std::strcmp(ep, "0") != 0;
+        std::string why;       // every condition that refuses the drafter for this request
+        std::string sampled;   // sampling request: no drafting, but the draft state keeps following the slot (read-only copy of the residual rows)
+        if (wanted) {
+            if (!apex_chain_opts().chain) why += " no-apex-chains";
+            if (!so.enabled) why += " speculative-off";
+            if (!so.ngram) why += " no-ngram-lookup";
+            if (so.neural) why += " neural-drafts";
+            if (so.rest) why += " rest";
+            if (mtp_on) why += " mtp";
+            if (!greedy) sampled += " sampling(temperature>0)";
+            if (opt.sampling.top_p < 1.f) sampled += " top_p<1";
+            if (opt.sampling.top_k > 0) sampled += " top_k>0";
+            if (cfg.num_layers != 48 || H != 2048) why += " model-shape";
+            if (prompt.size() < 2) why += " prompt<2-tokens";
+        }
+        if (wanted && why.empty()) {
+            static std::unique_ptr<EagleDrafter> inst;
+            static Transformer* owner = nullptr;
+            if (!inst || owner != &m_) {
+                inst.reset(new EagleDrafter());
+                std::string err;
+                if (!inst->load(ep, &m_, &err)) fail("--apex-eagle: " + err);
+                owner = &m_;
+                std::fprintf(stderr, "[eagle] drafter loaded: %s\n", ep);
+            }
+            eag = inst.get();
+            // prefix cache: the target resumes at `reuse` whether or not the drafter is on; only the draft state is rewound to the same point.
+            // A state that does not reach that point (the slot was last written by a request without the drafter, e.g. a sampled one) is left
+            // alone and this request runs without the drafter.
+            eag->select(kv_slot);
+            if (eag->covers(prompt, reuse)) {
+                eag->rewind(reuse);
+                eag_tracks_only = !sampled.empty();
+                if (eag_tracks_only)   // chain_on is false for sampling requests, so nothing is drafted; pairs are built at the next greedy request
+                    std::fprintf(stderr, "[eagle] drafter not used for this request:%s, draft state tracked only (cached=%d slot=%d)\n", sampled.c_str(), reuse, kv_slot);
+                else
+                    std::fprintf(stderr, "[eagle] request: slot=%d prompt=%zu cached=%d pending_pairs=%d\n", kv_slot, prompt.size(), reuse, eag->pending_pairs());
+            } else {
+                std::fprintf(stderr, "[eagle] drafter not used for this request:%s draft-state-reaches-%d-of-cached (cached=%d slot=%d)\n", sampled.c_str(), eag->reach(prompt), reuse, kv_slot);
+                eag = nullptr;
+            }
+        } else if (wanted) {
+            std::fprintf(stderr, "[eagle] drafter not used for this request:%s%s (cached=%d)\n", why.c_str(), sampled.c_str(), reuse);
+        }
+    }
+    m_.aux_layers.clear();
+    if (eag) m_.aux_layers = {2, 24, 45};
+    const double tst0 = (double)m_.moe_stat_tokens(), tss0 = m_.moe_avg_experts() * tst0;
+
     // ---- prefill all but the last prompt token
     const auto t_pre0 = Clock::now();
     const int P = (int)prompt.size();
@@ -169,6 +230,10 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
             fo.logits_from = c;
             m_.forward(&prompt[i], c, i, fo, nullptr);
             kv.len += c;
+            if (eag) {
+                eag->push_aux(m_.aux_rows.data(), c);
+                if (!eag_tracks_only) eag->catch_up(prompt, eag->positions() - 1);   // draft K/V of the prompt (counted as prefill time)
+            }
             if (mtp_on) {   // MTP K/V of positions i .. i+c-1 (next tokens prompt[i+1 .. i+c])
                 const auto t_m0 = Clock::now();
                 mh.assign(m_.resid_buf(), m_.resid_buf() + (size_t)c * H);
@@ -213,9 +278,98 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
     const int rest_k = std::clamp(so.rest_k, 1, rest_maxk);
     static const bool rest_trace = lb::env_get("REST_TRACE") != nullptr;
     const int kmax_total = std::max(so.k_max, 1);
-    std::vector<float> logits((size_t)(kmax_total + 1) * V);
+    const ApexChainOpts& aco = apex_chain_opts();
+    // H4: only plain greedy prompt-lookup speculation (not REST / MTP / neural drafts, not sampling)
+    const bool lookup_greedy = so.enabled && so.ngram && !so.neural && !rest_on && !mtp_on && screen_ok;
+    const bool chain_on = aco.chain && lookup_greedy;
+    ApexChain chain;
+    std::unique_ptr<ApexDtc> dtc;   // LB_APEX_DTC=1: diff-tracking copy drafts (apex_dtc.h); null = the plain copy drafts
+    if (chain_on && apex_dtc_wanted() && apex_dtc_tok().piece && apex_dtc_tok().encode) dtc = std::make_unique<ApexDtc>((size_t)P);
+    std::vector<int> dtc_buf;
+    std::vector<float> logits((size_t)(std::max(kmax_total, chain_on ? aco.kmax : 0) + 1) * V);
     std::vector<float> p, q;
     st.finish_reason = "length";
+    EagleGate egate;
+    auto env_int = [](const char* n, int dflt) { const char* e = lb::env_get(n); return e ? std::atoi(e) : dflt; };
+    const int e_kmax = std::clamp(env_int("APEX_EAGLE_KMAX", 6), 1, kApexChainMax);
+    const int e_fixed = std::clamp(env_int("APEX_EAGLE_FIXED", 0), 0, kApexChainMax);
+    const bool e_gate_on = env_int("APEX_EAGLE_GATE", 1) != 0;
+    long e_passes = 0, e_used = 0, e_drafted = 0, e_accepted = 0, e_steps = 0, e_off_periods = 0, e_look = 0;
+    double e_step_s = 0, e_catch_s = 0;
+    // LB_RC3_VGATE=x: no drafter step while more than x of the last 32 target tokens lie outside the drafter vocabulary (Dutch text: ~30 %)
+    const float r3_vgate = lb::env_get("RC3_VGATE") ? (float)std::atof(lb::env_get("RC3_VGATE")) : -1.f;
+    std::vector<char> r3_oov;   // ring of the last 32 tokens: 1 = outside the drafter vocabulary
+    int r3_oov_pos = 0, r3_oov_sum = 0;
+    long r3_vskip = 0;
+    auto r3_oov_push = [&](int t) {
+        if (t >= 151643) return;   // special / template ids
+        const char o = eag && !eag->in_vocab(t) ? 1 : 0;
+        if ((int)r3_oov.size() < 32) { r3_oov.push_back(o); r3_oov_sum += o; return; }
+        r3_oov_sum += o - r3_oov[(size_t)r3_oov_pos];
+        r3_oov[(size_t)r3_oov_pos] = o;
+        r3_oov_pos = (r3_oov_pos + 1) % 32;
+    };
+    if (r3_vgate >= 0.f && eag) for (size_t i = prompt.size() > 64 ? prompt.size() - 64 : 0; i < prompt.size(); i++) r3_oov_push(prompt[i]);
+
+    // ---- APEX RC1 (A3): verify costs of this machine + model (apex_calib.h). Off (LB_APEX_CALIB=0) or LB_APEX_COST set: the fixed table as before.
+    static ApexCalib calib;   // one per process, like cost_model: persists across requests
+    const double* ccost = aco.cost;
+    const bool calib_on = chain_on && apex_calib_wanted();
+    if (calib_on) {
+        std::lock_guard<std::mutex> lk(calib.mu);
+        char kb[768];
+        std::snprintf(kb, sizeof kb, "%s|cpus%u|t%d|%s|%s|L%d|H%d|V%d|I%d|E%d/%d|mk%d|u%d|isa%d|bk%d", apex_cpu_brand().c_str(), std::thread::hardware_concurrency(),
+                      m_.n_threads(), cfg.arch.c_str(), cfg.model_name.c_str(), cfg.num_layers, H, V, cfg.intermediate_size, cfg.num_experts, cfg.num_experts_per_tok,
+                      m_.moe_k, (int)aco.unionh, (int)m_.isa(), -1);
+        std::string key = kb;
+        if (m_.moe_turbo.active()) key += "|turbo" + std::to_string(m_.moe_turbo.alpha) + "." + std::to_string(m_.moe_turbo.min_k) + "." + std::to_string(m_.moe_turbo.kmax) + "." + std::to_string(m_.moe_turbo.mass) + (m_.moe_turbo.prefill_prune ? "pp" : "");
+        if (m_.rc3_nrm > 0) key += "|nrm" + std::to_string(m_.rc3_nrm) + "." + std::to_string(m_.rc3_nrm_g);
+        if (!m_.moe_k_layer.empty()) { key += "|kl"; for (int v : m_.moe_k_layer) key += std::to_string(v); }
+        for (char& ch : key) if (ch == '\t' || ch == '\n') ch = ' ';
+        if (!calib.active || calib.key != key) {
+            calib.key = key;
+            calib.set_table(aco.cost);
+            calib.active = true;
+            calib.ms1 = 0; calib.online = 0;
+            const int need = 8;
+            if (!apex_calib_retune() && apex_calib_load(calib)) {
+                calib.source = "cache " + apex_calib_file();
+            } else if (cfg.hybrid()) {
+                calib.source = "built-in table (hybrid model: online update only)";
+            } else if (kv.max_seq - kv.len - 1 < need) {
+                calib.source = "built-in table (no context room to measure: online update only)";
+            } else {
+                std::vector<float> cbuf;
+                std::vector<int> cin, ccand;
+                auto calib_pass = [&](int T) -> double {   // one real verify pass at the current position (K/V beyond kv.len: overwritten later)
+                    cin.assign((size_t)T, last);
+                    for (int i = 1; i < T; i++) cin[i] = prompt[(size_t)(i - 1) % (size_t)P];
+                    ccand.assign((size_t)std::max(T, kRestMaxChain + 1), -1);
+                    for (int i = 0; i + 1 < T; i++) ccand[i] = cin[i + 1];
+                    ForwardOpts co; co.draft = false; co.use_res = true; co.logits_from = 0; co.greedy = greedy; co.screen_ok = screen_ok;
+                    if (aco.unionh && T > 1) { co.union_head = true; co.head_cand = ccand.data(); }
+                    if (cbuf.size() < (size_t)T * V) cbuf.resize((size_t)T * V);
+                    const auto c0 = Clock::now();
+                    m_.forward(cin.data(), T, kv.len, co, cbuf.data());
+                    return secs(c0, Clock::now()) * 1000.0;
+                };
+                double spent = 0;
+                if (apex_calib_measure(calib, calib_pass, &spent)) {
+                    char sb[64];
+                    std::snprintf(sb, sizeof sb, "measured in %.0f ms", spent);
+                    calib.source = sb;
+                    apex_calib_save(calib);
+                } else {
+                    calib.set_table(aco.cost);
+                    calib.ms1 = 0;
+                    calib.source = "built-in table (calibration implausible: online update only)";
+                }
+            }
+            std::fprintf(stderr, "[apex-calib] %s; T=1 %.2f ms; cost T=1..15: %s%s\n", calib.source.c_str(), calib.ms1, calib.row(calib.cost).c_str(), "");
+            std::fprintf(stderr, "[apex-calib] built-in table:  %s\n", calib.row(calib.table).c_str());
+        }
+        ccost = calib.cost;
+    }
 
     const auto t_dec0 = Clock::now();
     bool done = false;
@@ -290,7 +444,86 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
             }
             st.mtp_s += secs(t_m0, Clock::now());
         }
-        if (!rest_on && !mtp_on && Kc > 0) {
+        ApexChain::Prop cprop;
+        if (chain_on) {
+            chain.index(ctx);
+            cprop = chain.propose(ctx, aco.kmax);
+            if (dtc) {
+                dtc->feed(ctx);
+                dtc->anchor(cprop.src >= 0 ? cprop.m : 0, cprop.src);
+                if (dtc->usable()) {   // draft from the aligned cursor; the aligned run replaces the suffix match length
+                    const int m = std::max(dtc->run(), cprop.src == dtc->cursor() ? cprop.m : 0);
+                    cprop.src = dtc->cursor();
+                    cprop.m = std::max(2, m);
+                }
+                if (cprop.src >= 0) {
+                    dtc->draft(ctx, cprop.src, kApexChainMax, -1, dtc_buf);
+                    cprop.n = std::min({(int)dtc_buf.size(), (int)aco.kmax, kApexChainMax});
+                    for (int k = 0; k < cprop.n; k++) cprop.tok[k] = dtc_buf[k];
+                }
+            }
+            const int kc = std::max(0, std::min({aco.kmax, room - 1, opt.max_new_tokens - st.generated_tokens - 1}));
+            const int k = chain.choose(cprop, kc, ccost);
+            drafts.assign(cprop.tok, cprop.tok + k);
+            m_ng = k;
+        }
+        int etok[kApexChainMax], ebk[kApexChainMax];
+        double ee[kApexChainMax + 1];
+        int e_comp = 0;
+        bool e_src = false;
+        double e_pass_s = 0;
+        if (eag && chain_on) {
+            const int kcap = std::max(0, std::min({e_fixed ? e_fixed : e_kmax, room - 1, opt.max_new_tokens - st.generated_tokens - 1}));
+            const int kl = (int)drafts.size();
+            const double el = chain.expected(cprop, kl);
+            const double gl = el / ccost[kl + 1];
+            const bool lookup_strong = !e_fixed && kl > 0 && gl >= std::max(1.2, egate.gain_ema);
+            if (lookup_strong) e_look++;
+            else if (!e_fixed && egate.off_for > 0) egate.off_for--;
+            else if (r3_vgate >= 0.f && !e_fixed && !r3_oov.empty() && r3_oov_sum > r3_vgate * (float)r3_oov.size()) r3_vskip++;
+            else if (kcap > 0) {
+                const auto tc0 = Clock::now();
+                eag->catch_up(ctx, (int)ctx.size() - 2);   // pairs left over from passes without a drafter step
+                const auto tc1 = Clock::now();
+                e_catch_s += secs(tc0, tc1);
+                double prod = 1.0, bestg = std::max(1.0, gl);
+                ee[0] = 1.0;
+                for (int s = 1; s <= kcap; s++) {
+                    const int cls = s > 1;
+                    if (!e_fixed && s > 1) {   // could this step pay even if it is a likely one?
+                        const double aopt = std::min(0.95, egate.mean_a[1] + 0.15);
+                        if ((ee[s - 1] + prod * aopt) / (ccost[s + 1] + s * egate.d) <= bestg) break;
+                    }
+                    float conf = 0;
+                    const int tok = s == 1 ? eag->first(ctx, &conf) : eag->next(etok[s - 2], &conf);
+                    etok[s - 1] = tok;
+                    ebk[s - 1] = EagleGate::bucket(conf);
+                    e_comp = s;
+                    prod *= egate.a[cls][ebk[s - 1]];
+                    ee[s] = ee[s - 1] + prod;
+                    const double g = ee[s] / (ccost[s + 1] + s * egate.d);
+                    if (g > bestg) bestg = g;
+                    else if (!e_fixed) break;
+                }
+                e_pass_s = secs(tc1, Clock::now());
+                e_step_s += e_pass_s;
+                e_steps += e_comp;
+                int bk = 0;
+                double b = 1.0 / (ccost[1] + e_comp * egate.d);
+                for (int k = 1; k <= e_comp; k++) {
+                    const double g = ee[k] / (ccost[k + 1] + e_comp * egate.d);
+                    if (g > b * 1.0001) { b = g; bk = k; }
+                }
+                if (e_fixed) bk = e_comp;
+                const double blook = el / (ccost[kl + 1] + e_comp * egate.d);
+                if (e_fixed || kl == 0 || b > blook) {
+                    drafts.assign(etok, etok + bk);
+                    m_ng = 0;
+                    e_src = true;
+                }
+            }
+        }
+        if (!chain_on && !rest_on && !mtp_on && Kc > 0) {
             // ---- Stage A: n-gram lookahead
             if (so.ngram) {
                 ngram_.index_upto(ctx, ctx.size() - 1);
@@ -334,14 +567,15 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
         std::vector<int> in;
         in.push_back(last);
         in.insert(in.end(), drafts.begin(), drafts.end());
-        int cand_ids[kRestMaxChain + 1];
-        for (int i = 0; i < kRestMaxChain + 1; i++) cand_ids[i] = i < Kd ? drafts[i] : -1;   // cand[t] = the draft that position t must reproduce (last position: none)
+        std::vector<int> cand_ids(std::max(Kd + 1, kRestMaxChain + 1), -1);
+        for (int i = 0; i < Kd; i++) cand_ids[i] = drafts[i];   // cand[t] = the draft that position t must reproduce (last position: none)
         ForwardOpts vo; vo.draft = false; vo.use_res = true; vo.logits_from = 0; vo.greedy = greedy; vo.screen_ok = screen_ok;
         const auto t_f0 = Clock::now();
-        if (rest_on || (mtp_on && Kd > 0)) { vo.union_head = true; vo.head_cand = drafts.empty() ? nullptr : cand_ids; }   // union head: one shared 4-bit scan for all T positions (needs --screen-head)
+        if (rest_on || (mtp_on && Kd > 0) || (aco.unionh && lookup_greedy && Kd > 0)) { vo.union_head = true; vo.head_cand = drafts.empty() ? nullptr : cand_ids.data(); }   // union head: one shared screened scan for all T positions (needs --screen-head)
         m_.forward(in.data(), Kd + 1, n, vo, logits.data());
         const double verify_ms = secs(t_f0, Clock::now()) * 1000.0;
         if (rest_on) cost_model.observe(Kd + 1, secs(t_f0, Clock::now()) * 1000.0, (double)m_.unique_experts_last());
+        if (calib_on) calib.observe(Kd + 1, verify_ms);   // APEX RC1: online cost update
         st.verify_passes++;
         st.drafted += Kd;
         st.ngram_drafted += m_ng;
@@ -386,8 +620,27 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
             else { sampling_probs(L, V, opt.sampling, p); bonus = sample_from(p, rng); }
             emit.push_back(bonus);
         }
+        if (eag) {
+            eag->push_aux(m_.aux_rows.data(), accepted + 1);   // rows of the committed positions n .. n+accepted
+            if (e_comp > 0) {
+                for (int j = 0; j < std::min<int>(e_comp, (int)emit.size()); j++) {   // shadow calibration, also of computed but unverified drafts
+                    const bool hit = etok[j] == emit[j];
+                    egate.learn(j > 0, ebk[j], hit);
+                    if (!hit) break;
+                }
+                const double base = verify_ms / ccost[Kd + 1];
+                egate.base_ms = egate.base_ms > 0 ? 0.85 * egate.base_ms + 0.15 * base : base;
+                egate.d = std::clamp(0.85 * egate.d + 0.15 * (e_pass_s * 1000.0 / e_comp / egate.base_ms), 0.02, 0.6);
+                const bool was_on = egate.off_for == 0;
+                egate.account((1.0 + accepted) / (ccost[Kd + 1] + e_comp * egate.d), e_gate_on && !e_fixed);
+                if (was_on && egate.off_for > 0) e_off_periods++;
+                e_passes++;
+                if (e_src) { e_used++; e_drafted += Kd; e_accepted += accepted; }
+            }
+        }
         st.accepted += accepted;
         st.ngram_accepted += std::min(accepted, m_ng);
+        if (chain_on && !emit.empty()) chain.learn(cprop, emit.data(), (int)emit.size());
         if (mtp_on) {   // rows 0..accepted of the verify pass are real positions n..n+accepted: queue them as MTP entries (next token = emit[j])
             if (mstart + (int)mt.size() != n) fail("MTP: pending entries out of sync");
             const float* xr = m_.resid_buf();
@@ -420,6 +673,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
         for (int t : emit) {
             if (st.generated_tokens >= opt.max_new_tokens) { done = true; break; }
             ctx.push_back(t);
+            if (r3_vgate >= 0.f) r3_oov_push(t);
             if (rest_on) { gate_static.shadow_feed(t); gate_sess.shadow_feed(t); }
             st.generated_tokens++;
             const bool stop = is_stop(t);
@@ -447,7 +701,25 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
         for (int t = 1; t < 6; t++) std::fprintf(stderr, "%s%.2f", t > 1 ? "," : "", cost_model.tab[t]);
         std::fprintf(stderr, "\n");
     }
-    committed_.assign(ctx.begin(), ctx.begin() + std::min<size_t>(ctx.size(), (size_t)kv.len));
+    if (chain_on && lb::env_get("APEX_CALIB_LOG")) chain.print_calibration();
+    if (calib_on && lb::env_get("APEX_CALIB_LOG"))
+        std::fprintf(stderr, "[apex-calib] online (%ld updates): T=1 %.2f ms; cost T=1..15: %s\n", calib.online, calib.ms1, calib.row(calib.cost).c_str());
+    if (m_.moe_turbo.active()) {
+        const double n1 = (double)m_.moe_stat_tokens(), s1 = m_.moe_avg_experts() * n1;
+        std::fprintf(stderr, "[rc3-turbo] T=1 avg experts %.3f over %.0f token-layers\n", n1 > tst0 ? (s1 - tss0) / (n1 - tst0) : 0.0, n1 - tst0);
+    }
+    if (dtc) dtc->print_stats();
+    if (eag) {
+        if (r3_vgate >= 0.f) std::fprintf(stderr, "[eagle] vocabulary gate %.2f: %ld drafter steps skipped\n", r3_vgate, r3_vskip);
+        std::fprintf(stderr, "[eagle] verify_passes=%d draft_passes=%ld used=%ld drafted=%ld accepted=%ld steps=%ld step_ms=%.2f catchup_ms=%.1f d=%.3f base_ms=%.1f lookup_strong=%ld off_periods=%ld\n",
+                     (int)st.verify_passes, e_passes, e_used, e_drafted, e_accepted, e_steps, e_steps ? e_step_s * 1000.0 / e_steps : 0.0, e_catch_s * 1000.0, egate.d, egate.base_ms, e_look, e_off_periods);
+        m_.aux_layers.clear();
+        eag->set_history(ctx);
+    }
+    // prefix cache: never count the last emitted token. Its K/V exists only if it arrived as an accepted draft (otherwise ctx is one token longer than
+    // the KV cache). Counting it would make the next turn's prefill, and so which kernels computed that position (decode or prefill, not bit-identical),
+    // depend on where the drafts of the last pass came from: same greedy request, different reply with and without the drafter.
+    committed_.assign(ctx.begin(), ctx.begin() + std::min<size_t>(ctx.size() - 1, (size_t)kv.len));
     st.decode_s = secs(t_dec0, Clock::now());
     st.tokens_per_s = st.decode_s > 0 ? st.generated_tokens / st.decode_s : 0;
     st.head_screened = (int)(m_.head_screened_calls - scr0); st.head_full = (int)(m_.head_full_calls - full0);

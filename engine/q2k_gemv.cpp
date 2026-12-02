@@ -90,6 +90,9 @@ void qk_scalar(const QkView& v, const int8_t* q, size_t qs, const int16_t* b16, 
 #if defined(__x86_64__) || defined(_M_X64)
 #define QK_AVX2 __attribute__((target("avx2,fma,f16c")))
 
+static bool g_qk_q2ps = [] { const char* e = lb::env_get("APEX_Q2KPS"); return e && std::atoi(e) != 0; }();
+void qk_set_q2ps(bool on) { g_qk_q2ps = on; }
+
 namespace {
 alignas(32) uint8_t g_mask[12][32];   // 0..3: Q2_K/Q3_K (word 2j | 2j+1 of a 16-word vector), 4..11: Q4_K (word c replicated)
 [[maybe_unused]] bool g_mask_init = [] {
@@ -196,6 +199,63 @@ QK_AVX2 static void qk_group(const uint8_t* wg, int nsb, const int8_t* const* ap
     }
 }
 
+// APEX_Q2KPS (class A, opt-in): vpmaddubsw and vpmaddwd share one pipe on Zen 2, so the Q2_K pair scale is folded into the weights
+// (w' = sc * w <= 45, built once per chunk with vpshufb and shared by all slots). The int16 pair sums are then already scaled
+// (|.| <= 2 * 45 * 127 = 11430), two chunks are added in int16 (<= 22860, cannot saturate or wrap) and widened with ONE vpmaddwd.
+// Per int32 lane the value equals the sum of the reference kernel's two vpmaddwd lanes, so every float operation is unchanged.
+alignas(16) uint8_t g_q2tab[16][16];   // [scale][weight] = scale * (weight & 3)
+[[maybe_unused]] bool g_q2tab_init = [] {
+    for (int s = 0; s < 16; s++) for (int i = 0; i < 16; i++) g_q2tab[s][i] = (uint8_t)(s * (i & 3));
+    return true;
+}();
+
+template <int TG>
+QK_AVX2 static void qk_group_q2ps(const uint8_t* wg, int nsb, const int8_t* const* ap, const int16_t* const* bp, __m256 (*acc)[4]) {
+    constexpr int SB = kQkSbBytes[QK_Q2K];
+    const __m256i m3 = _mm256_set1_epi8(3), m15 = _mm256_set1_epi8(15), one16 = _mm256_set1_epi16(1);
+    for (int t = 0; t < nsb; t++) {
+        const uint8_t* gp = wg + (size_t)t * 4 * SB;
+        __m256i bs[TG];
+        for (int k = 0; k < TG; k++) bs[k] = _mm256_loadu_si256((const __m256i*)(bp[k] + t * 16));
+        for (int r = 0; r < 4; r++) {
+            const uint8_t* p = gp + r * SB;
+            __m256i is[TG];
+            for (int k = 0; k < TG; k++) is[k] = _mm256_setzero_si256();
+            const uint8_t* qp = p + 16;
+            const __m256i q0 = _mm256_loadu_si256((const __m256i*)qp), q1 = _mm256_loadu_si256((const __m256i*)(qp + 32));
+// chunk C: weight field (C & 3) of q0 / q1; lane 0 belongs to sub-block (C < 4 ? 0 : 8) + 2 (C & 3), lane 1 to the next one
+#define Q2PS_W(NAME, C)                                                                                                          \
+    __m256i NAME;                                                                                                               \
+    {                                                                                                                           \
+        constexpr int c = C, j = c & 3, sb0 = (c < 4 ? 0 : 8) + 2 * j;                                                          \
+        const __m256i v = c < 4 ? q0 : q1;                                                                                      \
+        const __m256i w = _mm256_and_si256(j == 0 ? v : _mm256_srli_epi16(v, 2 * j), m3);                                       \
+        const __m256i tab = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_load_si128((const __m128i*)g_q2tab[p[sb0] & 15])), \
+                                                    _mm_load_si128((const __m128i*)g_q2tab[p[sb0 + 1] & 15]), 1);                \
+        NAME = _mm256_shuffle_epi8(tab, w);                                                                                     \
+    }
+#define Q2PS_PAIR(A, B)                                                                                                          \
+    {                                                                                                                           \
+        Q2PS_W(wa, A) Q2PS_W(wb, B)                                                                                             \
+        for (int k = 0; k < TG; k++) {                                                                                          \
+            const __m256i xa = _mm256_maddubs_epi16(wa, _mm256_loadu_si256((const __m256i*)(ap[k] + t * 256 + 32 * (A))));      \
+            const __m256i xb = _mm256_maddubs_epi16(wb, _mm256_loadu_si256((const __m256i*)(ap[k] + t * 256 + 32 * (B))));      \
+            is[k] = _mm256_add_epi32(is[k], _mm256_madd_epi16(_mm256_add_epi16(xa, xb), one16));                                \
+        }                                                                                                                       \
+    }
+            Q2PS_PAIR(0, 1) Q2PS_PAIR(2, 3) Q2PS_PAIR(4, 5) Q2PS_PAIR(6, 7)
+#undef Q2PS_PAIR
+#undef Q2PS_W
+            const __m256 d = f16x(p + 80), dm = f16x(p + 82);
+            const __m256i mn16 = _mm256_cvtepu8_epi16(_mm_and_si128(_mm_srli_epi16(_mm_loadu_si128((const __m128i*)p), 4), _mm256_castsi256_si128(m15)));
+            for (int k = 0; k < TG; k++) {
+                acc[k][r] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(is[k]), d, acc[k][r]);
+                acc[k][r] = _mm256_fnmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(bs[k], mn16)), dm, acc[k][r]);
+            }
+        }
+    }
+}
+
 template <int TYPE, int TG>
 QK_AVX2 static void qk_pass(const QkView& v, const int8_t* q, size_t qs, const int16_t* b16, size_t bs, int e0, float* yE, size_t yst, int g0, int g1) {
     const int8_t* ap[TG];
@@ -205,7 +265,10 @@ QK_AVX2 static void qk_pass(const QkView& v, const int8_t* q, size_t qs, const i
     for (int g = g0; g < g1; g++) {
         __m256 acc[TG][4];
         for (int k = 0; k < TG; k++) for (int r = 0; r < 4; r++) acc[k][r] = _mm256_setzero_ps();
-        qk_group<TYPE, TG>(v.w + (size_t)g * v.nsb * 4 * SB, v.nsb, ap, bp, acc);
+        if constexpr (TYPE == QK_Q2K) {
+            if (TG >= 2 && g_qk_q2ps) qk_group_q2ps<TG>(v.w + (size_t)g * v.nsb * 4 * SB, v.nsb, ap, bp, acc);   // 1 slot: table build not shared, 20 % slower
+            else qk_group<TYPE, TG>(v.w + (size_t)g * v.nsb * 4 * SB, v.nsb, ap, bp, acc);
+        } else qk_group<TYPE, TG>(v.w + (size_t)g * v.nsb * 4 * SB, v.nsb, ap, bp, acc);
         for (int k = 0; k < TG; k++) for (int r = 0; r < 4; r++) yE[(size_t)(e0 + k) * yst + (size_t)g * 4 + r] = qk_hsum(acc[k][r]);
     }
 }

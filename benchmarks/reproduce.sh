@@ -32,7 +32,7 @@ if [ "$WHAT" = speed ] || [ "$WHAT" = all ]; then
     n=${NAMES[$i]}
     echo "== speed: $n"
     # shellcheck disable=SC2086
-    bash benchmarks/night/with_server.sh "$OUT/rss_speed_$n.txt" ${CMDS[$i]} -- python3 benchmarks/night/speed_bench.py --label "$n" --out "$OUT/speed_$n.json" --reps "${REPS:-3}"
+    bash benchmarks/harness/with_server.sh "$OUT/rss_speed_$n.txt" ${CMDS[$i]} -- python3 benchmarks/harness/speed_bench.py --label "$n" --out "$OUT/speed_$n.json" --reps "${REPS:-3}"
   done
 fi
 if [ "$WHAT" = eval ] || [ "$WHAT" = all ]; then
@@ -41,7 +41,7 @@ if [ "$WHAT" = eval ] || [ "$WHAT" = all ]; then
     e=${EVALS[$i]}
     echo "== eval (160 tasks): $n"
     # shellcheck disable=SC2086
-    bash benchmarks/night/with_server.sh "$OUT/rss_${RSS[$i]}.txt" ${CMDS[$i]} -- python3 benchmarks/eval_public/run_eval.py --label "$n" --report "$OUT/eval_$e.json"
+    bash benchmarks/harness/with_server.sh "$OUT/rss_${RSS[$i]}.txt" ${CMDS[$i]} -- python3 benchmarks/eval_public/run_eval.py --label "$n" --report "$OUT/eval_$e.json"
   done
 fi
 echo "raw results in $OUT (see the two commands at the top of this script)"

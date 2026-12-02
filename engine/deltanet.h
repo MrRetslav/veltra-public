@@ -15,6 +15,8 @@ void dn_head_step(int dk, int dv, const float* Sin, float* Sout, const float* q,
                   float* delta, float* o);
 // S = fma(k, delta, a * S), in place: exactly the state update of dn_head_step (used to roll the state forward from a log after a rejected draft).
 void dn_head_replay(int dk, int dv, float* S, const float* k, const float* delta, float a);
+// Sout = fma(k, delta, a * Sin) (Sin may equal Sout): the same update, but reading one buffer and writing another, so a rollback needs no copy first.
+void dn_head_replay2(int dk, int dv, const float* Sin, float* Sout, const float* k, const float* delta, float a);
 // Independent double-precision reference of one step (tests).
 void dn_head_step_ref(int dk, int dv, const double* Sin, double* Sout, const double* q, const double* k, const double* v, double a, double beta, double* o);
 

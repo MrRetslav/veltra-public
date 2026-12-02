@@ -45,6 +45,9 @@ void qk_avx2(const QkView& v, const int8_t* q, size_t qstride, const int16_t* b1
 void qk_avx2_wst(const QkView& v, const int8_t* q, size_t qstride, const int16_t* b16, size_t bstride, int E, float* yE, size_t yst, int g0, int g1, const float* ss = nullptr);
 #endif
 
+// APEX_Q2KPS (env LB_APEX_Q2KPS=1, or this setter in tests): pre-scaled u8 Q2_K kernel, bit-identical to the default one. x86 only.
+void qk_set_q2ps(bool on);
+
 // Reference dequantisation of one (row, superblock) to floats (used by tests; same formulas as gguf-py).
 void qk_dequant_row_sb(int type, const uint8_t* sb, float* out256);
 

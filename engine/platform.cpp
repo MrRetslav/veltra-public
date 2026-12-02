@@ -4,9 +4,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #if defined(_WIN32)
+#  ifndef _WIN32_WINNT
+#    define _WIN32_WINNT 0x0A00   // GetLogicalProcessorInformationEx (APEX RC1 physical_perf_cores)
+#  endif
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
 #  endif
@@ -223,6 +229,133 @@ uint64_t peak_rss_bytes() {
 int hardware_threads() {
     const unsigned n = std::thread::hardware_concurrency();
     return n ? (int)n : 1;
+}
+
+// ---- APEX RC1 (A2): physical (performance) core count
+#if defined(__linux__)
+static std::string rc1_read_small(const std::string& path) {
+    std::FILE* f = std::fopen(path.c_str(), "r");
+    if (!f) return std::string();
+    char buf[4096];
+    const size_t n = std::fread(buf, 1, sizeof buf - 1, f);
+    std::fclose(f);
+    buf[n] = 0;
+    std::string s(buf);
+    while (!s.empty() && (s.back() == '\n' || s.back() == ' ' || s.back() == '\r')) s.pop_back();
+    return s;
+}
+static std::vector<int> rc1_cpu_list(const std::string& s) {   // "0-3,8,10-11"
+    std::vector<int> r;
+    size_t i = 0;
+    while (i < s.size()) {
+        char* end = nullptr;
+        const long a = std::strtol(s.c_str() + i, &end, 10);
+        if (end == s.c_str() + i) break;
+        long b = a;
+        i = (size_t)(end - s.c_str());
+        if (i < s.size() && s[i] == '-') {
+            b = std::strtol(s.c_str() + i + 1, &end, 10);
+            i = (size_t)(end - s.c_str());
+        }
+        for (long c = a; c <= b && c < 65536; c++) r.push_back((int)c);
+        if (i < s.size() && s[i] == ',') i++;
+        else break;
+    }
+    return r;
+}
+#endif
+
+int physical_perf_cores(std::string* how) {
+    std::string src;
+    int n = 0;
+#if defined(__linux__)
+    std::vector<int> cpus = rc1_cpu_list(rc1_read_small("/sys/devices/system/cpu/online"));
+    src = "physical cores";
+    if (!cpus.empty()) {
+        const std::vector<int> pc = rc1_cpu_list(rc1_read_small("/sys/devices/cpu_core/cpus"));   // Intel hybrid: the P-core CPUs
+        if (!pc.empty()) {
+            std::vector<int> k;
+            for (int c : cpus) if (std::find(pc.begin(), pc.end(), c) != pc.end()) k.push_back(c);
+            if (!k.empty()) { cpus = k; src = "P-cores of a hybrid CPU"; }
+        }
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        if (sched_getaffinity(0, sizeof set, &set) == 0) {   // only the CPUs this process may run on
+            std::vector<int> k;
+            for (int c : cpus) if (c < CPU_SETSIZE && CPU_ISSET(c, &set)) k.push_back(c);
+            if (!k.empty() && k.size() < cpus.size()) src += ", affinity mask";
+            if (!k.empty()) cpus = k;
+        }
+        std::vector<std::pair<long, long>> cores;
+        for (int c : cpus) {
+            const std::string base = "/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/";
+            const std::string pk = rc1_read_small(base + "physical_package_id"), co = rc1_read_small(base + "core_id");
+            const std::pair<long, long> id = co.empty() ? std::make_pair(-1L - c, -1L) : std::make_pair(pk.empty() ? 0L : std::atol(pk.c_str()), std::atol(co.c_str()));
+            if (std::find(cores.begin(), cores.end(), id) == cores.end()) cores.push_back(id);
+        }
+        n = (int)cores.size();
+    }
+#elif defined(_WIN32)
+    DWORD len = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
+    if (len > 0) {
+        std::vector<unsigned char> buf(len);
+        if (GetLogicalProcessorInformationEx(RelationProcessorCore, (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*)buf.data(), &len)) {
+            std::vector<int> eff;   // EfficiencyClass per physical core (byte 1 of PROCESSOR_RELATIONSHIP; higher = faster core)
+            for (DWORD off = 0; off < len;) {
+                auto* e = (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*)(buf.data() + off);
+                if (e->Relationship == RelationProcessorCore) eff.push_back(((const unsigned char*)&e->Processor)[1]);
+                if (e->Size == 0) break;
+                off += e->Size;
+            }
+            if (!eff.empty()) {
+                const int mx = *std::max_element(eff.begin(), eff.end()), mn = *std::min_element(eff.begin(), eff.end());
+                n = mx == mn ? (int)eff.size() : (int)std::count(eff.begin(), eff.end(), mx);
+                src = mx == mn ? "physical cores" : "P-cores of a hybrid CPU";
+            }
+        }
+    }
+#endif
+    if (n <= 0) {   // unknown topology: the old heuristic (x86 with SMT: half the logical CPUs)
+        unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+#if defined(__x86_64__) || defined(_M_X64)
+        if (hw >= 8 && hw % 2 == 0) hw /= 2;
+#endif
+        n = (int)hw;
+        src = "topology unknown, logical CPUs (halved with SMT)";
+    }
+    if (how) *how = src;
+    return std::max(1, n);
+}
+
+uint64_t available_ram_bytes() {
+#if defined(__linux__)
+    std::FILE* f = std::fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    char line[256];
+    unsigned long long kb = 0;
+    while (std::fgets(line, sizeof line, f))
+        if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) break;
+    std::fclose(f);
+    return (uint64_t)kb * 1024;
+#elif defined(_WIN32)
+    MEMORYSTATUSEX ms;
+    ms.dwLength = sizeof ms;
+    return GlobalMemoryStatusEx(&ms) ? (uint64_t)ms.ullAvailPhys : 0;
+#else
+    return 0;
+#endif
+}
+
+uint64_t file_size_bytes(const std::string& path) {
+#if defined(_WIN32)
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (path.empty() || !GetFileAttributesExA(path.c_str(), GetFileExInfoStandard, &a)) return 0;
+    return ((uint64_t)a.nFileSizeHigh << 32) | a.nFileSizeLow;
+#else
+    struct stat st;
+    return !path.empty() && ::stat(path.c_str(), &st) == 0 ? (uint64_t)st.st_size : 0;
+#endif
 }
 
 }  // namespace veltra::plat

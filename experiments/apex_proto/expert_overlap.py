@@ -2,7 +2,7 @@
 """Apex experiment A: the size of the union of the routed experts over m consecutive tokens, per layer, on hf30 (teacher-forced on given text,
 routing dump of the engine: LB_DUMP_LAYERS writes per layer and token the K expert ids). Reports U_m for m = 1..5.
 
-  python3 benchmarks/apex_proto/expert_overlap.py --gen bin/veltra-gen --model M.vlt --work DIR --out overlap.json
+  python3 experiments/apex_proto/expert_overlap.py --gen bin/veltra-gen --model M.vlt --work DIR --out overlap.json
 """
 import argparse
 import json

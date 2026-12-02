@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds the newest ik_llama.cpp (official repository) the same way as the llama.cpp reference build: Release, GGML_NATIVE=ON, CPU only.
-#   bash benchmarks/night/build_ik.sh <dir>
+#   bash benchmarks/harness/build_ik.sh <dir>
 set -eu
 D=$1
 mkdir -p "$D"

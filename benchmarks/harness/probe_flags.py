@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Phase-1 timing probe of the CPU accelerator flags through veltra-gen (no server). One process per run, median of --reps.
 
-  python3 benchmarks/night/probe_flags.py --gen bin/veltra-gen --model M.vlt --out probe.json [--reps 3] [--only base,moek6,...]
+  python3 benchmarks/harness/probe_flags.py --gen bin/veltra-gen --model M.vlt --out probe.json [--reps 3] [--only base,moek6,...]
 """
 import argparse
 import json

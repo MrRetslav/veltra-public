@@ -1290,7 +1290,7 @@ st.streaming={ctrl:ctrl,chat:chat};
 setStreamingUI(true);
 var hist=buildHistory(chat.messages.slice(0,-1));
 var est=estTokens(hist.messages);
-var body={messages:hist.messages,stream:true,max_tokens:Math.max(64,Math.min(1024,effCtx()-est-32)),temperature:S.style==='creative'?0.7:0};
+var body={messages:hist.messages,stream:true,max_tokens:Math.max(64,effCtx()-est-32),temperature:S.style==='creative'?0.7:0};
 if(S.style==='creative')body.top_p=0.95;
 if(st.status&&st.status.model)body.model=st.status.model;
 var t0=performance.now(),tFirst=null,nTok=0,timings=null,usage=null,stopped=false,raf=0;

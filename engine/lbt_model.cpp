@@ -718,6 +718,18 @@ static void two_plane_flags(const LinJob* jobs, int nj, std::vector<uint8_t>& fl
     for (int j = 0; j < nj; j++) tot += (size_t)jobs[j].T;
     fl.assign(tot, 0);
     if (g_two_plane_crest <= 0.f) return;
+    if (apex_opts().prep && tot <= 32) {   // same serial scan, no offset / block vectors
+        size_t k = 0;
+        for (int j = 0; j < nj; j++)
+            for (int t = 0; t < jobs[j].T; t++, k++) {
+                const int n = jobs[j].w[0]->n;
+                float amax, ss;
+                absmax_sumsq(jobs[j].x + (size_t)t * n, n, &amax, &ss);
+                const float rms = std::sqrt(ss / (float)n);
+                fl[k] = (amax > g_two_plane_crest * rms && amax > 0.f) ? 1 : 0;
+            }
+        return;
+    }
     std::vector<size_t> off(nj + 1, 0);
     for (int j = 0; j < nj; j++) off[j + 1] = off[j] + (size_t)jobs[j].T;
     constexpr int kBlk = 8;
@@ -746,7 +758,9 @@ static void qk_forward_jobs(const LinJob* jobs, int nj, Isa isa, LinearScratch& 
     // per-superblock activation scales (prefill only, LinearScratch::tile_act): no second plane, scale folded into d / dmin by the weight-stationary kernel
     bool tile = s.tile_act && isa != Isa::Scalar;
     for (int j = 0; tile && j < nj; j++) for (int i = 0; tile && i < jobs[j].nw; i++) tile = jobs[j].w[i]->m % 8 == 0 && jobs[j].w[i]->n % kQkSuper == 0;
-    if (tile) s.tpf.assign(1, 0); else two_plane_flags(jobs, nj, s.tpf, pool);
+    const bool shared = nj > 0 && jobs[0].prep != nullptr;   // APEX_PREP: the slots exist already (all jobs of a call, T < 16 only)
+    if (shared && tile) fail("apex prep: not valid for tiled prefill");
+    if (tile || shared) s.tpf.assign(1, 0); else two_plane_flags(jobs, nj, s.tpf, pool);
     const uint8_t* tpf = s.tpf.data();
     size_t sstot = 0;
     size_t fbase = 0;
@@ -758,11 +772,12 @@ static void qk_forward_jobs(const LinJob* jobs, int nj, Isa isa, LinearScratch& 
             NibSub& sb = s.nsub.back();
             sb.nw = jb.nw; sb.T = std::min(sub_tokens(), jb.T - t0); sb.n = n; sb.ntile = n / kQkSuper;
             sb.x = jb.x + (size_t)t0 * n;
+            sb.prep = jb.prep; sb.ptok = shared ? jb.ptok + t0 : nullptr; sb.qp = nullptr; sb.bp = nullptr;
             int E = 0;
             for (int t = 0; t < sb.T; t++) {
                 sb.slot1[t] = E++;
                 sb.slot2[t] = -1;
-                if (!tile && tpf[fbase + t0 + t]) sb.slot2[t] = E++;
+                if (shared ? jb.prep->two[sb.ptok[t]] != 0 : (!tile && tpf[fbase + t0 + t])) sb.slot2[t] = E++;
             }
             sb.E = E;
             sb.qoff = qtot; qtot += (size_t)E * n;
@@ -788,6 +803,19 @@ static void qk_forward_jobs(const LinJob* jobs, int nj, Isa isa, LinearScratch& 
         NibSub& sb = s.nsub[k];
         const int n = sb.n;
         static thread_local std::vector<float> xs;
+        if (sb.prep) {
+            const ApexPrep& p = *sb.prep;
+            for (int t = 0; t < sb.T; t++) {
+                const size_t tk = (size_t)sb.ptok[t];
+                sb.sscale[sb.slot1[t]] = p.s[tk * 2];
+                if (sb.slot2[t] >= 0) sb.sscale[sb.slot2[t]] = p.s[tk * 2 + 1];
+                if (sb.T == 1) { sb.qp = &p.q[tk * 2 * n]; sb.bp = &p.b16[tk * 2 * (n / 16)]; continue; }   // zero copy
+                const size_t np = sb.slot2[t] >= 0 ? 2 : 1;
+                std::memcpy(Q + sb.qoff + (size_t)sb.slot1[t] * n, &p.q[tk * 2 * n], np * n);
+                std::memcpy(B + sb.aoff + (size_t)sb.slot1[t] * (n / 16), &p.b16[tk * 2 * (n / 16)], np * (n / 16) * 2);
+            }
+            return;
+        }
         for (int t = 0; t < sb.T; t++) {
             const float* xt = sb.x + (size_t)t * n;
             int8_t* q1 = Q + sb.qoff + (size_t)sb.slot1[t] * n;
@@ -836,7 +864,7 @@ static void qk_forward_jobs(const LinJob* jobs, int nj, Isa isa, LinearScratch& 
         v.type = w.qk.type; v.rows = m; v.nsb = w.qk.nsb; v.w = w.qk.w;
         float* yE = &s.yE[sb.yoff[tk.li]];
         const int g0 = tk.b0 * (kRowBlock / kQkGroupRows), g1 = std::min(m / kQkGroupRows, tk.b1 * (kRowBlock / kQkGroupRows));
-        qk_gemm(isa, v, Q + sb.qoff, (size_t)sb.n, B + sb.aoff, (size_t)(sb.n / 16), sb.E, yE, (size_t)m, g0, g1, tile ? 1 : wst_min, tile ? s.ss.data() + sb.ssoff : nullptr);
+        qk_gemm(isa, v, sb.qp ? sb.qp : Q + sb.qoff, (size_t)sb.n, sb.bp ? sb.bp : B + sb.aoff, (size_t)(sb.n / 16), sb.E, yE, (size_t)m, g0, g1, tile ? 1 : wst_min, tile ? s.ss.data() + sb.ssoff : nullptr);
         const int r0 = g0 * kQkGroupRows, r1 = g1 * kQkGroupRows;
         for (int t = 0; t < sb.T; t++) {
             float* o = sb.y[tk.li] + (size_t)t * m;
@@ -1046,5 +1074,7 @@ void linear_forward(const LbLinear& w, Isa isa, const float* x, int T, float* y,
         for (int t = 0; t < T; t++)
             for (int i = 0; i < w.m; i++) y[(size_t)t * w.m + i] += w.bias[i];
 }
+
+#include "apex_moe.inl"
 
 }  // namespace lb

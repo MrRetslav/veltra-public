@@ -25,18 +25,6 @@
         "ctx2000": 5.6
       }
     },
-    "veltra_vs_ikllama-rtr": {
-      "decode_pct": {
-        "ctx0": 2.1,
-        "ctx500": 2.4,
-        "ctx2000": 12.7
-      },
-      "pp_pct": {
-        "ctx0": -0.2,
-        "ctx500": 0.1,
-        "ctx2000": 6.7
-      }
-    },
     "veltra-pm_vs_llamacpp": {
       "decode_pct": {
         "ctx0": 51.1,
@@ -61,16 +49,28 @@
         "ctx2000": 33.7
       }
     },
-    "veltra-pm_vs_ikllama-rtr": {
+    "apex_vs_llamacpp": {
       "decode_pct": {
-        "ctx0": 34.2,
-        "ctx500": 36.0,
-        "ctx2000": 42.8
+        "ctx0": 103.7,
+        "ctx500": 98.3,
+        "ctx2000": 122.7
       },
       "pp_pct": {
-        "ctx0": 13.0,
-        "ctx500": 30.7,
-        "ctx2000": 35.0
+        "ctx0": 129.9,
+        "ctx500": 127.6,
+        "ctx2000": 122.1
+      }
+    },
+    "apex_vs_ikllama": {
+      "decode_pct": {
+        "ctx0": 83.7,
+        "ctx500": 74.7,
+        "ctx2000": 72.4
+      },
+      "pp_pct": {
+        "ctx0": 49.4,
+        "ctx500": 55.9,
+        "ctx2000": 52.2
       }
     }
   },
@@ -103,20 +103,6 @@
           "decode_tok_s": 15.43,
           "pp_tok_s": 83.16
         }
-      },
-      "ikllama_rtr": {
-        "ctx0": {
-          "decode_tok_s": 19.1,
-          "pp_tok_s": 92.94
-        },
-        "ctx500": {
-          "decode_tok_s": 18.18,
-          "pp_tok_s": 97.03
-        },
-        "ctx2000": {
-          "decode_tok_s": 15.38,
-          "pp_tok_s": 82.36
-        }
       }
     },
     "veltra_vs_ikllama": {
@@ -129,18 +115,6 @@
         "ctx0": 4.3,
         "ctx500": 1.9,
         "ctx2000": 5.1
-      }
-    },
-    "veltra_vs_ikllama-rtr": {
-      "decode_pct": {
-        "ctx0": 1.6,
-        "ctx500": 2.8,
-        "ctx2000": 11.6
-      },
-      "pp_pct": {
-        "ctx0": -2.2,
-        "ctx500": 1.3,
-        "ctx2000": 6.2
       }
     }
   },

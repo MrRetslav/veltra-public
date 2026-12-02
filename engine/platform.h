@@ -34,6 +34,9 @@ bool net_init(std::string* err);
 // Pins the calling thread to one logical CPU. Returns false when unsupported or refused.
 bool pin_current_thread(int cpu);
 int hardware_threads();
+// APEX RC1 (A2): physical cores usable by this process; on hybrid CPUs only the performance cores (Linux /sys/devices/cpu_core,
+// Windows EfficiencyClass). SMT siblings never count. `how` (optional) gets a short description of the source. Always >= 1.
+int physical_perf_cores(std::string* how = nullptr);
 
 // Directory of the running executable (no trailing slash); "." when unknown.
 std::string exe_dir();
@@ -46,5 +49,9 @@ bool open_url(const std::string& url);
 std::string app_data_dir();
 // Peak resident set size of this process in bytes (Linux VmHWM, Windows PeakWorkingSetSize); 0 when unknown.
 uint64_t peak_rss_bytes();
+// RAM the OS can give to a new allocation without swapping (Linux MemAvailable, Windows ullAvailPhys); 0 when unknown.
+uint64_t available_ram_bytes();
+// Size of a file in bytes (64-bit on every platform); 0 when it does not exist or cannot be read.
+uint64_t file_size_bytes(const std::string& path);
 
 }  // namespace veltra::plat

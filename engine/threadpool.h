@@ -5,12 +5,14 @@
 // word, so a worker that wakes late can never execute a task of a different run: its snapshot carries the old id.
 #pragma once
 #include <cstdlib>
+#include <cstdio>
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <type_traits>
 #include <vector>
@@ -36,14 +38,30 @@ inline void cpu_relax() {
 
 class ThreadPool {
 public:
-    explicit ThreadPool(int n_threads) {
+    explicit ThreadPool(int n_threads)
+        : hot_stride_(pool_pad() ? 64 : 8),
+          epoch_(*new (hot_.b + 0 * hot_stride_) std::atomic<uint32_t>(0)),
+          sleepers_(*new (hot_.b + 1 * hot_stride_) std::atomic<int>(0)),
+          word_(*new (hot_.b + 2 * hot_stride_) std::atomic<uint64_t>(0)),
+          fn_(*new (hot_.b + 3 * hot_stride_) std::atomic<const FnRef*>(nullptr)),
+          done_(*new (hot_.b + 4 * hot_stride_) std::atomic<int>(0)) {
         if (n_threads <= 0) {  // default: physical cores (x86 with SMT: half the logical CPUs), LB_THREADS overrides
             unsigned hw = std::max(1u, std::thread::hardware_concurrency());
 #if defined(__x86_64__) || defined(_M_X64)
             if (hw >= 8 && hw % 2 == 0) hw /= 2;
 #endif
             n_threads = (int)hw;
-            if (const char* e = lb::env_get("THREADS")) if (std::atoi(e) > 0) n_threads = std::atoi(e);
+            const char* ue = lb::env_get("THREADS");
+            const bool user = ue && std::atoi(ue) > 0;
+            if (user) n_threads = std::atoi(ue);
+            const char* at = lb::env_get("APEX_AUTOTHREADS");   // APEX RC1 (A2, set by --apex): physical P-cores; --threads / LB_THREADS win
+            if (!user && at && std::atoi(at) != 0) {
+                std::string how;
+                n_threads = veltra::plat::physical_perf_cores(&how);
+                static std::atomic<bool> said{false};
+                if (!said.exchange(true))
+                    std::fprintf(stderr, "[apex] threads: %d (%s, %u logical CPUs; --threads N overrides)\n", n_threads, how.c_str(), std::thread::hardware_concurrency());
+            }
         }
         n_ = n_threads;
         parse_pin();
@@ -73,6 +91,16 @@ public:
     }
 
 private:
+    struct FnRef { const void* obj; void (*call)(const void*, int); };
+    static bool pool_pad() { const char* e = lb::env_get("APEX_POOLPAD"); return e && std::atoi(e) != 0; }
+    struct alignas(64) HotBlock { unsigned char b[5 * 64]; };
+    HotBlock hot_;
+    const int hot_stride_;
+    std::atomic<uint32_t>& epoch_;
+    std::atomic<int>& sleepers_;
+    std::atomic<uint64_t>& word_;
+    std::atomic<const FnRef*>& fn_;
+    std::atomic<int>& done_;
     // LB_PIN=c0,c1,c2,... pins pool thread i to CPU c[i % len] (Linux only; default: no pinning, the scheduler decides)
     std::vector<int> pin_;
     void parse_pin() {
@@ -91,7 +119,6 @@ private:
         if (pin_.empty()) return;
         veltra::plat::pin_current_thread(pin_[i % pin_.size()]);   // pthread_setaffinity_np / SetThreadAffinityMask
     }
-    struct FnRef { const void* obj; void (*call)(const void*, int); };
     void run_ref(int n_tasks, const FnRef& fn) {
         const uint32_t id = ++run_id_;
         fn_.store(&fn, std::memory_order_relaxed);
@@ -145,13 +172,8 @@ private:
     std::vector<std::thread> workers_;
     std::mutex mu_;
     std::condition_variable cv_;
-    std::atomic<uint32_t> epoch_{0};
     std::atomic<bool> stop_{false};
-    std::atomic<int> sleepers_{0};
     uint32_t run_id_ = 0;  // only touched by the thread calling run()
-    std::atomic<uint64_t> word_{0};
-    std::atomic<const FnRef*> fn_{nullptr};
-    std::atomic<int> done_{0};
 };
 
 }  // namespace lb

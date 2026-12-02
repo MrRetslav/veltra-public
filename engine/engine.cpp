@@ -15,6 +15,7 @@
 #include "model_config.h"
 #include "search.h"
 #include "speculative.h"
+#include "apex_dtc.h"
 #include "tokenizer.h"
 #include "teal_text.h"
 #include "transformer.h"
@@ -42,6 +43,12 @@ class EngineImpl final : public Engine {
 public:
     EngineImpl(std::unique_ptr<LbtFile> file, ModelConfig cfg, std::unique_ptr<Tokenizer> tok, const EngineOptions& opt)
         : file_(std::move(file)), cfg_(std::move(cfg)), tok_(std::move(tok)) {
+        if (apex_dtc_wanted() && tok_) {   // APEX DTC (apex_dtc.h) re-tokenises replaced identifiers with the engine's own tokenizer
+            const Tokenizer* t = tok_.get();   // the hook points at the tokenizer of the most recently loaded engine
+            apex_dtc_set_tokenizer({[t](int id) { std::string s; t->append_token_bytes(id, &s, false); return s; },
+                                    [t](const std::string& s) { return t->encode(s, false); }});
+            std::fprintf(stderr, "[dtc] tokenizer hook set (LB_APEX_DTC=1)\n");
+        }
         isa_ = default_isa_for(*file_);
         const int want_ctx = std::max(512, std::min(opt.max_context, 32768));
         const int max_ctx = cfg_.max_position_embeddings > 0 ? std::min(cfg_.max_position_embeddings, want_ctx) : std::min(want_ctx, 2048);
@@ -66,6 +73,10 @@ public:
         if (cfg_.hybrid()) prefix_cache_ = false;   // the DeltaNet state has no per-position snapshot: every request prefills from position 0
         model_->moe_turbo.apply(opt.turbo, opt.moe_alpha, opt.moe_min_k, opt.moe_kmax, opt.moe_mass, opt.moe_edge, opt.moe_edge_k, opt.moe_prefill_prune);
         model_->moe_k = std::max(0, opt.moe_k);
+        if (opt.rc3_nrm > 0) {
+            model_->rc3_nrm = opt.rc3_nrm;
+            std::fprintf(stderr, "[apex] router weights normalised over the top %d (moe-k %d)\n", model_->rc3_nrm, model_->moe_k);
+        }
         for (size_t p = 0; p < opt.moe_k_layers.size();) {
             model_->moe_k_layer.push_back(std::max(0, std::atoi(opt.moe_k_layers.c_str() + p)));
             const size_t c = opt.moe_k_layers.find(',', p);
@@ -109,6 +120,7 @@ public:
         if (!prefix_cache_) { slots_[0].tokens.clear(); slots_[1].tokens.clear(); }
         if (opt.search.n > 1) return generate_search(prompt, opt, cb, reuse);
         SpecDecoder dec(*model_);
+        dec.kv_slot = active_;
         GenStats st;
         try {
             st = dec.run(prompt, opt, cfg_.eos_token_ids, [&](int id) {

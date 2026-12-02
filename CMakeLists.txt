@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 # Veltra (formerly LittleBit-Turbo): bare-metal MoE inference engine.
-project(Veltra LANGUAGES C CXX)
+project(Veltra VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -65,6 +65,10 @@ add_library(littlebit_core STATIC ${LB_CORE_SRC})
 target_include_directories(littlebit_core PUBLIC engine)
 find_package(Threads REQUIRED)
 target_link_libraries(littlebit_core PUBLIC Threads::Threads)
+if(WIN32)
+  # engine/platform.cpp (sockets, open_url, peak RSS) is used by every tool since APEX (memory check, physical cores)
+  target_link_libraries(littlebit_core PUBLIC ws2_32 shell32 psapi)
+endif()
 target_compile_options(littlebit_core PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${LB_WARN};${LB_OPT}>")
 
 # Binaries were renamed lb_selftest / lb_gen / lb_server -> veltra-selftest / veltra-gen / veltra-server (25 Nov 2026).

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Apex step 2.1: (a) the stand-alone bandwidth probe (membw.cpp) and (b) the real engine with and without thread pinning, interleaved.
 
-  python3 benchmarks/apex_proto/step2_mem.py --gen bin/veltra-gen --model M.vlt --out apex_step2_mem.json
+  python3 experiments/apex_proto/step2_mem.py --gen bin/veltra-gen --model M.vlt --out apex_step2_mem.json
 """
 import argparse
 import json
