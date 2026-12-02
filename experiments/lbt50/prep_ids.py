@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Calibration (fit) and held-out token files for the LBT-50 probes. Sources are repository text only; none of it is evaluation material.
 
-  python3 benchmarks/lbt50/prep_ids.py --gen bin/veltra-gen --model M.vlt --out DIR [--tokens 300]
+  python3 experiments/lbt50/prep_ids.py --gen bin/veltra-gen --model M.vlt --out DIR [--tokens 300]
 """
 import argparse
 import json

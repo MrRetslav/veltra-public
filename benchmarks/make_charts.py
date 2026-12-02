@@ -28,15 +28,20 @@ from matplotlib.colors import to_rgba  # noqa: E402
 from matplotlib.patches import FancyBboxPatch, Patch, PathPatch, Rectangle  # noqa: E402
 from matplotlib.lines import Line2D  # noqa: E402
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from chartlib import round_bars, tag  # noqa: E402,F401
+
 ap = argparse.ArgumentParser()
 ap.add_argument("--results", required=True)
 ap.add_argument("--out", required=True)
 ap.add_argument("--theme", choices=("both", "light", "dark"), default="both")
+ap.add_argument("--pareto-beta", action="store_true", help="also draw the dense pareto_beta overview (off by default; the tables are in docs/EXPERIMENTS.md)")
 a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
 if a.theme == "both":   # one process per theme keeps the drawing code free of theme switching
     for theme in ("light", "dark"):
-        subprocess.run([sys.executable, os.path.abspath(__file__), "--results", a.results, "--out", a.out, "--theme", theme], check=True)
+        subprocess.run([sys.executable, os.path.abspath(__file__), "--results", a.results, "--out", a.out, "--theme", theme]
+                       + (["--pareto-beta"] if a.pareto_beta else []), check=True)
     sys.exit(0)
 DARK = a.theme == "dark"
 
@@ -149,12 +154,7 @@ def score_note():
 
 def foot_lines():
     """Two short lines under every speed chart: what was measured, and what has to be read next to it. The details are in the README."""
-    q = {i: quality[i]["passed"] for i in quality}
-    lines = ["Qwen3-30B-A3B  \u00b7  %s, CPU only, 8 threads  \u00b7  the engines run different model files" % HW.split(" (")[0]]
-    if all(i in q for i in ("veltra", "veltra-pm", "llamacpp", "ikllama")):
-        lines.append("Tasks passed of %d: Veltra %d, llama.cpp %d, ik_llama.cpp %d  \u00b7  --pareto-max (beta) %d, changes answers"
-                     % (quality["veltra"]["total"], q["veltra"], q["llamacpp"], q["ikllama"], q["veltra-pm"]))
-    return lines
+    return ["Qwen3-30B-A3B  \u00b7  %s, CPU only, 8 threads  \u00b7  the engines run different model files" % HW.split(" (")[0]]
 
 
 def caption(fig, notes, width=150):
@@ -179,42 +179,6 @@ def frame(fig, title, subtitle, notes, left=0.07, right=0.985, legend=None, ncol
                    handlelength=1.0, handleheight=1.0, columnspacing=1.6)
         top = 1.55
     fig.subplots_adjust(left=left, right=right, top=1 - top / h, bottom=(cap + 0.5) / h, **adjust)
-
-
-def tag(artists, direction):
-    """Marks bars whose far end gets rounded when the figure is saved: "up" for columns, "right" for horizontal bars."""
-    for r in artists:
-        r.set_gid(direction)
-
-
-def round_bars(fig):
-    """Replaces the tagged rectangles by shapes with two rounded corners at the data end; the baseline end stays square."""
-    fig.canvas.draw()
-    radius = 5.0 * fig.dpi / 100.0
-    for ax in fig.axes:
-        for r in [x for x in ax.patches if isinstance(x, Rectangle) and x.get_gid() in ("up", "right")]:
-            x, y, w, h = r.get_x(), r.get_y(), r.get_width(), r.get_height()
-            if w == 0 or h == 0:
-                continue
-            (x0, y0), (x1, y1) = ax.transData.transform([(x, y), (x + w, y + h)])
-            lo_x, hi_x, lo_y, hi_y = min(x0, x1), max(x0, x1), min(y0, y1), max(y0, y1)
-            q = min(radius, (hi_x - lo_x) / 2, (hi_y - lo_y) / 2)
-            if r.get_gid() == "up" and h > 0:
-                v = [(lo_x, lo_y), (lo_x, hi_y - q), (lo_x, hi_y), (lo_x + q, hi_y), (hi_x - q, hi_y), (hi_x, hi_y), (hi_x, hi_y - q),
-                     (hi_x, lo_y), (lo_x, lo_y)]
-            elif r.get_gid() == "up":   # a negative column: round the bottom
-                v = [(lo_x, hi_y), (lo_x, lo_y + q), (lo_x, lo_y), (lo_x + q, lo_y), (hi_x - q, lo_y), (hi_x, lo_y), (hi_x, lo_y + q),
-                     (hi_x, hi_y), (lo_x, hi_y)]
-            else:
-                v = [(lo_x, hi_y), (hi_x - q, hi_y), (hi_x, hi_y), (hi_x, hi_y - q), (hi_x, lo_y + q), (hi_x, lo_y), (hi_x - q, lo_y),
-                     (lo_x, lo_y), (lo_x, hi_y)]
-            codes = [Path.MOVETO, Path.LINETO, Path.CURVE3, Path.CURVE3, Path.LINETO, Path.CURVE3, Path.CURVE3, Path.LINETO,
-                     Path.CLOSEPOLY]
-            shape = PathPatch(Path(ax.transData.inverted().transform(v), codes), transform=ax.transData, facecolor=r.get_facecolor(),
-                              edgecolor=r.get_edgecolor(), linewidth=r.get_linewidth(), linestyle=r.get_linestyle(), hatch=r.get_hatch(),
-                              zorder=r.get_zorder())
-            r.remove()
-            ax.add_patch(shape)
 
 
 def save(fig, name):
@@ -322,13 +286,8 @@ if cols and modes:
     leg = [Patch(label="Veltra standard", **bar_style("veltra"))]
     if "veltra-pm" in modes:
         leg.append(Patch(label="--pareto-max (beta, changes answers)", **bar_style("veltra-pm")))
-    snote = ""
-    if SAME:
-        s = improvements["same_session_default"]["veltra_vs_ikllama-rtr"]
-        snote = ("Standard vs -rtr in one session: decode %s, prompt %s."
-                 % tuple(" / ".join("%+.1f%%" % s[key][c] for c in CTX).replace("-", "\u2212") for key in ("decode_pct", "pp_pct")))
     frame(fig, "How much faster is Veltra?", "Median speed compared with the other engine. 0% = equal, higher = Veltra faster.",
-          foot_lines() + [snote], left=0.02, legend=leg, ncol=2, hspace=0.42, wspace=0.07)
+          foot_lines(), left=0.02, legend=leg, ncol=2, hspace=0.42, wspace=0.07)
     save(fig, "improvement_percent")
 
 # 4) quality right next to speed
@@ -360,8 +319,7 @@ if quality:
         ax.set_xticklabels([])
         ax.spines["bottom"].set_visible(False)
         ax.tick_params(axis="both", length=0)
-    frame(fig, "Speed and quality together", "--pareto-max (beta, off by default) is faster in this run, and it changes answers.", foot_lines()[:1]
-          + ["A small public set of 160 tasks: it compares settings, it is not a general intelligence benchmark."], left=0.22, wspace=0.08)
+    frame(fig, "Speed and quality together", "Decode speed next to the score on 160 tasks. --pareto-max (beta) changes answers.", foot_lines(), left=0.22, wspace=0.08)
     save(fig, "quality_vs_speed")
 
 # 5) memory and footprint
@@ -396,9 +354,7 @@ if mem:
         ax.tick_params(axis="both", length=0)
     leg = [Patch(facecolor=INK2, label="RAM, solid: speed run"), Patch(facecolor="none", edgecolor=INK2, hatch="////",
                                                                       label="RAM, hatched: 160-task run")]
-    frame(fig, "Memory and size", "Smaller is better.", foot_lines()[:1]
-          + ["In the 160-task run llama-server keeps a prompt cache in memory by default (up to 8 GiB); without it was not measured."],
-          left=0.19, legend=leg, ncol=2, wspace=0.1)
+    frame(fig, "Memory and size", "Smaller is better.", foot_lines(), left=0.19, legend=leg, ncol=2, wspace=0.1)
     save(fig, "memory_and_footprint")
 
 # 6) one technique, measured on its own: screening the output head
@@ -427,8 +383,7 @@ if feas and feas.get("C_lm_head"):
         ax.spines["bottom"].set_visible(False)
         ax.tick_params(axis="both", length=0)
     frame(fig, "Screened output head", "A separate probe with all experts: do not compare with the other charts.",
-          ["Qwen3-30B-A3B  \u00b7  Ryzen 9 3900, CPU, 8 threads, shared machine  \u00b7  median of %d runs" % feas["C_lm_head"]["reps"],
-           "Screening uses a probabilistic margin: no proof that it always picks the same token as the full head."],
+          ["Qwen3-30B-A3B  \u00b7  Ryzen 9 3900, CPU, 8 threads  \u00b7  median of %d runs" % feas["C_lm_head"]["reps"]],
           left=0.2, wspace=0.08)
     save(fig, "output_head")
 
@@ -664,5 +619,5 @@ def pareto_beta_chart(std_rounds, pm_rounds, raw_std, raw_pm):
 
 
 inputs = (round_files("veltra"), round_files("paretomax2"), load("raw", "eval_hf30_base.json"), load("raw", "eval_hf30_pmax6s2.json"))
-if all(x is not None for x in (lap, gpu, sweep) + inputs) and all(i in quality for i in ("veltra", BETA, "llamacpp")):
+if a.pareto_beta and all(x is not None for x in (lap, gpu, sweep) + inputs) and all(i in quality for i in ("veltra", BETA, "llamacpp")):
     pareto_beta_chart(*inputs)

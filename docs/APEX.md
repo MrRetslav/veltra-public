@@ -68,6 +68,15 @@ APEX speeds up greedy requests (temperature 0). Sampled requests run normally; t
   the number of memory channels set the ceiling. All numbers below come from one desktop (Ryzen 9 3900, two-channel DDR4, 8 threads).
   **Laptop numbers are not measured yet.**
 
+## Notes
+- `--apex` changes answers, like Pareto mode: an internal 160-task run passed 148 tasks (`--pareto-max` 147 in the same run, on the research
+  build; the release build was checked for identical tokens, not scored again).
+- `--apex-exact` is lossless only relative to `--pareto-max`, which itself runs the top 6 of 8 experts and a screened output head.
+- The drafter is a published EAGLE-3 head (MIT) that you convert once with `scripts/eagle_convert.py`; no weights ship with Veltra. Its draft
+  vocabulary covers English and code better than Dutch, so the speed-up on Dutch text is smaller.
+- The APEX figure in the README comes from its own model file and its own run (INT4 attention without calibration, [model card](../MODEL_CARD.md));
+  compared with the standard-mode table, which used another export, it is indicative.
+
 ## Measured (release build, 1 December 2026)
 Pending: the release-build yardstick (9 prompts, 3 repetitions, all settings in one round) is still running.
 

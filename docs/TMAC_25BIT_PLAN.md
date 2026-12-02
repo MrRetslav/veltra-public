@@ -1,6 +1,6 @@
 # LUT ("T-MAC style") kernels for low-bit weights: what was measured and what a v0.2 format would need
 
-Source: `benchmarks/apex_proto/q2kernels.cpp` on the reference server (Ryzen 9 3900, Zen 2, AVX2), exact integer kernels, no scales, counters from
+Source: `experiments/apex_proto/q2kernels.cpp` on the reference server (Ryzen 9 3900, Zen 2, AVX2), exact integer kernels, no scales, counters from
 `perf_event_open`. **Only 2-bit weights were built and measured; a 2.5-bit kernel was not built.** Nothing below is an engine speedup.
 
 ## Measured (2048 columns, int8 activations)
@@ -25,7 +25,7 @@ are shared by the rows of a tile (or none inside a tile). That is a new format: 
   lookups and a blend per index, roughly doubling the shuffle work. A cleaner way to spend bits is **two additive 4-bit codebooks over 4 weights**
   (2 bits per weight plus scales): the same instruction mix as LUT32 with a learned codebook (`docs/LBT50_MATH.md`, method 2).
 - Quality decides first: the format only makes sense if its output error on held-out activations is at or below the current Q2_K weights
-  (measured per matrix by `benchmarks/lbt50/novel.py`).
+  (measured per matrix by `experiments/lbt50/novel.py`).
 
 ## Order of work for v0.2 (only if method 2 passes its gate)
 1. Quantiser for the tiled additive-codebook layout, verified against the numpy reference used in the experiment.

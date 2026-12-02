@@ -1,6 +1,6 @@
 #!/bin/bash
 # Starts ONE server on 127.0.0.1:8097, runs a client command against it, stops exactly that server and records its peak RSS.
-#   bash benchmarks/night/with_server.sh <rss file> <server binary and args...> -- <client command...>
+#   bash benchmarks/harness/with_server.sh <rss file> <server binary and args...> -- <client command...>
 # The server gets --host 127.0.0.1 --port 8097 appended. Refuses to run when 8097 is taken. Never touches other processes.
 set -u
 RSS=$1; shift

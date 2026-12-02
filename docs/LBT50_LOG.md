@@ -2,7 +2,7 @@
 
 Goal: 50+ tok/s for Qwen3-30B-A3B class models on the existing machine (Ryzen 9 3900, 8 threads) without noticeable loss of quality.
 Rules: only measured numbers count; a change must lower the bytes read by the memory layout, be faster in an interleaved A/B on the same box, and
-keep the quality (160-task public set plus output-distribution checks). Experiments live in `benchmarks/apex_proto/`, `benchmarks/lbt50/` and
+keep the quality (160-task public set plus output-distribution checks). Experiments live in `experiments/apex_proto/`, `experiments/lbt50/` and
 `engine/budget_probe.cpp`; the default decoder stays bit-identical. The calibration and held-out text of these experiments came from files of
 the development repository, some of which are not published, so these tables cannot be reproduced exactly from the public files.
 
@@ -12,7 +12,7 @@ the development repository, some of which are not published, so these tables can
 
 ## Correction to the first review
 The "hard upper bound" for a shared basis in that review holds only for the **unweighted** Frobenius error. What matters is the error
-on real activations, `||(W - W')x||^2`, whose spectrum can be much more favourable. `benchmarks/lbt50/matrices.py` measures that version on
+on real activations, `||(W - W')x||^2`, whose spectrum can be much more favourable. `experiments/lbt50/matrices.py` measures that version on
 held-out activations; it is the deciding test, not the unweighted one.
 
 ## Experiments and decision rules (written before the results)
@@ -96,7 +96,7 @@ squared error of the layer's MoE output against the current model, held-out:
 | R4, s=256 | 5.48 | 0.090 / 0.077 | 0.106 / 0.089 | 0.066 / 0.060 |
 Cells are "refit down columns / original down columns". **The closed-form refit does not help**; keeping the original columns of the selected
 neurons is as good or better (the refit result also goes through 4-bit requantisation). That is simpler: a shadow is a neuron subset.
-Open at this point: errors compound over 48 layers. Next test, decision rule written before the run (`benchmarks/lbt50/pick_shadow.py`): emulate
+Open at this point: errors compound over 48 layers. Next test, decision rule written before the run (`experiments/lbt50/pick_shadow.py`): emulate
 the neuron subsets inside the engine on all layers (`--shadow-full R --shadow-masks`, same bytes read, quality only); of the variants with at
 most 5.5 expert reads take the lowest held-out KL; only if it beats uniform `--moe-k 6` run the 160-task set.
 

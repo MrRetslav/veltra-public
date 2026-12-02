@@ -2,7 +2,7 @@
 """Apex experiment C: how much wall time the LM head takes on hf30 in decode: unscreened int8 head, 4-bit screened head, 2-bit screened head.
 Uses the engine's own per-part profile (LB_PROFILE); decode tok/s comes from separate runs without profiling. Configurations are interleaved.
 
-  python3 benchmarks/apex_proto/head_profile.py --gen bin/veltra-gen --model M.vlt --out head.json
+  python3 experiments/apex_proto/head_profile.py --gen bin/veltra-gen --model M.vlt --out head.json
 """
 import argparse
 import json
