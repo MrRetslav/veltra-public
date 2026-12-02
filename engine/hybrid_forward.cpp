@@ -318,4 +318,75 @@ void Transformer::hyb_shared_expert(const LayerWeights& w, int T, bool use_res) 
     });
 }
 
+// ------------------------------------------------------------------------------------------------- prefix-cache snapshots
+namespace {
+// rows [0, n) of every (layer, head) block: full-stride array (stride `full` rows) <-> compact array (stride `n` rows); a row is `w` elements
+template <class T> void kv_save(const T* full_arr, T* compact, size_t blocks, size_t full, size_t n, size_t w) {
+    for (size_t b = 0; b < blocks; b++) std::memcpy(compact + b * n * w, full_arr + b * full * w, n * w * sizeof(T));
+}
+template <class T> void kv_load(T* full_arr, const T* compact, size_t blocks, size_t full, size_t n, size_t w) {
+    for (size_t b = 0; b < blocks; b++) std::memcpy(full_arr + b * full * w, compact + b * n * w, n * w * sizeof(T));
+}
+}  // namespace
+
+bool Transformer::hyb_snapshot_save(HybSnapshot* s, int pos) {
+    if (!hybrid_ || pos <= 0 || pos > kv_.max_seq) return false;
+    if (dn_pending_) hyb_commit(dn_pend_T_);   // the whole pending chain is kept: just the buffer swap
+    if (dn_pos_ != pos) return false;
+    const ModelConfig& c = cfg_;
+    s->pos = pos; s->mode = kv_.mode; s->kv_layers = kv_.layers; s->kv_heads = kv_.kv_heads; s->head_dim = kv_.head_dim; s->nb = kv_.nb; s->max_seq = kv_.max_seq;
+    s->S.assign(c.num_layers, AlignedVec<float>()); s->conv.assign(c.num_layers, AlignedVec<float>());
+    for (int l = 0; l < c.num_layers; l++) {
+        if (layers_[l].full) continue;
+        const DnLayerState& st = dn_[l];
+        s->S[l] = st.S[st.cur];
+        s->conv[l] = st.conv[st.cur];
+    }
+    const size_t blocks = (size_t)kv_.layers * kv_.kv_heads, P = (size_t)pos, hd = (size_t)kv_.head_dim, ms = (size_t)kv_.max_seq, nb = (size_t)kv_.nb;
+    if (kv_.mode == KvMode::Int8) {
+        s->k8.resize(blocks * P * hd); s->v8.resize(blocks * P * hd); s->ks.resize(blocks * P * nb); s->vs.resize(blocks * P * nb);
+        kv_save(kv_.k8.data(), s->k8.data(), blocks, ms, P, hd);
+        kv_save(kv_.v8.data(), s->v8.data(), blocks, ms, P, hd);
+        kv_save(kv_.ks.data(), s->ks.data(), blocks, ms, P, nb);
+        kv_save(kv_.vs.data(), s->vs.data(), blocks, ms, P, nb);
+    } else {
+        s->kf.resize(blocks * P * hd); s->vf.resize(blocks * P * hd);
+        kv_save(kv_.kf.data(), s->kf.data(), blocks, ms, P, hd);
+        kv_save(kv_.vf.data(), s->vf.data(), blocks, ms, P, hd);
+    }
+    return true;
+}
+
+bool Transformer::hyb_snapshot_restore(const HybSnapshot& s) {
+    if (!hybrid_ || s.pos <= 0 || s.pos > kv_.max_seq) return false;
+    if (s.mode != kv_.mode || s.kv_layers != kv_.layers || s.kv_heads != kv_.kv_heads || s.head_dim != kv_.head_dim || s.nb != kv_.nb || s.max_seq != kv_.max_seq) return false;
+    const ModelConfig& c = cfg_;
+    if ((int)s.S.size() != c.num_layers) return false;
+    for (int l = 0; l < c.num_layers; l++) {
+        if (layers_[l].full) continue;
+        DnLayerState& st = dn_[l];
+        if (s.S[l].size() != st.S[st.cur].size()) return false;
+        if (s.conv[l].size() != st.conv[st.cur].size()) return false;
+    }
+    for (int l = 0; l < c.num_layers; l++) {
+        if (layers_[l].full) continue;
+        DnLayerState& st = dn_[l];
+        std::memcpy(st.S[st.cur].data(), s.S[l].data(), s.S[l].size() * 4);
+        std::memcpy(st.conv[st.cur].data(), s.conv[l].data(), s.conv[l].size() * 4);
+    }
+    const size_t blocks = (size_t)kv_.layers * kv_.kv_heads, P = (size_t)s.pos, hd = (size_t)kv_.head_dim, ms = (size_t)kv_.max_seq, nb = (size_t)kv_.nb;
+    if (kv_.mode == KvMode::Int8) {
+        kv_load(kv_.k8.data(), s.k8.data(), blocks, ms, P, hd);
+        kv_load(kv_.v8.data(), s.v8.data(), blocks, ms, P, hd);
+        kv_load(kv_.ks.data(), s.ks.data(), blocks, ms, P, nb);
+        kv_load(kv_.vs.data(), s.vs.data(), blocks, ms, P, nb);
+    } else {
+        kv_load(kv_.kf.data(), s.kf.data(), blocks, ms, P, hd);
+        kv_load(kv_.vf.data(), s.vf.data(), blocks, ms, P, hd);
+    }
+    dn_pos_ = s.pos; dn_pending_ = false;
+    kv_.len = s.pos;
+    return true;
+}
+
 }  // namespace lb

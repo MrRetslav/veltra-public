@@ -142,7 +142,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
     // ---- MTP (native multi-token prediction block, greedy argmax requests only): drafts come from the model's own MTP layer, verification is the
     // usual exact batched forward, so the output is token-identical to plain greedy decoding. MTP entry i = (hidden of position i, token i+1) at
     // RoPE position i; its K/V must exist for every position, so the prompt is run through the MTP layer too (one extra layer of prefill).
-    const bool mtp_on = so.mtp && greedy && opt.sampling.top_p >= 1.f && opt.sampling.top_k <= 0 && m_.mtp_available() && reuse == 0;
+    const bool mtp_on = so.mtp && greedy && opt.sampling.top_p >= 1.f && opt.sampling.top_k <= 0 && m_.mtp_available() && (reuse == 0 || reuse_mtp_valid);
     static const int mtp_hn = lb::env_get("MTP_H") ? std::atoi(lb::env_get("MTP_H")) : 1;        // main hidden into MTP: 0 = pre output_norm, 1 = post output_norm
     static const int mtp_rn = lb::env_get("MTP_R") ? std::atoi(lb::env_get("MTP_R")) : 1;        // recursive (2nd draft) hidden: 0 = pre mtp.norm, 1 = post mtp.norm (measured: 1 is better, 93% vs 79% on code)
     static const int mtp_fixed = lb::env_get("MTP_FIXED") ? std::atoi(lb::env_get("MTP_FIXED")) : -1;   // experiments: force k drafts per pass (-1 = byte accountant)
@@ -225,8 +225,11 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
         ForwardOpts fo; fo.logits_from = 1 << 30;
         kv.len = reuse;
         const int chunk = prefill_chunk();
-        for (int i = reuse; i < P - 1; i += chunk) {
-            int c = std::min(chunk, P - 1 - i);
+        // Chunk plan: boundaries at multiples of `chunk` (the same for every prompt, so a resumed prefill splits the rest exactly like a cold one) plus one
+        // extra boundary at snap_at (hybrid prefix cache snapshot position). Prefill results do not depend on where pieces of >= 16 tokens are cut.
+        for (int i = reuse; i < P - 1;) {
+            int c = std::min(cfg.hybrid() ? chunk - i % chunk : chunk, P - 1 - i);   // (other models: unchanged, pieces start at `reuse`)
+            if (snap_at > i) c = std::min(c, snap_at - i);
             fo.logits_from = c;
             m_.forward(&prompt[i], c, i, fo, nullptr);
             kv.len += c;
@@ -240,6 +243,8 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
                 m_.mtp_step(mh.data(), &prompt[i + 1], c, i, mtp_hn, false, nullptr);
                 st.mtp_s += secs(t_m0, Clock::now());
             }
+            if (on_snapshot && snap_at > 0 && i + c == snap_at) on_snapshot(snap_at, mtp_on);   // hybrid prefix cache: model state right after position snap_at
+            i += c;
         }
         mh.clear();
         mstart = P - 1;

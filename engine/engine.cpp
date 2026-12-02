@@ -7,6 +7,8 @@
 #include <cstdlib>
 
 #include <fstream>
+#include <memory>
+#include <mutex>
 #include <sstream>
 
 #include "binary_gemv.h"
@@ -70,7 +72,14 @@ public:
         if (const char* e = lb::env_get("THINKING")) thinking_ = e[0] != '0';
         prefix_cache_ = opt.prefix_cache != 0;
         if (const char* e = lb::env_get("PREFIX_CACHE")) prefix_cache_ = e[0] != '0';
-        if (cfg_.hybrid()) prefix_cache_ = false;   // the DeltaNet state has no per-position snapshot: every request prefills from position 0
+        // Hybrid models cannot rewind their DeltaNet state, so the two-slot KV swap below stays off. They get snapshot prefix caching instead (hyb_*):
+        // the state at the end of the last whole prefill chunk of a prompt is saved, a later prompt that starts with the same tokens resumes from it.
+        if (cfg_.hybrid()) {
+            hyb_on_ = prefix_cache_;   // --prefix-cache / VELTRA_PREFIX_CACHE=0|1
+            if (const char* e = lb::env_get("PREFIX_CACHE_SLOTS")) hyb_max_ = std::max(1, std::atoi(e));
+            if (const char* e = lb::env_get("PREFIX_MARGIN")) hyb_margin_ = std::max(0, std::atoi(e));
+            prefix_cache_ = false;
+        }
         model_->moe_turbo.apply(opt.turbo, opt.moe_alpha, opt.moe_min_k, opt.moe_kmax, opt.moe_mass, opt.moe_edge, opt.moe_edge_k, opt.moe_prefill_prune);
         model_->moe_k = std::max(0, opt.moe_k);
         if (opt.rc3_nrm > 0) {
@@ -116,11 +125,32 @@ public:
         struct TealStats { Transformer& m; ~TealStats() { if (m.teal_active() && lb::env_get("TEAL_STATS")) std::fprintf(stderr, "[veltra] %s\n", m.teal_report().c_str()); } } teal_stats{*model_};
         Detok detok(*tok_, true);
         bool cancelled = false;
-        const int reuse = prefix_cache_ ? select_slot(prompt) : 0;
+        const bool hyb = hyb_on_ && opt.search.n <= 1;
+        bool reuse_mtp = false;
+        const auto t_sel0 = std::chrono::steady_clock::now();
+        int reuse = hyb ? hyb_select(prompt, &reuse_mtp) : (prefix_cache_ ? select_slot(prompt) : 0);
+        const double sel_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sel0).count();
         if (!prefix_cache_) { slots_[0].tokens.clear(); slots_[1].tokens.clear(); }
         if (opt.search.n > 1) return generate_search(prompt, opt, cb, reuse);
         SpecDecoder dec(*model_);
         dec.kv_slot = active_;
+        double save_ms = 0;
+        if (hyb) {
+            dec.reuse_mtp_valid = reuse_mtp;
+            const int chunk = prefill_chunk();
+            // snapshot position: at least hyb_margin_ tokens before the end of the prompt (the chat template re-renders the tail of the previous turn, e.g. the
+            // generation prompt), and at least 16 tokens away from the chunk boundaries: prefill forwards of < 16 tokens use other kernels (other float order)
+            // than the >= 16 ones, so the pieces on both sides of the snapshot have to stay >= 16 tokens, the same as in a cold prefill (see hyb_hit_ok)
+            const int snap = hyb_snap_pos((int)prompt.size() - 1 - hyb_margin_, chunk);
+            if (snap >= 64 && snap >= reuse + 64) {   // (a piece [reuse, snap) shorter than 16 tokens would run the other kernels)
+                dec.snap_at = snap;
+                dec.on_snapshot = [&](int pos, bool mtp_valid) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    hyb_store(prompt, pos, chunk, mtp_valid);
+                    save_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                };
+            }
+        }
         GenStats st;
         try {
             st = dec.run(prompt, opt, cfg_.eos_token_ids, [&](int id) {
@@ -130,11 +160,14 @@ public:
             }, reuse);
         } catch (...) {
             slots_[active_].tokens.clear();
+            hyb_hit_ = nullptr;
             throw;
         }
+        hyb_hit_ = nullptr;
         slots_[active_].tokens = dec.committed();
         slots_[active_].stamp = ++clock_;
         st.cached_tokens = reuse;
+        if (hyb && lb::env_get("DEBUG_PC")) std::fprintf(stderr, "[pc-hyb] P=%zu cached=%d restore_ms=%.1f save_ms=%.1f snap_at=%d entries=%zu prefill_s=%.2f\n", prompt.size(), reuse, sel_ms, save_ms, dec.snap_at, hyb_cache_.size(), st.prefill_s);
         if (cancelled) st.finish_reason = "cancelled";
         if (model_->moe_turbo.active() && model_->moe_stat_tokens() > 0)
             std::fprintf(stderr, "[moe-turbo] avg experts/token-layer %.3f over %ld decode tokens*layers\n", model_->moe_avg_experts(), model_->moe_stat_tokens());
@@ -255,6 +288,80 @@ private:
         if (lb::env_get("DEBUG_PC")) std::fprintf(stderr, "[pc] L=%d,%d pick=%d active=%d tok0=%zu tok1=%zu P=%zu\n", L[0], L[1], pick, active_, slots_[0].tokens.size(), slots_[1].tokens.size(), prompt.size());
         return L[pick];
     }
+
+    // ---- hybrid snapshot prefix cache. An entry holds the tokens [0, pos] (pos + 1 tokens: the MTP K/V of position pos - 1 depends on token pos) and the model
+    // state at pos. generate() calls are serialised by the server (gen_mu); hyb_mu_ only protects the entry list.
+    struct HybEntry { std::vector<int> tokens; HybSnapshot snap; int chunk = 0; bool mtp_valid = false; uint64_t stamp = 0; };
+    // Exactness rule. A cold prefill cuts the prompt at multiples of `chunk`; a resumed one cuts at the snapshot position S too. Cutting a piece of >= 16
+    // tokens in two pieces of >= 16 tokens does not change a single bit (tested: engine/pctest.cpp), but pieces of < 16 tokens run other kernels. So:
+    // S is either on a chunk boundary or at least 16 tokens from both neighbouring boundaries (hyb_snap_pos), and a resumed prefill must not end with a
+    // piece of < 16 tokens that a cold prefill would have run inside a bigger piece (hyb_hit_ok; E = number of tokens to prefill = prompt size - 1).
+    static int hyb_snap_pos(int target, int chunk) {
+        if (target <= 0) return 0;
+        const int b = (target / chunk) * chunk, r = target - b;
+        if (r == 0) return target;
+        if (chunk < 32) return b;
+        if (r < 16) return b;
+        if (r > chunk - 16) return b + chunk - 16;
+        return target;
+    }
+    static bool hyb_hit_ok(int S, int E, int chunk) {
+        if (S > E) return false;
+        if (S % chunk == 0 || S == E) return true;
+        const int next = (S / chunk) * chunk + chunk;
+        return std::min(next, E) - S >= 16;
+    }
+    // Longest entry whose tokens are a prefix of `prompt` (and whose position leaves at least the last prompt token to feed): restore it, return its position.
+    int hyb_select(const std::vector<int>& prompt, bool* mtp_valid) {
+        std::lock_guard<std::mutex> lk(hyb_mu_);
+        hyb_hit_ = nullptr;
+        const int chunk = prefill_chunk();
+        HybEntry* best = nullptr;
+        size_t lcp_best = 0;
+        for (auto& e : hyb_cache_) {
+            const size_t n = e->tokens.size();
+            size_t k = 0;
+            const size_t lim = std::min(n, prompt.size());
+            while (k < lim && e->tokens[k] == prompt[k]) k++;
+            lcp_best = std::max(lcp_best, k);
+            if (e->chunk != chunk || n < 2 || k != n || n > prompt.size()) continue;   // n tokens = pos + 1; pos <= P - 1
+            if (!hyb_hit_ok(e->snap.pos, (int)prompt.size() - 1, chunk)) continue;
+            if (best && n <= best->tokens.size()) continue;
+            best = e.get();
+        }
+        if (lb::env_get("DEBUG_PC")) std::fprintf(stderr, "[pc-hyb] select: P=%zu entries=%zu best_lcp=%zu hit=%d\n", prompt.size(), hyb_cache_.size(), lcp_best, best ? (int)best->snap.pos : 0);
+        if (!best) return 0;
+        if (!model_->hyb_snapshot_restore(best->snap)) return 0;
+        best->stamp = ++clock_;
+        hyb_hit_ = best;
+        *mtp_valid = best->mtp_valid;
+        return best->snap.pos;
+    }
+    // Called from inside the prefill loop right after the chunk that ended at `pos`.
+    void hyb_store(const std::vector<int>& prompt, int pos, int chunk, bool mtp_valid) {
+        auto e = std::make_unique<HybEntry>();
+        if (!model_->hyb_snapshot_save(&e->snap, pos)) return;
+        e->tokens.assign(prompt.begin(), prompt.begin() + pos + 1);
+        e->chunk = chunk; e->mtp_valid = mtp_valid; e->stamp = ++clock_;
+        std::lock_guard<std::mutex> lk(hyb_mu_);
+        for (size_t i = 0; i < hyb_cache_.size();) {   // the entry this request resumed from (and any duplicate) is superseded by its extension
+            const HybEntry* o = hyb_cache_[i].get();
+            const bool prefix_of_new = o->tokens.size() <= e->tokens.size() && std::equal(o->tokens.begin(), o->tokens.end(), e->tokens.begin());
+            if (o == hyb_hit_ || (prefix_of_new && o->tokens.size() == e->tokens.size())) hyb_cache_.erase(hyb_cache_.begin() + i); else i++;
+        }
+        hyb_hit_ = nullptr;
+        hyb_cache_.push_back(std::move(e));
+        while ((int)hyb_cache_.size() > hyb_max_) {
+            size_t v = 0;
+            for (size_t i = 1; i < hyb_cache_.size(); i++) if (hyb_cache_[i]->stamp < hyb_cache_[v]->stamp) v = i;
+            hyb_cache_.erase(hyb_cache_.begin() + v);
+        }
+    }
+    std::vector<std::unique_ptr<HybEntry>> hyb_cache_;
+    HybEntry* hyb_hit_ = nullptr;
+    std::mutex hyb_mu_;
+    bool hyb_on_ = false;
+    int hyb_max_ = 3, hyb_margin_ = 16;
 
     KvCache spare_;
     Slot slots_[2];

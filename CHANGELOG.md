@@ -18,6 +18,8 @@
   running; built-in fallback. It is a timing table, not a model calibration.
 - Hybrid DeltaNet models: a rejected speculative draft now rolls the recurrent state back in one pass (read the committed buffer, write the new one)
   instead of copying the whole state first. Identical output (checked on greedy `--mtp 1` answers and in the self-test); about 5% faster on Qwen3.6-35B-A3B with `--apex --mtp 1`.
+- Prompt cache for hybrid DeltaNet models: a request that extends the previous prompt of its conversation reads only the new tokens (about 10x less
+  prefill per agent step on Qwen3.6-35B-A3B, identical answers; `VELTRA_PREFIX_CACHE=0` turns it off, see docs/ENGINE.md).
 - APEX thread default: physical cores, performance cores only on Intel hybrid CPUs, no pinning; `--threads` wins.
 - Free-RAM check before an APEX model is loaded (`VELTRA_APEX_MEMCHECK=0` skips it).
 - Runtime ISA dispatch also in the drafter: CPUs without AVX2 fall back to plain code instead of stopping.

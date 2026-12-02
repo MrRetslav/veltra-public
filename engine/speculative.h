@@ -59,6 +59,11 @@ public:
     GenStats run(const std::vector<int>& prompt, const GenOptions& opt, const std::vector<int>& eos_ids, const TokenSink& sink, int reuse = 0);
     // Tokens whose K/V are valid in the KV cache after the last run() (prompt + generated, minus the not-yet-fed last token).
     const std::vector<int>& committed() const { return committed_; }
+    // Hybrid prefix cache (engine.cpp): reuse_mtp_valid says the restored prefix [0, reuse) also holds MTP K/V (so MTP drafting may stay on for reuse > 0).
+    // snap_at > 0: after the prefill chunk that ends exactly at that position, on_snapshot(snap_at, mtp_valid) is called (the engine saves the model state there).
+    bool reuse_mtp_valid = false;
+    int snap_at = 0;
+    std::function<void(int, bool)> on_snapshot;
     int kv_slot = 0;   // which prefix-cache slot the KV cache in use belongs to (the EAGLE drafter keeps one draft state per slot)
 private:
     std::vector<int> committed_;

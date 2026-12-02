@@ -1,0 +1,35 @@
+{
+ "model": "Qwen3.6-35B-A3B (hybrid DeltaNet + MoE), Ryzen 9 3900, 8 threads, greedy, 128 new tokens, one repetition per prompt, 2026-12-01",
+ "prompts": [
+  "code: LRU cache class",
+  "prose: how a hash map handles collisions",
+  "copy: repeat a code block and add a function",
+  "json: array of 5 users"
+ ],
+ "tok_s": {
+  "plain": [
+   15.7863,
+   15.5142,
+   16.1499,
+   15.6544
+  ],
+  "mtp": [
+   22.4608,
+   20.7924,
+   23.5251,
+   24.7144
+  ],
+  "apex_mtp": [
+   31.1541,
+   31.4607,
+   36.6271,
+   30.3947
+  ]
+ },
+ "flags": {
+  "plain": "(none)",
+  "mtp": "--mtp 1 (exact)",
+  "apex_mtp": "--apex --mtp 1 (changes answers)"
+ },
+ "note": "plain/mtp from one round at 22:27 UTC, apex_mtp from a round at 22:31 UTC the same evening on the shared test server"
+}

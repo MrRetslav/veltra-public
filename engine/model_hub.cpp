@@ -4,6 +4,7 @@
 #include "catalog.h"
 #include "hf_convert.h"
 #include "lb_common.h"
+#include "platform.h"
 #include "sha256.h"
 
 #include <algorithm>
@@ -30,8 +31,10 @@
 #  include <wininet.h>
 #else
 #  include <csignal>
+#  include <fcntl.h>
 #  include <spawn.h>
 #  include <sys/wait.h>
+#  include <unistd.h>
 extern char** environ;
 #endif
 
@@ -84,6 +87,9 @@ const CatalogEntry kCatalog[] = {
      "Qwen/Qwen3-0.6B", "", "Piepklein en snel; voor testen en simpele vragen. Maakt vaker fouten.", "Qwen/Qwen3-0.6B", 1, 1514735660ull},
     {"qwen3-1.7b", "Qwen3-1.7B", "qwen3-1.7b.vlt", "2B dense", "Q4_K + INT8 embeddings", 1.07, 24.9, true,
      "Qwen/Qwen3-1.7B", "", "Klein allround model; past op bijna elke pc.", "Qwen/Qwen3-1.7B", 2, 4074988000ull},
+    {"qwen3-1.7b-abliterated", "Qwen3-1.7B-abliterated (huihui-ai)", "qwen3-1.7b-abliterated.vlt", "2B dense", "Q4_K + INT8 embeddings", 1.07, 24.9, false,
+     "huihui-ai/Qwen3-1.7B-abliterated", "", "Qwen3-1.7B zonder weigeringen (community-versie, abliteration). Vraagt een Hugging Face-login.",
+     "huihui-ai/Qwen3-1.7B-abliterated", 1, 3452619099ull},
     {"qwen3-4b", "Qwen3-4B", "qwen3-4b.vlt", "4B dense", "Q4_K + INT8 embeddings", 2.35, 10.0, false,
      "Qwen/Qwen3-4B", "", "Middenmaat voor een laptop met 8 GB RAM.", "Qwen/Qwen3-4B", 3, 8056428000ull},
     {"qwen3-8b", "Qwen3-8B", "qwen3-8b.vlt", "8,2B dense", "Q4_K + INT8 embeddings", 4.92, 5.0, false,
@@ -99,7 +105,7 @@ const CatalogEntry kCatalog[] = {
 // Attention shape per catalog id (layers with a KV cache, KV heads, head size), read from the model files / configs.
 struct KvShape { const char* id; int layers, kv_heads, head_dim; };
 const KvShape kKvShapes[] = {
-    {"qwen3-0.6b", 28, 8, 128}, {"qwen3-1.7b", 28, 8, 128}, {"qwen3-4b", 36, 8, 128}, {"qwen3-8b", 36, 8, 128},
+    {"qwen3-0.6b", 28, 8, 128}, {"qwen3-1.7b", 28, 8, 128}, {"qwen3-1.7b-abliterated", 28, 8, 128}, {"qwen3-4b", 36, 8, 128}, {"qwen3-8b", 36, 8, 128},
     {"qwen3-30b-a3b", 48, 4, 128}, {"qwen3.6-35b-a3b", 10, 2, 256},
 };
 // int8 KV cache: per layer, KV head and position, head_dim bytes for K and V plus one f32 scale each per 16 dims.
@@ -114,6 +120,7 @@ double kv_gib(const char* id, int ctx) {
 struct HfPin { const char* id; const char* rev; };
 const HfPin kHfPins[] = {
     {"qwen3-0.6b", "c1899de289a04d12100db370d81485cdf75e47ca"}, {"qwen3-1.7b", "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e"},
+    {"qwen3-1.7b-abliterated", "e72bde46bac62686d0d17baaf46780c76444e7a2"},
     {"qwen3-4b", "1cfa9a7208912126459214e8b04321603b3df60c"}, {"qwen3-8b", "b968826d9c46dd6066d109eabc6255188de91218"},
 };
 struct HfFile { const char* id; const char* name; uint64_t size; const char* sha256; };
@@ -126,6 +133,10 @@ const HfFile kHfFiles[] = {
     {"qwen3-1.7b", "tokenizer.json", 11422654, kTokSha},
     {"qwen3-1.7b", "model-00001-of-00002.safetensors", 3441185608ull, "169ad53ec313c3a34b06c0809216e4fc072cce444a5d4ff2b59690d064130ed5"},
     {"qwen3-1.7b", "model-00002-of-00002.safetensors", 622329984ull, "912becff8d60672aa8628ef08c05898d9adf17c2ad4ae3caf99b065622fdeff9"},
+    {"qwen3-1.7b-abliterated", "config.json", 762, ""}, {"qwen3-1.7b-abliterated", "generation_config.json", 232, ""},
+    {"qwen3-1.7b-abliterated", "tokenizer_config.json", 5643, ""}, {"qwen3-1.7b-abliterated", "chat_template.jinja", 4200, ""},
+    {"qwen3-1.7b-abliterated", "tokenizer.json", 11422654, kTokSha},
+    {"qwen3-1.7b-abliterated", "model.safetensors", 3441185608ull, "0e0ca82899a53d9e21e1950dfec5d03fda7a62808946638625db6f4423e88951"},
     {"qwen3-4b", "config.json", 726, ""}, {"qwen3-4b", "generation_config.json", 239, ""}, {"qwen3-4b", "tokenizer_config.json", 9732, ""},
     {"qwen3-4b", "tokenizer.json", 11422654, kTokSha},
     {"qwen3-4b", "model-00001-of-00003.safetensors", 3957900840ull, "328a91d3122359d5547f9d79521205bc0a46e1f79a792dfe650e99fc2d651223"},
@@ -211,13 +222,82 @@ struct Dl {
 };
 Dl& dl() { static Dl d; return d; }
 
+// Hugging Face login for gated models: env VELTRA_HF_TOKEN / HF_TOKEN, else the first line of <data dir>/hf_token.txt. It is sent to
+// huggingface.co only, never to the CDN hosts a download is redirected to, and never logged or shown.
+bool is_hf_url(const std::string& url) { return url.rfind("https://huggingface.co/", 0) == 0; }
+
+std::string hf_token() {
+    std::string t;
+    const char* e = lb::env_get("HF_TOKEN");
+    if (!e || !*e) e = std::getenv("HF_TOKEN");
+    if (e && *e) {
+        t = e;
+    } else if (std::FILE* f = std::fopen((plat::app_data_dir() + "/hf_token.txt").c_str(), "rb")) {
+        char buf[512];
+        const size_t n = std::fread(buf, 1, sizeof buf - 1, f);
+        std::fclose(f);
+        t.assign(buf, n);
+        const size_t nl = t.find_first_of("\r\n");
+        if (nl != std::string::npos) t.resize(nl);
+    }
+    while (!t.empty() && std::isspace((unsigned char)t.back())) t.pop_back();
+    while (!t.empty() && std::isspace((unsigned char)t.front())) t.erase(t.begin());
+    for (char c : t)
+        if (!(std::isalnum((unsigned char)c) || c == '_' || c == '-' || c == '.')) return std::string();   // not a token: no header injection
+    return t;
+}
+
+std::string hf_login_hint(bool had_token) {
+    if (had_token) return " - Hugging Face weigert dit token: controleer het token en accepteer de voorwaarden op de modelpagina";
+    return " - dit model vraagt een Hugging Face-login: accepteer de voorwaarden op de modelpagina, maak een 'read'-token en zet het in " +
+           plat::app_data_dir() + "/hf_token.txt (of zet VELTRA_HF_TOKEN)";
+}
+
 #if defined(_WIN32)
+// Opens `url` for reading. Without a token this is InternetOpenUrl. With one, redirects are followed by hand and the token goes to
+// huggingface.co only: the signed CDN address a download is redirected to gets the Range header and nothing else.
+HINTERNET open_for_read(HINTERNET net, const std::string& url0, const std::string& range, const std::string& token) {
+    const DWORD flags = INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_UI;
+    if (token.empty()) return InternetOpenUrlA(net, url0.c_str(), range.empty() ? nullptr : range.c_str(), range.empty() ? 0 : (DWORD)-1L, flags, 0);
+    std::string url = url0;
+    for (int hop = 0; hop < 6; hop++) {
+        char host[256] = {0}, path[4096] = {0}, extra[4096] = {0};
+        URL_COMPONENTSA uc;
+        std::memset(&uc, 0, sizeof uc);
+        uc.dwStructSize = sizeof uc;
+        uc.lpszHostName = host; uc.dwHostNameLength = sizeof host;
+        uc.lpszUrlPath = path; uc.dwUrlPathLength = sizeof path;
+        uc.lpszExtraInfo = extra; uc.dwExtraInfoLength = sizeof extra;
+        if (!InternetCrackUrlA(url.c_str(), (DWORD)url.size(), 0, &uc) || uc.nScheme != INTERNET_SCHEME_HTTPS) return nullptr;
+        HINTERNET conn = InternetConnectA(net, host, uc.nPort, nullptr, nullptr, INTERNET_SERVICE_HTTP, 0, 0);   // closed together with `net`
+        if (!conn) return nullptr;
+        const std::string target = std::string(path) + extra;
+        HINTERNET req = HttpOpenRequestA(conn, "GET", target.c_str(), nullptr, nullptr, nullptr, flags | INTERNET_FLAG_NO_AUTO_REDIRECT | INTERNET_FLAG_SECURE, 0);
+        if (!req) return nullptr;
+        std::string hdr = range;
+        if (std::strcmp(host, "huggingface.co") == 0) hdr += "Authorization: Bearer " + token + "\r\n";
+        if (!HttpSendRequestA(req, hdr.empty() ? nullptr : hdr.c_str(), (DWORD)hdr.size(), nullptr, 0)) { InternetCloseHandle(req); return nullptr; }
+        char code_s[32];
+        DWORD len = sizeof code_s, idx = 0;
+        const int code = HttpQueryInfoA(req, HTTP_QUERY_STATUS_CODE, code_s, &len, &idx) ? std::atoi(code_s) : 0;
+        if (code != 301 && code != 302 && code != 303 && code != 307 && code != 308) return req;
+        std::vector<char> loc(8192);
+        len = (DWORD)loc.size(); idx = 0;
+        const bool have_loc = HttpQueryInfoA(req, HTTP_QUERY_LOCATION, loc.data(), &len, &idx) != 0;
+        InternetCloseHandle(req);
+        if (!have_loc) return nullptr;
+        url = std::string(loc.data(), len);
+        if (!url.empty() && url[0] == '/') url = std::string("https://") + host + url;
+    }
+    return nullptr;
+}
+
 bool fetch_to_file(const std::string& url, const std::string& part, uint64_t have, std::string* err) {
+    const std::string token = is_hf_url(url) ? hf_token() : std::string();
     HINTERNET net = InternetOpenA("Veltra/1.0", INTERNET_OPEN_TYPE_PRECONFIG, nullptr, nullptr, 0);
     if (!net) { *err = "InternetOpen failed"; return false; }
     const std::string range = have ? "Range: bytes=" + std::to_string(have) + "-\r\n" : std::string();
-    HINTERNET h = InternetOpenUrlA(net, url.c_str(), range.empty() ? nullptr : range.c_str(), range.empty() ? 0 : (DWORD)-1L,
-                                   INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE | INTERNET_FLAG_NO_UI, 0);
+    HINTERNET h = open_for_read(net, url, range, token);
     if (!h) { InternetCloseHandle(net); *err = "cannot open URL (" + std::to_string(GetLastError()) + ")"; return false; }
     char buf[64];
     DWORD len = sizeof buf, idx = 0;
@@ -225,7 +305,11 @@ bool fetch_to_file(const std::string& url, const std::string& part, uint64_t hav
     if (HttpQueryInfoA(h, HTTP_QUERY_STATUS_CODE, buf, &len, &idx)) {
         const int code = std::atoi(buf);
         resumed = have && code == 206;
-        if (code >= 400) { InternetCloseHandle(h); InternetCloseHandle(net); *err = "HTTP " + std::to_string(code); return false; }
+        if (code >= 400) {
+            InternetCloseHandle(h); InternetCloseHandle(net);
+            *err = "HTTP " + std::to_string(code) + ((code == 401 || code == 403) && is_hf_url(url) ? hf_login_hint(!token.empty()) : std::string());
+            return false;
+        }
     }
     len = sizeof buf; idx = 0;
     uint64_t expect = 0, wrote = 0;
@@ -258,9 +342,25 @@ bool fetch_to_file(const std::string& url, const std::string& part, uint64_t hav
 bool fetch_to_file(const std::string& url, const std::string& part, uint64_t have, std::string* err) {
     // curl as a child process (argv, no shell). Progress = size of the .part file, polled while curl runs.
     // "-C -" continues an existing partial file with a Range request
-    const char* argv[] = {"curl", "-fsSL", "--max-redirs", "5", "--retry", "2", "-C", "-", "-o", part.c_str(), url.c_str(), nullptr};
+    // A Hugging Face token goes to curl in a private header file (not on the command line); curl drops an Authorization header when a
+    // redirect leaves the host.
+    struct Unlink { std::string p; ~Unlink() { if (!p.empty()) std::remove(p.c_str()); } } hdr_guard;
+    const std::string token = is_hf_url(url) ? hf_token() : std::string();
+    std::string hdr_arg;
+    if (!token.empty()) {
+        const std::string hdr_file = part + ".hdr";
+        const int fd = ::open(hdr_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        const std::string line = "Authorization: Bearer " + token + "\n";
+        if (fd < 0 || ::write(fd, line.data(), line.size()) != (ssize_t)line.size()) { if (fd >= 0) ::close(fd); *err = "cannot write the token file"; return false; }
+        ::close(fd);
+        hdr_guard.p = hdr_file;
+        hdr_arg = "@" + hdr_file;
+    }
+    std::vector<const char*> argv = {"curl", "-fsSL", "--max-redirs", "5", "--retry", "2", "-C", "-"};
+    if (!hdr_arg.empty()) { argv.push_back("-H"); argv.push_back(hdr_arg.c_str()); }
+    argv.push_back("-o"); argv.push_back(part.c_str()); argv.push_back(url.c_str()); argv.push_back(nullptr);
     pid_t pid = 0;
-    if (posix_spawnp(&pid, "curl", nullptr, nullptr, const_cast<char* const*>(argv), environ) != 0) {
+    if (posix_spawnp(&pid, "curl", nullptr, nullptr, const_cast<char* const*>(argv.data()), environ) != 0) {
         *err = "curl not found (install curl or download the .vlt by hand into the models folder)";
         return false;
     }
@@ -277,7 +377,7 @@ bool fetch_to_file(const std::string& url, const std::string& part, uint64_t hav
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
     }
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        *err = "curl failed (exit " + std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1) + ")";
+        *err = "curl failed (exit " + std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1) + ")" + (WIFEXITED(status) && WEXITSTATUS(status) == 22 && is_hf_url(url) ? hf_login_hint(!token.empty()) : std::string());
         return false;
     }
     return true;
