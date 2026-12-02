@@ -139,6 +139,9 @@ bool convert_hf_qwen3(const std::string& src_dir, const std::string& out_path, c
     json::Value cfg, tcv, gen;
     if (!json::parse(cfg_s, &cfg, &e) || !json::parse(tc, &tcv, &e)) { *err = "bad config json: " + e; return false; }
     if (read_small(dir / "generation_config.json", 1u << 20, &gen_s)) json::parse(gen_s, &gen, &e);
+    // newer repositories keep the chat template in its own file instead of tokenizer_config.json
+    std::string chat_tpl = tcv["chat_template"].as_string("");
+    if (chat_tpl.empty()) read_small(dir / "chat_template.jinja", 1u << 20, &chat_tpl);
 
     if (cfg["model_type"].as_string() != "qwen3" || cfg["attention_bias"].as_bool(false)) {
         *err = "only dense Qwen3 checkpoints can be converted in the app";
@@ -277,7 +280,7 @@ bool convert_hf_qwen3(const std::string& src_dir, const std::string& out_path, c
     meta += ",\"eos_token_ids\":[";
     for (size_t i = 0; i < eos.size(); i++) meta += (i ? "," : "") + std::to_string(eos[i]);
     meta += "],\"chat_template\":";
-    json::Value::escape_to(meta, tcv["chat_template"].as_string(""));
+    json::Value::escape_to(meta, chat_tpl);
     meta += ",\"converted_by\":\"veltra hf_convert\"}";
 
     // ---- layout, then tensors one by one (peak memory = the largest single output tensor) ----
