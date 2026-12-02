@@ -323,7 +323,7 @@ private:
     int dn_pend_start_ = 0, dn_pend_T_ = 0;
     bool dn_logged_ = false;                                        // the pending chain has a replay log
     int rope_half_ = 0;
-    std::vector<float> hy_qkv_, hy_z_, hy_ab_, hy_qn_, hy_kn_, hy_y_, hy_delta_, hy_a_, hy_qg_, hy_gate_, hy_sg_, hy_su_, hy_st_, hy_sy_;
+    std::vector<float> hy_qkv_, hy_z_, hy_ab_, hy_qn_, hy_kn_, hy_y_, hy_delta_, hy_a_, hy_qg_, hy_gate_, hy_sg_, hy_su_, hy_st_, hy_sy_, hy_o_;
     void attention(int layer, const float* q, int T, int start, float* out);
     void attention_gqa(int layer, const float* q, int T, int start, float* out);
     bool attn_force_old_ = false;      // debug (LB_ATTN_CHECK): run the old kernel inside attention()
@@ -387,6 +387,7 @@ private:
     std::vector<LinJob> moe_jobs_;
     ApexPrep apex_hp_;                  // APEX_PREP / APEX_FLOW: int8 planes of the MoE input of one layer
     ApexFlowPtr apex_flow_;
+    std::vector<int8_t> shq_q_; std::vector<float> shq_ss_; std::vector<int> moe_tokidx_;   // exp_42: token-shared quantised MoE input
     std::vector<int> apex_tok_;         // token index of every routed row (order of moe_off_)
     std::vector<ApexExpert> apex_ex_;
     bool all_moe_ = false;                                       // every layer is MoE: dense MLP scratch is never needed

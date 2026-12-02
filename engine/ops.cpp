@@ -221,6 +221,38 @@ float dot_f16(const float* x, const uint16_t* w, int n) {
 #endif
 }
 
+// exp_42: four dot products x[k * xs + i] . w[i] (k = 0..3) sharing every f16 -> f32 weight conversion; each result is bit-identical to dot_f16 (same accumulation order).
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx2,fma,f16c")))
+static void dot_f16_x4_avx2(const float* x, size_t xs, const uint16_t* w, int n, float* out) {
+    __m256 a0[4], a1[4];
+    for (int k = 0; k < 4; k++) { a0[k] = _mm256_setzero_ps(); a1[k] = _mm256_setzero_ps(); }
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m256 w0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(w + i)));
+        const __m256 w1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(w + i + 8)));
+        for (int k = 0; k < 4; k++) {
+            a0[k] = _mm256_fmadd_ps(_mm256_loadu_ps(x + k * xs + i), w0, a0[k]);
+            a1[k] = _mm256_fmadd_ps(_mm256_loadu_ps(x + k * xs + i + 8), w1, a1[k]);
+        }
+    }
+    for (int k = 0; k < 4; k++) {
+        alignas(32) float t[8];
+        _mm256_store_ps(t, _mm256_add_ps(a0[k], a1[k]));
+        float s = ((t[0] + t[4]) + (t[1] + t[5])) + ((t[2] + t[6]) + (t[3] + t[7]));
+        for (int j = i; j < n; j++) s += x[k * xs + j] * f16_to_f32(w[j]);
+        out[k] = s;
+    }
+}
+#endif
+
+void dot_f16_x4(const float* x, size_t xs, const uint16_t* w, int n, float* out) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (cpu_has_f16c_fma()) { dot_f16_x4_avx2(x, xs, w, n, out); return; }
+#endif
+    for (int k = 0; k < 4; k++) out[k] = dot_f16(x + k * xs, w, n);
+}
+
 #if defined(__x86_64__) || defined(_M_X64)
 __attribute__((target("avx2")))
 static int32_t dot_i8_avx2(const int8_t* x, const int8_t* w, int n) {
@@ -566,41 +598,42 @@ float dot_f32_i8(const float* x, const int8_t* q, int n) {
 // ------------------------------------------------------------------ grouped-query attention chunk (head_dim 128, int8 KV, 8 scales of 16 dims)
 #if defined(__x86_64__) || defined(_M_X64)
 // o[GH heads][16 dims] += sum_j w[j][h] * v[j][16 dims]   (v: dequantised float rows of stride 128, w: [nj][8] weights)
-template <int GH>
+template <int GH, int HD>
 __attribute__((target("avx2,fma")))
 static inline void attn_v_accum(float* accl, int hg, const float* vf, const float* wt, int nj) {
-    for (int db = 0; db < 8; db++) {
+    for (int db = 0; db < HD / 16; db++) {
         __m256 a0[GH], a1[GH];
-        for (int h = 0; h < GH; h++) { a0[h] = _mm256_loadu_ps(accl + (size_t)(hg + h) * 128 + db * 16); a1[h] = _mm256_loadu_ps(accl + (size_t)(hg + h) * 128 + db * 16 + 8); }
+        for (int h = 0; h < GH; h++) { a0[h] = _mm256_loadu_ps(accl + (size_t)(hg + h) * HD + db * 16); a1[h] = _mm256_loadu_ps(accl + (size_t)(hg + h) * HD + db * 16 + 8); }
         for (int j = 0; j < nj; j++) {
-            const __m256 v0 = _mm256_loadu_ps(vf + (size_t)j * 128 + db * 16), v1 = _mm256_loadu_ps(vf + (size_t)j * 128 + db * 16 + 8);
+            const __m256 v0 = _mm256_loadu_ps(vf + (size_t)j * HD + db * 16), v1 = _mm256_loadu_ps(vf + (size_t)j * HD + db * 16 + 8);
             for (int h = 0; h < GH; h++) {
                 const __m256 w = _mm256_broadcast_ss(wt + (size_t)j * 8 + hg + h);
                 a0[h] = _mm256_fmadd_ps(w, v0, a0[h]);
                 a1[h] = _mm256_fmadd_ps(w, v1, a1[h]);
             }
         }
-        for (int h = 0; h < GH; h++) { _mm256_storeu_ps(accl + (size_t)(hg + h) * 128 + db * 16, a0[h]); _mm256_storeu_ps(accl + (size_t)(hg + h) * 128 + db * 16 + 8, a1[h]); }
+        for (int h = 0; h < GH; h++) { _mm256_storeu_ps(accl + (size_t)(hg + h) * HD + db * 16, a0[h]); _mm256_storeu_ps(accl + (size_t)(hg + h) * HD + db * 16 + 8, a1[h]); }
     }
 }
 
-template <int G>
+template <int G, int HD>
 __attribute__((target("avx2,fma")))
 static void attn_chunk_avx2(const float* q, const int8_t* k8, const float* ks, const int8_t* v8, const float* vs, int n, float* m, float* l, float* acc, float* scratch) {
     float* sc = scratch;                       // [n][8] scores, later exp weights
-    float* vf = scratch + (size_t)n * 8;       // [32][128] dequantised V rows
+    float* vf = scratch + (size_t)n * 8;       // [32][HD] dequantised V rows
+    constexpr int NB = HD / 16;                // scales per row (one per 16 dims)
     const __m256 z = _mm256_setzero_ps();
     for (int j = 0; j < n; j++) {
-        const int8_t* kr = k8 + (size_t)j * 128;
-        const float* ksj = ks + (size_t)j * 8;
+        const int8_t* kr = k8 + (size_t)j * HD;
+        const float* ksj = ks + (size_t)j * NB;
         __m256 a[8];
         for (int h = 0; h < 8; h++) a[h] = z;
-        for (int b = 0; b < 8; b++) {
+        for (int b = 0; b < NB; b++) {
             const __m256 s = _mm256_broadcast_ss(ksj + b);
             for (int u = 0; u < 2; u++) {
                 const int g = b * 2 + u;
                 const __m256 kf = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)(kr + g * 8)))), s);
-                for (int h = 0; h < G; h++) a[h] = _mm256_fmadd_ps(_mm256_loadu_ps(q + (size_t)h * 128 + g * 8), kf, a[h]);
+                for (int h = 0; h < G; h++) a[h] = _mm256_fmadd_ps(_mm256_loadu_ps(q + (size_t)h * HD + g * 8), kf, a[h]);
             }
         }
         const __m256 t0 = _mm256_hadd_ps(a[0], a[1]), t1 = _mm256_hadd_ps(a[2], a[3]), t2 = _mm256_hadd_ps(a[4], a[5]), t3 = _mm256_hadd_ps(a[6], a[7]);
@@ -621,43 +654,153 @@ static void attn_chunk_avx2(const float* q, const int8_t* k8, const float* ks, c
     _mm256_store_ps(mt, mx);
     _mm256_store_ps(st, sum);
     for (int h = 0; h < G; h++) { m[h] = mt[h]; l[h] = st[h]; }
-    float accl[G * 128];
-    for (int i = 0; i < G * 128; i++) accl[i] = 0.f;
+    float accl[G * HD];
+    for (int i = 0; i < G * HD; i++) accl[i] = 0.f;
     for (int j0 = 0; j0 < n; j0 += 32) {
         const int nj = std::min(32, n - j0);
         for (int jj = 0; jj < nj; jj++) {
-            const int8_t* vr = v8 + (size_t)(j0 + jj) * 128;
-            const float* vsj = vs + (size_t)(j0 + jj) * 8;
-            for (int b = 0; b < 8; b++) {
+            const int8_t* vr = v8 + (size_t)(j0 + jj) * HD;
+            const float* vsj = vs + (size_t)(j0 + jj) * NB;
+            for (int b = 0; b < NB; b++) {
                 const __m256 s = _mm256_broadcast_ss(vsj + b);
                 for (int u = 0; u < 2; u++) {
                     const int g = b * 2 + u;
-                    _mm256_storeu_ps(vf + (size_t)jj * 128 + g * 8, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)(vr + g * 8)))), s));
+                    _mm256_storeu_ps(vf + (size_t)jj * HD + g * 8, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)(vr + g * 8)))), s));
                 }
             }
         }
         const float* wt = sc + (size_t)j0 * 8;
-        if (G >= 4) { for (int hg = 0; hg + 4 <= G; hg += 4) attn_v_accum<4>(accl, hg, vf, wt, nj); }
-        else if (G == 2) attn_v_accum<2>(accl, 0, vf, wt, nj);
-        else attn_v_accum<1>(accl, 0, vf, wt, nj);
+        if (G >= 4) { for (int hg = 0; hg + 4 <= G; hg += 4) attn_v_accum<4, HD>(accl, hg, vf, wt, nj); }
+        else if (G == 2) attn_v_accum<2, HD>(accl, 0, vf, wt, nj);
+        else attn_v_accum<1, HD>(accl, 0, vf, wt, nj);
     }
-    for (int i = 0; i < G * 128; i++) acc[i] = accl[i];
+    for (int i = 0; i < G * HD; i++) acc[i] = accl[i];
 }
 #endif
 
-bool attn_gqa_chunk(int G, const float* q, const int8_t* k8, const float* ks, const int8_t* v8, const float* vs, int n, float* m, float* l, float* acc, float* scratch) {
+// ------------------------------------------------------------------ exp_42: bit-identical prefill attention for head_dim 256, int8 KV with one scale per 16 dims
+// Same arithmetic, per (token, head), as the generic path of Transformer::attention (dot_f32_i8_blocks_avx2 -> * scale -> softmax_inplace -> axpy_i8_blocks_avx2 in key order),
+// but the G query heads of a KV head are processed together so every K / V row is dequantised once per 4 heads instead of once per head, and the V weights w * vscale
+// are precomputed per 32-key block. Every output element sees exactly the operations (and the order) of the old path, so the result is bit-identical.
+#if defined(__x86_64__) || defined(_M_X64)
+template <int NH>
+__attribute__((target("avx2,fma")))
+static void attn_exact_scores(const float* q, const int8_t* k8, const float* ks, int n, float scale, float* S, int ldS) {
+    for (int j = 0; j < n; j++) {
+        const int8_t* kr = k8 + (size_t)j * 256;
+        const float* ksj = ks + (size_t)j * 16;
+        __m256 a0[NH], a1[NH];
+        for (int h = 0; h < NH; h++) { a0[h] = _mm256_setzero_ps(); a1[h] = _mm256_setzero_ps(); }
+        for (int b = 0; b < 16; b++) {
+            const __m256 s = _mm256_set1_ps(ksj[b]);
+            const __m256 q0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)(kr + 16 * b))));
+            const __m256 q1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)(kr + 16 * b + 8))));
+            const __m256 kf0 = _mm256_mul_ps(q0, s), kf1 = _mm256_mul_ps(q1, s);
+            for (int h = 0; h < NH; h++) {
+                a0[h] = _mm256_fmadd_ps(_mm256_loadu_ps(q + (size_t)h * 256 + 16 * b), kf0, a0[h]);
+                a1[h] = _mm256_fmadd_ps(_mm256_loadu_ps(q + (size_t)h * 256 + 16 * b + 8), kf1, a1[h]);
+            }
+        }
+        for (int h = 0; h < NH; h++) {
+            alignas(32) float t[8];
+            _mm256_store_ps(t, _mm256_add_ps(a0[h], a1[h]));
+            S[(size_t)h * ldS + j] = (((t[0] + t[4]) + (t[1] + t[5])) + ((t[2] + t[6]) + (t[3] + t[7]))) * scale;
+        }
+    }
+}
+
+template <int NH>
+__attribute__((target("avx2,fma")))
+static void attn_exact_pv(const float* P, int ldP, const int8_t* v8, const float* vs, int n, float* out, float* wsb) {
+    alignas(32) float acc[NH][256];
+    std::memset(acc, 0, sizeof acc);
+    alignas(32) float vsT[16][32];
+    for (int jb = 0; jb < n; jb += 32) {
+        const int nj = std::min(32, n - jb);
+        for (int jj = 0; jj < nj; jj++) for (int b = 0; b < 16; b++) vsT[b][jj] = vs[(size_t)(jb + jj) * 16 + b];
+        for (int h = 0; h < NH; h++)
+            for (int b = 0; b < 16; b++) {
+                float* w = wsb + ((size_t)h * 16 + b) * 32;
+                const float* pw = P + (size_t)h * ldP + jb;
+                for (int jj = 0; jj < nj; jj++) w[jj] = pw[jj] * vsT[b][jj];   // == w * sc[b] of axpy_i8_blocks
+            }
+        for (int b = 0; b < 16; b++) {
+            __m256 a0[NH], a1[NH];
+            for (int h = 0; h < NH; h++) { a0[h] = _mm256_load_ps(&acc[h][16 * b]); a1[h] = _mm256_load_ps(&acc[h][16 * b + 8]); }
+            for (int jj = 0; jj < nj; jj++) {
+                const int8_t* vr = v8 + (size_t)(jb + jj) * 256 + 16 * b;
+                const __m256 v0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)vr)));
+                const __m256 v1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)(vr + 8))));
+                for (int h = 0; h < NH; h++) {
+                    const __m256 ws = _mm256_broadcast_ss(wsb + ((size_t)h * 16 + b) * 32 + jj);
+                    a0[h] = _mm256_fmadd_ps(v0, ws, a0[h]);
+                    a1[h] = _mm256_fmadd_ps(v1, ws, a1[h]);
+                }
+            }
+            for (int h = 0; h < NH; h++) { _mm256_store_ps(&acc[h][16 * b], a0[h]); _mm256_store_ps(&acc[h][16 * b + 8], a1[h]); }
+        }
+    }
+    std::memcpy(out, acc, sizeof acc);
+}
+#endif
+
+bool attn_exact_hd256(int G, const float* q, const int8_t* k8, const float* ks, const int8_t* v8, const float* vs, int n, float scale, float* out, std::vector<float>& scratch) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (!cpu_has_f16c_fma() || n <= 0 || G < 1 || G > 8) return false;
+    scratch.resize((size_t)G * n + 4 * 16 * 32 + 64);
+    float* S = scratch.data();
+    float* wsb = S + (size_t)G * n;
+    for (int h0 = 0; h0 < G; h0 += 4) {
+        const int nh = std::min(4, G - h0);
+        const float* qh = q + (size_t)h0 * 256;
+        float* Sh = S + (size_t)h0 * n;
+        switch (nh) {
+            case 1: attn_exact_scores<1>(qh, k8, ks, n, scale, Sh, n); break;
+            case 2: attn_exact_scores<2>(qh, k8, ks, n, scale, Sh, n); break;
+            case 3: attn_exact_scores<3>(qh, k8, ks, n, scale, Sh, n); break;
+            default: attn_exact_scores<4>(qh, k8, ks, n, scale, Sh, n); break;
+        }
+        for (int h = 0; h < nh; h++) softmax_inplace(Sh + (size_t)h * n, n);
+        float* oh = out + (size_t)h0 * 256;
+        switch (nh) {
+            case 1: attn_exact_pv<1>(Sh, n, v8, vs, n, oh, wsb); break;
+            case 2: attn_exact_pv<2>(Sh, n, v8, vs, n, oh, wsb); break;
+            case 3: attn_exact_pv<3>(Sh, n, v8, vs, n, oh, wsb); break;
+            default: attn_exact_pv<4>(Sh, n, v8, vs, n, oh, wsb); break;
+        }
+    }
+    return true;
+#else
+    (void)G; (void)q; (void)k8; (void)ks; (void)v8; (void)vs; (void)n; (void)scale; (void)out; (void)scratch;
+    return false;
+#endif
+}
+
+bool attn_gqa_chunk_hd(int HD, int G, const float* q, const int8_t* k8, const float* ks, const int8_t* v8, const float* vs, int n, float* m, float* l, float* acc, float* scratch) {
 #if defined(__x86_64__) || defined(_M_X64)
     if (!cpu_has_f16c_fma() || n <= 0) return false;
-    switch (G) {
-        case 1: attn_chunk_avx2<1>(q, k8, ks, v8, vs, n, m, l, acc, scratch); return true;
-        case 2: attn_chunk_avx2<2>(q, k8, ks, v8, vs, n, m, l, acc, scratch); return true;
-        case 4: attn_chunk_avx2<4>(q, k8, ks, v8, vs, n, m, l, acc, scratch); return true;
-        case 8: attn_chunk_avx2<8>(q, k8, ks, v8, vs, n, m, l, acc, scratch); return true;
+    if (HD == 128) switch (G) {
+        case 1: attn_chunk_avx2<1, 128>(q, k8, ks, v8, vs, n, m, l, acc, scratch); return true;
+        case 2: attn_chunk_avx2<2, 128>(q, k8, ks, v8, vs, n, m, l, acc, scratch); return true;
+        case 4: attn_chunk_avx2<4, 128>(q, k8, ks, v8, vs, n, m, l, acc, scratch); return true;
+        case 8: attn_chunk_avx2<8, 128>(q, k8, ks, v8, vs, n, m, l, acc, scratch); return true;
         default: return false;
     }
+    if (HD == 256) switch (G) {
+        case 1: attn_chunk_avx2<1, 256>(q, k8, ks, v8, vs, n, m, l, acc, scratch); return true;
+        case 2: attn_chunk_avx2<2, 256>(q, k8, ks, v8, vs, n, m, l, acc, scratch); return true;
+        case 4: attn_chunk_avx2<4, 256>(q, k8, ks, v8, vs, n, m, l, acc, scratch); return true;
+        case 8: attn_chunk_avx2<8, 256>(q, k8, ks, v8, vs, n, m, l, acc, scratch); return true;
+        default: return false;
+    }
+    return false;
 #else
     return false;
 #endif
+}
+
+bool attn_gqa_chunk(int G, const float* q, const int8_t* k8, const float* ks, const int8_t* v8, const float* vs, int n, float* m, float* l, float* acc, float* scratch) {
+    return attn_gqa_chunk_hd(128, G, q, k8, ks, v8, vs, n, m, l, acc, scratch);
 }
 
 }  // namespace lb

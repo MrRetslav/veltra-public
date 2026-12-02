@@ -13,6 +13,15 @@
 namespace lb {
 
 void iq_gemm(Isa isa, const QkView& v, const int8_t* q, size_t qstride, int E, float* yE, size_t yst, int g0, int g1, const float* ss);
+// exp_42 prefill kernel: activations biased (q ^ 0x80) and stored in panel layout [superblock][slot][256] (iq_pack_panel), `ss` required (tile activation scales), IQ2_XS / IQ3_XXS only (iq_bias_ok); result bit-identical to iq_gemm
+// on the unbiased slots, one weight decode serves up to 32 slots.
+bool iq_bias_ok(int type);
+void iq_bias_i8(int8_t* q, size_t n);
+// slot-major int8 slots [E][qs] -> panel layout [superblock][slot][256] with the bias applied (what iq_gemm_b reads; qs = nsb * 256 or more)
+void iq_pack_panel(const int8_t* q, size_t qs, int E, int nsb, int8_t* out);
+// Token-shared variant (MoE prefill): slot e reads row tok[e] of a biased row-major activation buffer (row_stride >= nsb * 256, padded to avoid L1 set conflicts); scales ss[tok[e] * nsb + t].
+void iq_gemm_bt(Isa isa, const QkView& v, const int8_t* q, size_t row_stride, const int* tok, int E, float* yE, size_t yst, int g0, int g1, const float* ss);
+void iq_gemm_b(Isa isa, const QkView& v, const int8_t* qb, size_t qstride, int E, float* yE, size_t yst, int g0, int g1, const float* ss);
 // Reference dequantisation of one (row, superblock) (port of ggml dequantize_row_iq*; used by the selftest).
 void iq_dequant_row_sb(int type, const uint8_t* sb, float* out256);
 int run_iq_selftest(std::string& report);
