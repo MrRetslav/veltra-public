@@ -14,8 +14,21 @@
 #endif
 #include "lb_common.h"
 #include "ops.h"
+#include "pfprof.h"
+#include "iq_gemv.h"
 
 namespace lb {
+
+double g_pf[PF_N] = {0};
+bool g_pf_on = lb::env_get("PFPROF") != nullptr;
+static void pf_report() {
+    static const char* nm[PF_N] = {"norm","dn proj (qkv+z)","dn gates","dn conv","dn l2norm","dn delta rule+gnorm","dn out","at qkv","at prep(norm/rope/kv)","at core","at gate","at o","moe router","moe topk","moe route/gather","moe gate+up","moe silu","moe down","moe combine","sh gate+up","sh silu","sh down","sh combine","residual adds","embed","head","[lin prep (quant)]","[lin gemm]","[lin layout (serial)]","[lin task count]"};
+    double tot = 0; for (int i = 0; i < PF_N; i++) if (i < PF_LIN_PREP) tot += g_pf[i];
+    for (int i = 0; i < PF_N; i++) std::fprintf(stderr, "[pfprof] %-24s %9.1f ms  %5.1f%%\n", nm[i], g_pf[i], tot > 0 ? 100.0 * g_pf[i] / tot : 0.0);
+    std::fprintf(stderr, "[pfprof] %-24s %9.1f ms\n", "total (excl [..])", tot);
+}
+struct PfInit { PfInit() { if (g_pf_on) std::atexit(pf_report); } };
+static PfInit g_pf_init;
 
 // Optional per-section timing (LB_PROFILE=1); printed by lb_gen after a run.
 double g_prof_ms[16] = {0};
@@ -176,7 +189,7 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
     const int layer_k = moe_layer_ >= 0 && moe_layer_ < (int)moe_k_layer.size() ? moe_k_layer[moe_layer_] : 0;
     const int want_k = layer_k > 0 ? layer_k : moe_k;
     const int Kfull = cfg_.num_experts_per_tok, K = want_k > 0 ? std::min(want_k, Kfull) : Kfull;
-    constexpr int kMoeChunk = 256;
+    static const int kMoeChunk = lb::env_get("MOE_CHUNK") ? std::max(1, std::atoi(lb::env_get("MOE_CHUNK"))) : 1024;   // exp_42: tokens per expert-grouping pass (bigger = more tokens per expert weight decode)
     const int KS = K;   // stride of the per-token expert lists
     if ((int)moe_list_.size() != E) { moe_list_.assign(E, {}); moe_off_.assign(E + 1, 0); }
     for (int c0 = 0; c0 < T; c0 += kMoeChunk) {
@@ -184,7 +197,7 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
         const float* hc = &h_[(size_t)c0 * H];
         float* oc = &o_[(size_t)c0 * H];
         // router logits for every (token, expert chunk of 16) in one region
-        ProfScope psr(8);
+        ProfScope psr(8); PfScope pfr(PF_MOE_ROUTER);
         moe_lg_.resize((size_t)Tc * E);
         const int ech = (E + 15) / 16;
         {
@@ -198,14 +211,27 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
                     }
                 });
             } else
+        if (Tc >= 8) {   // exp_42: 4 tokens per task share every router weight conversion (bit-identical to dot_f16 per token)
+            const int ntb = (Tc + 3) / 4;
+            pool_.run(ntb * ech, [&](int ti) {
+                const int tb = ti / ech, cc = ti % ech, t0 = tb * 4, nt = std::min(4, Tc - t0);
+                for (int e = cc * 16; e < std::min(E, cc * 16 + 16); e++) {
+                    if (nt == 4) {
+                        float r4[4];
+                        dot_f16_x4(hc + (size_t)t0 * H, (size_t)H, w.router + (size_t)e * H, H, r4);
+                        for (int k = 0; k < 4; k++) moe_lg_[(size_t)(t0 + k) * E + e] = r4[k];
+                    } else for (int k = 0; k < nt; k++) moe_lg_[(size_t)(t0 + k) * E + e] = dot_f16(hc + (size_t)(t0 + k) * H, w.router + (size_t)e * H, H);
+                }
+            });
+        } else
         pool_.run(Tc * ech, [&](int ti) {
             const int t = ti / ech, cc = ti % ech;
             const float* x = hc + (size_t)t * H;
             for (int e = cc * 16; e < std::min(E, cc * 16 + 16); e++) moe_lg_[(size_t)t * E + e] = dot_f16(x, w.router + (size_t)e * H, H);
         });
         }
-        psr.stop();
-        ProfScope psq(9);
+        psr.stop(); pfr.stop();
+        ProfScope psq(9); PfScope pft(PF_MOE_TOPK);
         for (auto& l : moe_list_) l.clear();
         moe_tk_e_.resize((size_t)Tc * KS); moe_tk_w_.resize((size_t)Tc * KS); moe_tk_i_.resize((size_t)Tc * KS); moe_tk_n_.resize(Tc);
         // turbo routing (decode T=1 only unless prefill_prune): keep expert j >= min_k only while p[j] >= alpha * p[0] (and cumulative mass < cap)
@@ -262,6 +288,7 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
                 std::fwrite(ex, 4, K, fe); std::fwrite(&dbg_gap[t], 4, 1, fe);
             }
         }
+        pft.stop(); PfScope pfg(PF_MOE_ROUTE);
         if (T == 1) { moe_stat_sel_ += moe_tk_n_[0]; moe_stat_tok_++; }
         for (int t = 0; t < Tc; t++)
             for (int j = 0; j < moe_tk_n_[t]; j++) {
@@ -310,27 +337,55 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
             if (Tc <= 2) for (int t = 0; t < Tc; t++) apex_hp_.run(hc, t);
             else pool_.run(Tc, [&](int t) { apex_hp_.run(hc, t); });
         }
+        // exp_42: tiled IQ prefill: quantise every token of this chunk ONCE (biased int8 rows) instead of once per (token, expert); the gate / up jobs read the rows through the token map
+        SharedQ sqv;
+        bool use_shq = false;
+        {
+            static const bool shq_env = !lb::env_get("IQ_SHAREQ") || std::atoi(lb::env_get("IQ_SHAREQ")) != 0;
+            use_shq = shq_env && !apx && !gpu_be_ && lscratch_.tile_act && isa_ != Isa::Scalar && tot > 0 && Tc >= 8 && H % 256 == 0;
+            for (int e = 0; use_shq && e < E; e++)
+                if (!moe_list_[e].empty()) use_shq = w.egate[e].is_qk() && w.eup[e].is_qk() && iq_bias_ok(w.egate[e].qk.type) && iq_bias_ok(w.eup[e].qk.type) &&
+                                                     w.egate[e].n == H && w.eup[e].n == H && w.egate[e].m % 8 == 0 && w.eup[e].m % 8 == 0;
+        }
+        if (use_shq) {
+            const int nsbq = H / 256;
+            const size_t stride = (size_t)H + 64;   // row stride padded by one cache line: tokens at 2 KB multiples would fight over the same L1 sets
+            shq_q_.resize((size_t)Tc * stride);
+            shq_ss_.resize((size_t)Tc * nsbq);
+            moe_tokidx_.resize((size_t)tot);
+            ProfScope psq2(9);
+            pool_.run(Tc, [&](int t) {
+                for (int b = 0; b < nsbq; b++) {
+                    int8_t* dst = &shq_q_[(size_t)t * stride + (size_t)b * 256];
+                    shq_ss_[(size_t)t * nsbq + b] = quantize_activations_i8(hc + (size_t)t * H + (size_t)b * 256, 256, 256, dst);
+                    iq_bias_i8(dst, 256);
+                }
+            });
+            for (int e = 0; e < E; e++) for (int i = 0; i < (int)moe_list_[e].size(); i++) moe_tokidx_[moe_off_[e] + i] = moe_list_[e][i].first;
+            sqv.q = shq_q_.data(); sqv.ss = shq_ss_.data(); sqv.stride = stride;
+        }
         moe_jobs_.clear();
         for (int e = 0; e < E; e++) {
             const auto& list = moe_list_[e];
             const int n = (int)list.size();
             if (n == 0) continue;
             LinJob jb;
+            if (use_shq) { jb.sq = &sqv; jb.ptok = &moe_tokidx_[moe_off_[e]]; }
             jb.nw = 2; jb.w[0] = &w.egate[e]; jb.w[1] = &w.eup[e];
             jb.x = &eh_[(size_t)moe_off_[e] * H]; jb.T = n;
             if (apx) { jb.prep = &apex_hp_; jb.ptok = &apex_tok_[moe_off_[e]]; }
             jb.y[0] = &moe_g_[(size_t)moe_off_[e] * I]; jb.y[1] = &moe_u_[(size_t)moe_off_[e] * I];
             moe_jobs_.push_back(jb);
         }
-        if (apx) {}   // the jobs read apex_hp_
+        if (apx || use_shq) {}   // the jobs read apex_hp_ / the shared rows
         else if (tot > 1) pool_.run(E, [&](int e) {
             const auto& list = moe_list_[e];
             for (int i = 0; i < (int)list.size(); i++) std::memcpy(&eh_[(size_t)(moe_off_[e] + i) * H], hc + (size_t)list[i].first * H, (size_t)H * 4);
         });
         else for (int e = 0; e < E; e++) for (int i = 0; i < (int)moe_list_[e].size(); i++) std::memcpy(&eh_[(size_t)(moe_off_[e] + i) * H], hc + (size_t)moe_list_[e][i].first * H, (size_t)H * 4);
-        psq.stop();
-        { ProfScope p10(10); run_moe_jobs(); }
-        { ProfScope p11(11);
+        psq.stop(); pfg.stop();
+        { PfScope pf(PF_MOE_GATEUP); ProfScope p10(10); run_moe_jobs(); }
+        { PfScope pf(PF_MOE_SILU); ProfScope p11(11);
           const size_t nel = (size_t)tot * I, sl = 4096;
           if (nel <= 2 * sl) silu_mul(moe_g_.data(), moe_u_.data(), (int)nel, moe_t_.data());
           else pool_.run((int)((nel + sl - 1) / sl), [&](int ci) { const size_t a = ci * sl, b = std::min(nel, a + sl); silu_mul(&moe_g_[a], &moe_u_[a], (int)(b - a), &moe_t_[a]); });
@@ -355,9 +410,9 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
             jb.y[0] = &ey_[(size_t)moe_off_[e] * H];
             moe_jobs_.push_back(jb);
         }
-        { ProfScope p12(12); run_moe_jobs(); }
+        { PfScope pf(PF_MOE_DOWN); ProfScope p12(12); run_moe_jobs(); }
         }   // end of the barrier path
-        ProfScope p13(13);
+        ProfScope p13(13); PfScope pfc(PF_MOE_COMBINE);
         pool_.run(Tc, [&](int t) {   // per token: experts in ascending order (same summation order as the per-expert loop)
             int ex[64], ix[64], n = moe_tk_n_[t];
             float wt[64];
@@ -461,7 +516,9 @@ void Transformer::attention(int layer, const float* q, int T, int start, float* 
     static const bool old_attn = lb::env_get("ATTN_OLD") != nullptr;   // A/B switch: the per-head float x int8 reference kernel
     static const bool attn_check = lb::env_get("ATTN_CHECK") != nullptr;   // debug: new kernel vs old kernel vs fp64 reference on the real q/KV (stderr)
     static const double attn_jitter = lb::env_get("ATTN_JITTER") ? std::atof(lb::env_get("ATTN_JITTER")) : 0.0;   // debug: old kernel + relative noise of this size (noise control)
-    const bool gqa_ok = i8 && hd == 128 && kv_.nb == 8 && (group == 1 || group == 2 || group == 4 || group == 8) && cpu_has_f16c_fma();
+    static const bool gqa256_ = lb::env_get("ATTN_GQA256") && std::atoi(lb::env_get("ATTN_GQA256")) != 0;   // near-identical (online-softmax) kernel, opt-in
+    static const bool exact256 = !lb::env_get("ATTN_EXACT") || std::atoi(lb::env_get("ATTN_EXACT")) != 0;   // bit-identical head-sharing kernel for prefill-sized T   // exp_42: head_dim 256 grouped-query kernel (A/B switch)
+    const bool gqa_ok = i8 && ((hd == 128 && kv_.nb == 8) || (hd == 256 && kv_.nb == 16 && gqa256_)) && (group == 1 || group == 2 || group == 4 || group == 8) && cpu_has_f16c_fma();
     if (gqa_ok && !old_attn && !attn_force_old_) {
         attention_gqa(layer, q, T, start, out);
         if (attn_check) {
@@ -491,6 +548,16 @@ void Transformer::attention(int layer, const float* q, int T, int start, float* 
             }
             std::fprintf(stderr, "[attn-check] layer %d T %d start %d: rel L2 err vs fp64 new worst %.3g mean %.3g | old worst %.3g mean %.3g | new-vs-old worst %.3g\n", layer, T, start, wn, sn / cnt, wo, so / cnt, wno);
         }
+        return;
+    }
+    if (exact256 && T >= 8 && i8 && hd == 256 && kv_.nb == 16 && group <= 8 && !attn_force_old_ && attn_jitter == 0.0 && cpu_has_f16c_fma()) {
+        pool_.run(T * KVH, [&](int ti) {
+            const int g = ti % KVH, t = T - 1 - ti / KVH, pos = start + t;   // longest contexts first
+            static thread_local std::vector<float> scr;
+            const size_t base = ((size_t)layer * KVH + g) * kv_.max_seq;
+            attn_exact_hd256(group, q + ((size_t)t * H + (size_t)g * group) * 256, &kv_.k8[base * 256], &kv_.ks[base * 16], &kv_.v8[base * 256], &kv_.vs[base * 16], pos + 1, scale,
+                             out + ((size_t)t * H + (size_t)g * group) * 256, scr);
+        });
         return;
     }
     pool_.run(T * H, [&](int task) {
@@ -541,20 +608,21 @@ void Transformer::attention(int layer, const float* q, int T, int start, float* 
 // as separate tasks (flash-decoding style; the last finisher of a (token, kv-head) merges), otherwise one task walks all chunks of its (token, kv-head).
 void Transformer::attention_gqa(int layer, const float* q, int T, int start, float* out) {
     const int H = cfg_.num_heads, KVH = cfg_.num_kv_heads, G = H / KVH;
-    constexpr int kCS = 128, kPart = 16 + 8 * 128;
-    const float scale = cfg_.attention_scale();   // head_dim == 128 here
+    constexpr int kCS = 128;
+    const int HD = cfg_.head_dim, NBK = kv_.nb, kPart = 16 + 8 * HD;   // head_dim 128 (nb 8) or 256 (nb 16)
+    const float scale = cfg_.attention_scale();
     const int maxn = (start + T - 1) / kCS + 1;
     const bool split = (long)T * KVH < 4L * pool_.size() && maxn > 1;
     if (split) { attn_part_.resize((size_t)T * KVH * maxn * kPart); attn_cnt_.assign((size_t)T * KVH, 0); }
     auto chunk = [&](int t, int g, int c, float* part) {
         const int n = std::min(kCS, start + t + 1 - c * kCS);
         static thread_local std::vector<float> scr, qs;
-        scr.resize((size_t)kCS * 8 + 32 * 128 + 64);
-        qs.resize((size_t)G * 128);
-        const float* qh = q + ((size_t)t * H + (size_t)g * G) * 128;
-        for (int i = 0; i < G * 128; i++) qs[i] = qh[i] * scale;
+        scr.resize((size_t)kCS * 8 + 32 * HD + 64);
+        qs.resize((size_t)G * HD);
+        const float* qh = q + ((size_t)t * H + (size_t)g * G) * HD;
+        for (int i = 0; i < G * HD; i++) qs[i] = qh[i] * scale;
         const size_t base = ((size_t)layer * KVH + g) * kv_.max_seq + (size_t)c * kCS;
-        attn_gqa_chunk(G, qs.data(), &kv_.k8[base * 128], &kv_.ks[base * 8], &kv_.v8[base * 128], &kv_.vs[base * 8], n, part, part + 8, part + 16, scr.data());
+        attn_gqa_chunk_hd(HD, G, qs.data(), &kv_.k8[base * HD], &kv_.ks[base * NBK], &kv_.v8[base * HD], &kv_.vs[base * NBK], n, part, part + 8, part + 16, scr.data());
     };
     auto merge = [&](float* run, const float* p) {
         for (int h = 0; h < G; h++) {
@@ -562,16 +630,16 @@ void Transformer::attention_gqa(int layer, const float* q, int T, int start, flo
             const float a1 = std::exp(run[h] - mn), a2 = std::exp(p[h] - mn);
             run[8 + h] = run[8 + h] * a1 + p[8 + h] * a2;
             run[h] = mn;
-            float* ra = run + 16 + h * 128;
-            const float* pa = p + 16 + h * 128;
-            for (int d = 0; d < 128; d++) ra[d] = ra[d] * a1 + pa[d] * a2;
+            float* ra = run + 16 + h * HD;
+            const float* pa = p + 16 + h * HD;
+            for (int d = 0; d < HD; d++) ra[d] = ra[d] * a1 + pa[d] * a2;
         }
     };
     auto finish = [&](int t, int g, const float* run) {
         for (int h = 0; h < G; h++) {
             const float inv = 1.f / run[8 + h];
-            float* o = out + ((size_t)t * H + (size_t)g * G + h) * 128;
-            for (int d = 0; d < 128; d++) o[d] = run[16 + h * 128 + d] * inv;
+            float* o = out + ((size_t)t * H + (size_t)g * G + h) * HD;
+            for (int d = 0; d < HD; d++) o[d] = run[16 + h * HD + d] * inv;
         }
     };
     if (split) {
@@ -1301,6 +1369,7 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
     if (hd > 512) fail("head_dim > 512 unsupported");
     moe_uniq_last_ = 0;
     if (start + T > kv_.max_seq) fail("context length exceeded (" + std::to_string(start + T) + " > " + std::to_string(kv_.max_seq) + ")");
+    pool_.set_wide(T >= 16);   // exp_42: LB_PREFILL_THREADS (prefill-sized forwards only)
     if (hybrid_) hyb_begin(start, T, o);   // DeltaNet state: commit / roll back the pending chain so that it sits at `start`
     x_.resize((size_t)T * H); h_.resize((size_t)T * H);
     q_.resize((size_t)T * qd); k_.resize((size_t)T * kvd); v_.resize((size_t)T * kvd);
@@ -1331,7 +1400,7 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
     for (int l = 0; l < cfg_.num_layers; l++) {
         if (o.draft && o.skip_layers && draft_skip_[l]) continue;
         LayerWeights& w = layers_[l];
-        { ProfScope ps(6); pool_.run(T, [&](int t) { rmsnorm(&x_[(size_t)t * H], w.attn_norm.data(), H, cfg_.rms_norm_eps, &h_[(size_t)t * H]); }); }
+        { PfScope pf(PF_NORM); ProfScope ps(6); pool_.run(T, [&](int t) { rmsnorm(&x_[(size_t)t * H], w.attn_norm.data(), H, cfg_.rms_norm_eps, &h_[(size_t)t * H]); }); }
         if (g_hess_dir && !o.draft) hess_dump(l, 'h', h_.data(), (size_t)T * H);
         if (hybrid_) { ProfScope ps(1); hyb_mixer(l, T, start, use_res); } else {
         { ProfScope ps(0);
@@ -1375,12 +1444,12 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
         }
         if (g_dump_prefix) if (FILE* f = dump_file(1)) std::fwrite(x_.data(), 4, (size_t)T * H, f);
 
-        { ProfScope ps(6); pool_.run(T, [&](int t) { rmsnorm(&x_[(size_t)t * H], w.ffn_norm.data(), H, cfg_.rms_norm_eps, &h_[(size_t)t * H]); }); }
+        { PfScope pf(PF_NORM); ProfScope ps(6); pool_.run(T, [&](int t) { rmsnorm(&x_[(size_t)t * H], w.ffn_norm.data(), H, cfg_.rms_norm_eps, &h_[(size_t)t * H]); }); }
         if (w.moe) {
             ProfScope ps(3);
             moe_layer_ = l;
             moe_ffn(w, T, use_res);
-            if (w.shared) hyb_shared_expert(w, T, use_res);
+            if (w.shared) hyb_shared_expert(w, T, use_res);   // (timed inside)
         } else {
             { ProfScope ps(3);
               const LbLinear* ws[2] = {&w.gate, &w.up};
@@ -1389,7 +1458,7 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
             { ProfScope ps(7); silu_mul(g_.data(), u_.data(), T * cfg_.intermediate_size, tmp_.data()); }
             { ProfScope ps(4); linear(w.down, tmp_.data(), T, o_.data(), use_res); }
         }
-        for (size_t i = 0; i < (size_t)T * H; i++) x_[i] += o_[i];
+        { PfScope pf(PF_RESID); for (size_t i = 0; i < (size_t)T * H; i++) x_[i] += o_[i]; }
         if (g_dump_prefix) if (FILE* f = dump_file(0)) std::fwrite(x_.data(), 4, (size_t)T * H, f);
         if (!probe_layers.empty()) probe_capture(l, T);
         if (!aux_layers.empty()) {
@@ -1410,7 +1479,7 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
         lm_head_exact_ = o.greedy && !o.draft && head_vocab_.empty();
         lm_head_screen_ok_ = o.screen_ok;
         union_head_ = o.union_head; head_cand_ = o.head_cand;
-        { ProfScope ps(5); lm_head(h_.data(), Tl, logits); }
+        { PfScope pf(PF_HEAD); ProfScope ps(5); lm_head(h_.data(), Tl, logits); }
         union_head_ = false; head_cand_ = nullptr;
         lm_head_draft_ = false;
         lm_head_exact_ = false;

@@ -11,8 +11,14 @@
 
 namespace lb {
 
+// nt = true: the new state is written with non-temporal stores (same values, no read of the destination lines); use it for the last token of a chunk.
 void dn_head_step(int dk, int dv, const float* Sin, float* Sout, const float* q, const float* k, const float* v, float a, float beta,
-                  float* delta, float* o);
+                  float* delta, float* o, bool nt = false);
+// The same step restricted to the columns [jc0, jc1) (multiples of 32; delta / o are written at [jc0, jc1) of the given pointers). Columns are independent, so
+// any split of the columns gives the same bits as dn_head_step. Needs dn_cols_ok(dv); Sin == Sout (in place) is allowed.
+void dn_head_step_cols(int dk, int dv, int jc0, int jc1, const float* Sin, float* Sout, const float* q, const float* k, const float* v, float a, float beta,
+                       float* delta, float* o, bool nt);
+bool dn_cols_ok(int dv);
 // S = fma(k, delta, a * S), in place: exactly the state update of dn_head_step (used to roll the state forward from a log after a rejected draft).
 void dn_head_replay(int dk, int dv, float* S, const float* k, const float* delta, float a);
 // Sout = fma(k, delta, a * Sin) (Sin may equal Sout): the same update, but reading one buffer and writing another, so a rollback needs no copy first.

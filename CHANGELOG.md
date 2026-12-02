@@ -18,6 +18,9 @@
   running; built-in fallback. It is a timing table, not a model calibration.
 - Hybrid DeltaNet models: a rejected speculative draft now rolls the recurrent state back in one pass (read the committed buffer, write the new one)
   instead of copying the whole state first. Identical output (checked on greedy `--mtp 1` answers and in the self-test); about 5% faster on Qwen3.6-35B-A3B with `--apex --mtp 1`.
+- Prompt processing of hybrid DeltaNet + MoE models (Qwen3.6-35B-A3B) about 60% faster (68 -> 109 tok/s on a 3,054-token prompt, 8 threads, Ryzen 9 3900): head-level
+  column split of the delta rule, weight-stationary IQ kernels, larger expert-grouping chunks, shared activation quantisation. Logits are bit-identical
+  (checked on six texts and a 3,054-token prompt); `VELTRA_DN_COLS`, `VELTRA_IQ_WST`, `VELTRA_MOE_CHUNK`, `VELTRA_IQ_SHAREQ` switch the parts off.
 - Prompt cache for hybrid DeltaNet models: a request that extends the previous prompt of its conversation reads only the new tokens (about 10x less
   prefill per agent step on Qwen3.6-35B-A3B, identical answers; `VELTRA_PREFIX_CACHE=0` turns it off, see docs/ENGINE.md).
 - APEX thread default: physical cores, performance cores only on Intel hybrid CPUs, no pinning; `--threads` wins.

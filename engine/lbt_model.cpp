@@ -22,11 +22,13 @@
 #include <unistd.h>
 #endif
 
+#include "pfprof.h"
+#include "iq_gemv.h"
 namespace lb {
 double g_prof2_ms[4] = {0};
 static const bool g_prof2_on = lb::env_get("PROFILE") != nullptr;
 #define PROF2_BEGIN(v) auto v = std::chrono::steady_clock::now()
-#define PROF2_END(v, k) do { if (g_prof2_on) g_prof2_ms[k] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - v).count(); } while (0)
+#define PROF2_END(v, k) do { if (g_prof2_on) g_prof2_ms[k] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - v).count(); if (g_pf_on && (k) < 2) g_pf[PF_LIN_PREP + (k)] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - v).count(); } while (0)
 
 // ------------------------------------------------------------------------ MappedFile
 #ifdef _WIN32
@@ -605,7 +607,7 @@ void set_nibble_act_tile(bool on) { g_nib_act_tile = on; }
 bool get_nibble_act_tile() { return g_nib_act_tile; }
 
 int sub_tokens() {
-    static const int v = lb::env_get("SUBTOK") ? std::max(1, std::min(kMaxSub, std::atoi(lb::env_get("SUBTOK")))) : 32;
+    static const int v = lb::env_get("SUBTOK") ? std::max(1, std::min(kMaxSub, std::atoi(lb::env_get("SUBTOK")))) : 64;
     return v;
 }
 
@@ -646,13 +648,8 @@ static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, con
         if (tile_act) {
             float* sc = &s.z[(size_t)slot1[t] * ntile];
             for (int tl = 0; tl < ntile; tl++) {
-                const float* xp = xt + (size_t)tl * kTileK;
-                float am = 0.f;
-                for (int c = 0; c < kTileK; c++) am = std::max(am, std::fabs(xp[c]));
-                const float inv = am > 0.f ? 127.f / am : 0.f;
-                sc[tl] = am > 0.f ? am / 127.f : 0.f;
                 int32_t a = 0;
-                for (int c = 0; c < kTileK; c++) { const int v = (int)std::nearbyint(xp[c] * inv); q1[(size_t)tl * kTileK + c] = (int8_t)v; a += v; }
+                sc[tl] = quantize_tile_i8(xt + (size_t)tl * kTileK, kTileK, q1 + (size_t)tl * kTileK, &a);
                 A[(size_t)slot1[t] * ntile + tl] = a;
             }
             slot_scale[slot1[t]] = 1.f;
@@ -758,8 +755,15 @@ static void qk_forward_jobs(const LinJob* jobs, int nj, Isa isa, LinearScratch& 
     // per-superblock activation scales (prefill only, LinearScratch::tile_act): no second plane, scale folded into d / dmin by the weight-stationary kernel
     bool tile = s.tile_act && isa != Isa::Scalar;
     for (int j = 0; tile && j < nj; j++) for (int i = 0; tile && i < jobs[j].nw; i++) tile = jobs[j].w[i]->m % 8 == 0 && jobs[j].w[i]->n % kQkSuper == 0;
+    const auto pfl0 = std::chrono::steady_clock::now();
     const bool shared = nj > 0 && jobs[0].prep != nullptr;   // APEX_PREP: the slots exist already (all jobs of a call, T < 16 only)
     if (shared && tile) fail("apex prep: not valid for tiled prefill");
+    // exp_42: tiled prefill of IQ2_XS / IQ3_XXS jobs runs the biased-activation weight-stationary kernel (bit-identical to iq_gemm); b16 sums are not needed there
+    static const bool iq_wst_env = !lb::env_get("IQ_WST") || std::atoi(lb::env_get("IQ_WST")) != 0;
+    bool ibias = tile && iq_wst_env && !shared && isa != Isa::Scalar;
+    for (int j = 0; ibias && j < nj; j++) for (int i = 0; ibias && i < jobs[j].nw; i++) ibias = iq_bias_ok(jobs[j].w[i]->qk.type);
+    const bool sqm = nj > 0 && jobs[0].sq != nullptr;   // token-shared activations (MoE gate / up)
+    if (sqm && !ibias) fail("shared activation rows need the tiled IQ prefill path");
     if (tile || shared) s.tpf.assign(1, 0); else two_plane_flags(jobs, nj, s.tpf, pool);
     const uint8_t* tpf = s.tpf.data();
     size_t sstot = 0;
@@ -773,6 +777,8 @@ static void qk_forward_jobs(const LinJob* jobs, int nj, Isa isa, LinearScratch& 
             sb.nw = jb.nw; sb.T = std::min(sub_tokens(), jb.T - t0); sb.n = n; sb.ntile = n / kQkSuper;
             sb.x = jb.x + (size_t)t0 * n;
             sb.prep = jb.prep; sb.ptok = shared ? jb.ptok + t0 : nullptr; sb.qp = nullptr; sb.bp = nullptr;
+            sb.sq = jb.sq;
+            if (sqm) sb.ptok = jb.ptok + t0;
             int E = 0;
             for (int t = 0; t < sb.T; t++) {
                 sb.slot1[t] = E++;
@@ -780,9 +786,14 @@ static void qk_forward_jobs(const LinJob* jobs, int nj, Isa isa, LinearScratch& 
                 if (shared ? jb.prep->two[sb.ptok[t]] != 0 : (!tile && tpf[fbase + t0 + t])) sb.slot2[t] = E++;
             }
             sb.E = E;
+            if (sqm) {   // no slots of its own: the activations are rows of *sq
+                sb.qoff = 0; sb.aoff = 0; sb.ssoff = 0;
+                for (int t = 0; t < sb.T; t++) sb.sscale[sb.slot1[t]] = 1.f;
+            } else {
             sb.qoff = qtot; qtot += (size_t)E * n;
             sb.aoff = btot; btot += (size_t)E * (n / 16);
             sb.ssoff = sstot; sstot += (size_t)E * sb.ntile;
+            }
             for (int i = 0; i < jb.nw; i++) {
                 sb.w[i] = jb.w[i];
                 sb.y[i] = jb.y[i] + (size_t)t0 * jb.w[i]->m;
@@ -798,11 +809,13 @@ static void qk_forward_jobs(const LinJob* jobs, int nj, Isa isa, LinearScratch& 
     s.yE.resize(ytot);
     int8_t* Q = s.q.data();
     int16_t* B = s.b16.data();
+    if (g_pf_on) { g_pf[PF_LIN_LAYOUT] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pfl0).count(); g_pf[PF_LIN_TASKS] += 1; }
     const int nsub = (int)s.nsub.size();
     auto prep = [&](int k) {
         NibSub& sb = s.nsub[k];
         const int n = sb.n;
         static thread_local std::vector<float> xs;
+        if (sb.sq) return;
         if (sb.prep) {
             const ApexPrep& p = *sb.prep;
             for (int t = 0; t < sb.T; t++) {
@@ -822,10 +835,15 @@ static void qk_forward_jobs(const LinJob* jobs, int nj, Isa isa, LinearScratch& 
             float s1;
             if (tile) {
                 float* sst = s.ss.data() + sb.ssoff + (size_t)sb.slot1[t] * sb.ntile;
-                for (int b = 0; b < sb.ntile; b++) sst[b] = quantize_activations_i8(xt + (size_t)b * kQkSuper, kQkSuper, kQkSuper, q1 + (size_t)b * kQkSuper);
+                for (int b = 0; b < sb.ntile; b++) {
+                    int8_t* dst = ibias ? Q + sb.qoff + ((size_t)b * sb.E + sb.slot1[t]) * kQkSuper : q1 + (size_t)b * kQkSuper;   // ibias: panel layout [superblock][slot][256]
+                    sst[b] = quantize_activations_i8(xt + (size_t)b * kQkSuper, kQkSuper, kQkSuper, dst);
+                    if (ibias) iq_bias_i8(dst, kQkSuper);
+                }
                 s1 = 1.f;
             } else s1 = quantize_activations_i8(xt, n, n, q1);
             sb.sscale[sb.slot1[t]] = s1;
+            if (ibias) continue;
             qk_sums16(q1, n, B + sb.aoff + (size_t)sb.slot1[t] * (n / 16));
             if (sb.slot2[t] >= 0) {
                 xs.resize(n);
@@ -864,6 +882,9 @@ static void qk_forward_jobs(const LinJob* jobs, int nj, Isa isa, LinearScratch& 
         v.type = w.qk.type; v.rows = m; v.nsb = w.qk.nsb; v.w = w.qk.w;
         float* yE = &s.yE[sb.yoff[tk.li]];
         const int g0 = tk.b0 * (kRowBlock / kQkGroupRows), g1 = std::min(m / kQkGroupRows, tk.b1 * (kRowBlock / kQkGroupRows));
+        if (sb.sq) iq_gemm_bt(isa, v, sb.sq->q, sb.sq->stride, sb.ptok, sb.E, yE, (size_t)m, g0, g1, sb.sq->ss);
+        else if (ibias) iq_gemm_b(isa, v, Q + sb.qoff, (size_t)sb.n, sb.E, yE, (size_t)m, g0, g1, s.ss.data() + sb.ssoff);
+        else
         qk_gemm(isa, v, sb.qp ? sb.qp : Q + sb.qoff, (size_t)sb.n, sb.bp ? sb.bp : B + sb.aoff, (size_t)(sb.n / 16), sb.E, yE, (size_t)m, g0, g1, tile ? 1 : wst_min, tile ? s.ss.data() + sb.ssoff : nullptr);
         const int r0 = g0 * kQkGroupRows, r1 = g1 * kQkGroupRows;
         for (int t = 0; t < sb.T; t++) {

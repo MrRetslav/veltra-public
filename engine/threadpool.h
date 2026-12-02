@@ -64,9 +64,15 @@ public:
             }
         }
         n_ = n_threads;
+        n_base_ = n_;
+        {   // exp_42: LB_PREFILL_THREADS=N (> base): N - base extra workers that only take part in set_wide(true) regions (prefill-sized forwards); asleep otherwise
+            const char* pe = lb::env_get("PREFILL_THREADS");
+            if (pe && std::atoi(pe) > n_base_) n_total_ = std::min(std::atoi(pe), 256);
+            else n_total_ = n_base_;
+        }
         parse_pin();
         pin_self(0);
-        for (int i = 1; i < n_; i++) workers_.emplace_back([this, i] { pin_self(i); worker(); });
+        for (int i = 1; i < n_total_; i++) workers_.emplace_back([this, i] { pin_self(i); worker(i); });
     }
     ~ThreadPool() {
         stop_.store(true);
@@ -75,9 +81,20 @@ public:
             epoch_.fetch_add(1);
         }
         cv_.notify_all();
+        { std::lock_guard<std::mutex> lk(mux_); }
+        cvx_.notify_all();
         for (auto& t : workers_) t.join();
     }
     int size() const { return n_; }
+    // exp_42: widen the pool to LB_PREFILL_THREADS workers (call only between parallel regions, from the thread that calls run()); no-op without extra workers.
+    void set_wide(bool on) {
+        if (n_total_ == n_base_ || on == wide_.load()) return;
+        wide_.store(on);
+        n_ = on ? n_total_ : n_base_;
+        if (on) { std::lock_guard<std::mutex> lk(mux_); cvx_.notify_all(); }
+    }
+    int base_size() const { return n_base_; }
+    int wide_size() const { return n_total_; }
 
     // Runs fn(task) for task in [0, n_tasks) across all threads; returns when all are done.
     // (template + function_ref: no std::function construction / heap allocation per parallel region)
@@ -149,11 +166,20 @@ private:
             done_.fetch_add(1, std::memory_order_release);
         }
     }
-    void worker() {
+    void worker(int idx) {
         uint32_t seen = 0;
+        const bool extra = idx >= n_base_;
         while (true) {
+            if (extra && !wide_.load(std::memory_order_acquire)) {   // park until the pool is widened
+                std::unique_lock<std::mutex> lk(mux_);
+                cvx_.wait(lk, [&] { return wide_.load() || stop_.load(); });
+                if (stop_.load()) return;
+                seen = epoch_.load(std::memory_order_acquire);   // join at the current epoch (never replay an old region)
+                continue;
+            }
             int spins = 0;
             while (epoch_.load(std::memory_order_acquire) == seen && !stop_.load(std::memory_order_relaxed)) {
+                if (extra && !wide_.load(std::memory_order_relaxed)) break;
                 ++spins;
                 if (spins < 100000) { cpu_relax(); continue; }  // hot spin for a few tens of microseconds
                 if (spins < 102000) { std::this_thread::yield(); continue; }
@@ -163,12 +189,18 @@ private:
                 sleepers_.fetch_sub(1, std::memory_order_seq_cst);
             }
             if (stop_.load()) return;
-            seen = epoch_.load(std::memory_order_acquire);
+            if (extra && !wide_.load(std::memory_order_acquire)) continue;
+            const uint32_t cur = epoch_.load(std::memory_order_acquire);
+            if (cur == seen) continue;
+            seen = cur;
             drain(seen);
         }
     }
 
-    int n_ = 1;
+    int n_ = 1, n_base_ = 1, n_total_ = 1;
+    std::atomic<bool> wide_{false};
+    std::mutex mux_;
+    std::condition_variable cvx_;
     std::vector<std::thread> workers_;
     std::mutex mu_;
     std::condition_variable cv_;

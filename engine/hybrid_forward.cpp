@@ -9,6 +9,7 @@
 #include "deltanet.h"
 #include "lb_common.h"
 #include "ops.h"
+#include "pfprof.h"
 #include "transformer.h"
 
 namespace lb {
@@ -180,9 +181,10 @@ void Transformer::hyb_deltanet(int l, int T, bool use_res) {
         const float* cold = st.conv[st.cur].data();
         float* cnew = st.conv[st.cur ^ 1].data();
         const float* cw = w.dn_conv_t.data();
-        const int nblk = (Cc + kConvBlock - 1) / kConvBlock;
+        const int cblk = T >= 16 ? kConvBlock / 2 : kConvBlock;
+        const int nblk = (Cc + cblk - 1) / cblk;
         pool_.run(nblk, [&](int bi) {
-            const int c0 = bi * kConvBlock, nc = std::min(kConvBlock, Cc - c0);
+            const int c0 = bi * cblk, nc = std::min(cblk, Cc - c0);
             float win[8][kConvBlock];
             for (int j = 0; j < Km1; j++) std::memcpy(win[j], cold + (size_t)j * Cc + c0, (size_t)nc * 4);
             for (int t = 0; t < T; t++) {
@@ -205,6 +207,7 @@ void Transformer::hyb_deltanet(int l, int T, bool use_res) {
     float* kn = logged ? st.lk.data() : hy_kn_.data();
     float* dl = logged ? st.ld.data() : hy_delta_.data();
     {
+        PfScope pf(PF_DN_L2);
         const float qscale = 1.f / std::sqrt((float)dk);
         pool_.run(T * KH, [&](int ti) {
             const int t = ti / KH, h = ti % KH;
@@ -221,6 +224,35 @@ void Transformer::hyb_deltanet(int l, int T, bool use_res) {
     // gated delta rule per value head (tokens sequential: fixed arithmetic order for any T), then the gated RMSNorm with z
     {
         const int grp = VH / KH;
+        static const bool nt_state = lb::env_get("DN_NT") ? std::atoi(lb::env_get("DN_NT")) != 0 : true;   // non-temporal stores of the new state (same values)
+        static const bool dn_cols = (!lb::env_get("DN_COLS") || std::atoi(lb::env_get("DN_COLS")) != 0);   // prefill: split every head over column blocks (bit-identical)
+        if (dn_cols && !logged && dn_cols_ok(dv) && dv <= 512 && T >= 16) {
+            const int ncb = dv / 32;
+            hy_o_.resize((size_t)T * vd);
+            pool_.run(VH * ncb, [&](int ti) {
+                const int h = ti / ncb, cb = ti % ncb, kh = h / grp;
+                const size_t sz = (size_t)dk * dv;
+                const float* Sc = st.S[st.cur].data() + (size_t)h * sz;
+                float* Sn = st.S[st.cur ^ 1].data() + (size_t)h * sz;
+                for (int t = 0; t < T; t++)
+                    dn_head_step_cols(dk, dv, cb * 32, cb * 32 + 32, t == 0 ? Sc : Sn, Sn, &hy_qn_[(size_t)t * kd + (size_t)kh * dk], kn + (size_t)t * kd + (size_t)kh * dk,
+                                      &hy_qkv_[(size_t)t * Cc + 2 * kd + (size_t)h * dv], hy_a_[(size_t)t * VH + h], hy_ab_[(size_t)t * VH + h], dl + (size_t)t * vd + (size_t)h * dv,
+                                      &hy_o_[(size_t)t * vd + (size_t)h * dv], nt_state && t == T - 1);
+            });
+            constexpr int kTB = 8;   // tokens per task
+            pool_.run((T + kTB - 1) / kTB, [&](int tb) {
+                for (int t = tb * kTB; t < std::min(T, tb * kTB + kTB); t++)
+                    for (int h = 0; h < VH; h++) {
+                        const float* ob = &hy_o_[(size_t)t * vd + (size_t)h * dv];
+                        float nb[512];
+                        float ss = 0.f;
+                        for (int j = 0; j < dv; j++) ss += ob[j] * ob[j];
+                        const float inv = 1.f / std::sqrt(ss / (float)dv + c.rms_norm_eps);
+                        for (int j = 0; j < dv; j++) nb[j] = ob[j] * inv * w.dn_norm[j];
+                        silu_mul(&hy_z_[(size_t)t * vd + (size_t)h * dv], nb, dv, &hy_y_[(size_t)t * vd + (size_t)h * dv]);
+                    }
+            });
+        } else
         pool_.run(VH, [&](int h) {
             static thread_local std::vector<float> ob, nb;
             ob.resize(dv); nb.resize(dv);
@@ -231,7 +263,7 @@ void Transformer::hyb_deltanet(int l, int T, bool use_res) {
             for (int t = 0; t < T; t++) {
                 const float* vptr = &hy_qkv_[(size_t)t * Cc + 2 * kd + (size_t)h * dv];
                 dn_head_step(dk, dv, t == 0 ? Sc : Sn, Sn, &hy_qn_[(size_t)t * kd + (size_t)kh * dk], kn + (size_t)t * kd + (size_t)kh * dk, vptr,
-                             hy_a_[(size_t)t * VH + h], hy_ab_[(size_t)t * VH + h], dl + (size_t)t * vd + (size_t)h * dv, ob.data());
+                             hy_a_[(size_t)t * VH + h], hy_ab_[(size_t)t * VH + h], dl + (size_t)t * vd + (size_t)h * dv, ob.data(), nt_state && t == T - 1);
                 float ss = 0.f;
                 for (int j = 0; j < dv; j++) ss += ob[j] * ob[j];
                 const float inv = 1.f / std::sqrt(ss / (float)dv + c.rms_norm_eps);
@@ -254,8 +286,10 @@ void Transformer::hyb_attention(int l, int T, int start, bool use_res) {
     {
         const LbLinear* ws[3] = {&w.q, &w.k, &w.v};
         float* ys[3] = {gate ? hy_qg_.data() : q_.data(), k_.data(), v_.data()};
+        PfScope pf(PF_AT_QKV);
         linear_forward_multi(ws, 3, isa_, h_.data(), T, ys, use_res, lscratch_, &pool_);
     }
+    PfScope pfp(PF_AT_PREP);
     pool_.run(T, [&](int t) {   // per token: split [q | gate], qk-norm, partial RoPE, KV write
         const int pos = start + t;
         const float* cs = &rope_cos_[(size_t)pos * half];
@@ -289,13 +323,16 @@ void Transformer::hyb_attention(int l, int T, int start, bool use_res) {
             }
         }
     });
-    attention(w.kvl, q_.data(), T, start, att_.data());
+    pfp.stop();
+    { PfScope pf(PF_AT_CORE); attention(w.kvl, q_.data(), T, start, att_.data()); }
+    PfScope pfa(PF_AT_GATE);
     if (gate) pool_.run(T, [&](int t) {
         float* a = &att_[(size_t)t * qd];
         const float* g = &hy_gate_[(size_t)t * qd];
         for (int i = 0; i < qd; i++) a[i] *= sigmoidf(g[i]);
     });
-    linear(w.o, att_.data(), T, o_.data(), use_res);
+    pfa.stop();
+    { PfScope pf(PF_AT_O); linear(w.o, att_.data(), T, o_.data(), use_res); }
     (void)kvd;
 }
 
@@ -306,10 +343,12 @@ void Transformer::hyb_shared_expert(const LayerWeights& w, int T, bool use_res) 
     {
         const LbLinear* ws[2] = {&w.sh_gate_w, &w.sh_up};
         float* ys[2] = {hy_sg_.data(), hy_su_.data()};
+        PfScope pf(PF_SH_GU);
         linear_forward_multi(ws, 2, isa_, h_.data(), T, ys, use_res, lscratch_, &pool_);
     }
-    silu_mul(hy_sg_.data(), hy_su_.data(), T * I, hy_st_.data());
-    linear(w.sh_down, hy_st_.data(), T, hy_sy_.data(), use_res);
+    { PfScope pf(PF_SH_SILU); silu_mul(hy_sg_.data(), hy_su_.data(), T * I, hy_st_.data()); }
+    { PfScope pf(PF_SH_DOWN); linear(w.sh_down, hy_st_.data(), T, hy_sy_.data(), use_res); }
+    PfScope pfc(PF_SH_COMB);
     pool_.run(T, [&](int t) {
         const float g = sigmoidf(dot_f16(&h_[(size_t)t * H], w.sh_router, H));
         float* o = &o_[(size_t)t * H];

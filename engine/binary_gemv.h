@@ -65,6 +65,9 @@ void unpack_lut_to_bits(const uint8_t* lut, int rows, int cols, uint64_t* bits);
 // Per-token symmetric INT8 quantisation. q is written with k_pad entries (zero padded).
 // Returns the scale (x ~= q * scale).
 float quantize_activations_i8(const float* x, int n, int k_pad, int8_t* q);
+// exp_42: one tile (n values, n % 8 == 0 for the SIMD path) of the per-tile prefill quantisation: returns the scale amax / 127 (0 if amax == 0), q = nearbyint(x * 127 / amax) (unclamped, |q| <= 127),
+// *sum = sum of q. Bit-identical to the scalar loop it replaces (nibble_forward_multi, tile mode).
+float quantize_tile_i8(const float* x, int n, int8_t* q, int32_t* sum);
 
 // Build LUTs for one token (k_pad/4 groups x 32 bytes: 16 lo bytes, 16 hi bytes).
 // avx512_layout=true: per 8 groups one 256-byte block [even-group lo x4 | even hi x4 | odd lo x4 | odd hi x4] (16 B per

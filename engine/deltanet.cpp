@@ -17,9 +17,10 @@ namespace lb {
 #if defined(__x86_64__) || defined(_M_X64)
 // dv % 32 == 0. Columns in chunks of 32 (4 ymm accumulators); rows sequential, so the order of every sum is fixed.
 __attribute__((target("avx2,fma")))
-static void step_avx2(int dk, int dv, const float* Sin, float* Sout, const float* q, const float* k, const float* v, float a, float beta, float* delta, float* o) {
+static void step_avx2(int dk, int dv, const float* Sin, float* Sout, const float* q, const float* k, const float* v, float a, float beta, float* delta, float* o, bool nt, int jc0 = 0, int jc1 = -1) {
     const __m256 va = _mm256_set1_ps(a), vb = _mm256_set1_ps(beta);
-    for (int jc = 0; jc < dv; jc += 32) {
+    if (jc1 < 0) jc1 = dv;
+    for (int jc = jc0; jc < jc1; jc += 32) {
         __m256 c0 = _mm256_setzero_ps(), c1 = c0, c2 = c0, c3 = c0;
         const float* s = Sin + jc;
         for (int i = 0; i < dk; i++, s += dv) {
@@ -43,11 +44,13 @@ static void step_avx2(int dk, int dv, const float* Sin, float* Sout, const float
             const __m256 n1 = _mm256_fmadd_ps(kb, d1, _mm256_mul_ps(va, _mm256_loadu_ps(si + 8)));
             const __m256 n2 = _mm256_fmadd_ps(kb, d2, _mm256_mul_ps(va, _mm256_loadu_ps(si + 16)));
             const __m256 n3 = _mm256_fmadd_ps(kb, d3, _mm256_mul_ps(va, _mm256_loadu_ps(si + 24)));
-            _mm256_storeu_ps(so, n0); _mm256_storeu_ps(so + 8, n1); _mm256_storeu_ps(so + 16, n2); _mm256_storeu_ps(so + 24, n3);
+            if (nt) { _mm256_stream_ps(so, n0); _mm256_stream_ps(so + 8, n1); _mm256_stream_ps(so + 16, n2); _mm256_stream_ps(so + 24, n3); }   // no write-allocate read of the new state
+            else { _mm256_storeu_ps(so, n0); _mm256_storeu_ps(so + 8, n1); _mm256_storeu_ps(so + 16, n2); _mm256_storeu_ps(so + 24, n3); }
             o0 = _mm256_fmadd_ps(n0, qb, o0); o1 = _mm256_fmadd_ps(n1, qb, o1); o2 = _mm256_fmadd_ps(n2, qb, o2); o3 = _mm256_fmadd_ps(n3, qb, o3);
         }
         _mm256_storeu_ps(o + jc, o0); _mm256_storeu_ps(o + jc + 8, o1); _mm256_storeu_ps(o + jc + 16, o2); _mm256_storeu_ps(o + jc + 24, o3);
     }
+    if (nt) _mm_sfence();
 }
 
 __attribute__((target("avx2,fma")))
@@ -82,9 +85,9 @@ static bool simd_ok(int dv) {
 #endif
 }
 
-void dn_head_step(int dk, int dv, const float* Sin, float* Sout, const float* q, const float* k, const float* v, float a, float beta, float* delta, float* o) {
+void dn_head_step(int dk, int dv, const float* Sin, float* Sout, const float* q, const float* k, const float* v, float a, float beta, float* delta, float* o, bool nt) {
 #if defined(__x86_64__) || defined(_M_X64)
-    if (simd_ok(dv)) { step_avx2(dk, dv, Sin, Sout, q, k, v, a, beta, delta, o); return; }
+    if (simd_ok(dv)) { step_avx2(dk, dv, Sin, Sout, q, k, v, a, beta, delta, o, nt && (((uintptr_t)Sout) & 31) == 0); return; }
 #endif
     for (int j = 0; j < dv; j++) {
         float acc = 0.f;
@@ -102,6 +105,15 @@ void dn_head_step(int dk, int dv, const float* Sin, float* Sout, const float* q,
         }
     }
 }
+
+void dn_head_step_cols(int dk, int dv, int jc0, int jc1, const float* Sin, float* Sout, const float* q, const float* k, const float* v, float a, float beta, float* delta, float* o, bool nt) {
+#if defined(__x86_64__) || defined(_M_X64)
+    step_avx2(dk, dv, Sin, Sout, q, k, v, a, beta, delta, o, nt && (((uintptr_t)Sout) & 31) == 0, jc0, jc1);
+#else
+    (void)jc0; (void)jc1; dn_head_step(dk, dv, Sin, Sout, q, k, v, a, beta, delta, o, nt);
+#endif
+}
+bool dn_cols_ok(int dv) { return simd_ok(dv); }
 
 void dn_head_replay(int dk, int dv, float* S, const float* k, const float* delta, float a) {
 #if defined(__x86_64__) || defined(_M_X64)

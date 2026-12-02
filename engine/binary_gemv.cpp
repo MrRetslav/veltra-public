@@ -268,6 +268,41 @@ static void quant_neon(const float* x, int n, float inv, int8_t* q) {
 }
 #endif
 
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx2")))
+static float quantize_tile_avx2(const float* x, int n, int8_t* q, int32_t* sum) {
+    const float am = amax_avx2(x, n);
+    const float inv = am > 0.f ? 127.f / am : 0.f;
+    const __m256 vinv = _mm256_set1_ps(inv);
+    __m256i acc = _mm256_setzero_si256();
+    for (int i = 0; i < n; i += 8) {
+        const __m256i i32 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + i), vinv));   // round-to-nearest-even == std::nearbyint; |x * inv| <= 127 (+ rounding noise) so the saturating packs never trigger
+        acc = _mm256_add_epi32(acc, i32);
+        const __m128i p16 = _mm_packs_epi32(_mm256_castsi256_si128(i32), _mm256_extracti128_si256(i32, 1));
+        _mm_storel_epi64((__m128i*)(q + i), _mm_packs_epi16(p16, p16));
+    }
+    alignas(32) int32_t t[8];
+    _mm256_store_si256((__m256i*)t, acc);
+    int32_t a = 0;
+    for (int k = 0; k < 8; k++) a += t[k];
+    *sum = a;
+    return am > 0.f ? am / 127.f : 0.f;
+}
+#endif
+
+float quantize_tile_i8(const float* x, int n, int8_t* q, int32_t* sum) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if ((n & 7) == 0 && x86_caps().avx2) return quantize_tile_avx2(x, n, q, sum);
+#endif
+    float am = 0.f;
+    for (int c = 0; c < n; c++) am = std::max(am, std::fabs(x[c]));
+    const float inv = am > 0.f ? 127.f / am : 0.f;
+    int32_t a = 0;
+    for (int c = 0; c < n; c++) { const int v = (int)std::nearbyint(x[c] * inv); q[c] = (int8_t)v; a += v; }
+    *sum = a;
+    return am > 0.f ? am / 127.f : 0.f;
+}
+
 float quantize_activations_i8(const float* x, int n, int k_pad, int8_t* q) {
 #if defined(__aarch64__) || defined(_M_ARM64)
     {
