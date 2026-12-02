@@ -1,9 +1,0 @@
-{
-  "preset": "--apex",
-  "decode_tok_s_geomean": 35.09,
-  "prompts": 9,
-  "repetitions": 3,
-  "date": "2026-12-01",
-  "machine": "AMD Ryzen 9 3900, CPU only, 8 threads",
-  "note": "Separate run from battle_3way.json: median over 9 internal prompts (about 0 / 500 / 2000 tokens of context); the same round measured the Veltra mode without the screened draft head at 34.73 tok/s."
-}

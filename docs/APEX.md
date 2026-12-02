@@ -49,7 +49,7 @@ APEX speeds up greedy requests (temperature 0). Sampled requests run normally; t
 
 ## Running APEX on your own machine
 - **Requirements:** an x86-64 CPU (AVX2 recommended; AVX-512 is used where present), 64-bit Windows 10/11 or Linux, about 14 GB of free RAM
-  (model file 11.2 GiB, memory-mapped; measured peak RSS 10.4 GiB for a 2,000-token prompt; the start-up check asks for 12.3 GiB free) and about 12 GB of disk for the model plus 93 MB for the drafter. ARM (NEON) builds compile, but APEX has not been
+  (model file 11.2 GiB, memory-mapped; measured peak RSS 9.4 GiB in the benchmark harness and 10.4 GiB in an earlier standalone run with a 2,000-token prompt; the start-up check asks for 12.3 GiB free) and about 12 GB of disk for the model plus 93 MB for the drafter. ARM (NEON) builds compile, but APEX has not been
   run on ARM.
 - **CPU features are chosen at run time.** One binary runs on every x86-64 CPU: the kernels dispatch per function (AVX-512, AVX2 or scalar),
   release builds use no `-march=native`. Without AVX2 the screened draft output layer and the drafter's attention fall back to plain code with

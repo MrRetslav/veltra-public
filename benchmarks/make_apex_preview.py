@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Draws docs/assets/apex_preview.png (light) and apex_preview_dark.png: decode speed of llama.cpp, Veltra, Pareto and the APEX release candidate.
 
-Inputs, no number is typed in here: results/battle_3way.json (median over the three prompt lengths) and results/apex_rc_preview.json.
+Input, no number is typed in here: results/battle_3way.json (median over the three prompt lengths, APEX included).
 
   python3 benchmarks/make_apex_preview.py --results benchmarks/results --out docs/assets
 """
@@ -25,13 +25,12 @@ ap.add_argument("--out", required=True)
 a = ap.parse_args()
 
 battle = json.load(open(os.path.join(a.results, "battle_3way.json"), encoding="utf-8"))
-apex = json.load(open(os.path.join(a.results, "apex_rc_preview.json"), encoding="utf-8"))
 E = {e["id"]: e for e in battle["entries"]}
 median = lambda i: statistics.median(statistics.median(E[i]["speed"][c]["decode_all"]) for c in ("ctx0", "ctx500", "ctx2000"))
 ROWS = [("llama.cpp", median("llamacpp"), "#00b894", False), ("Veltra", median("veltra"), "#257de0", False),
-        ("Veltra Pareto (beta)", median("veltra-pm"), "#f47230", True), ("Veltra APEX (preview)", apex["decode_tok_s_geomean"], "#7a63c9", True)]
+        ("Veltra Pareto (beta)", median("veltra-pm"), "#f47230", True), ("Veltra APEX (RC)", median("apex"), "#7a63c9", True)]
 BASE = ROWS[0][1]
-NOTE = "Qwen3-30B-A3B  ·  %s, CPU only, 8 threads  ·  APEX: separate run" % battle["hardware"].split(" (")[0]
+NOTE = "Qwen3-30B-A3B  ·  %s, CPU only, 8 threads  ·  APEX ran another model file" % battle["hardware"].split(" (")[0]
 
 
 def draw(dark, path):

@@ -12,12 +12,18 @@ are medians; every prompt length was measured in two rounds of three repetitions
 |---|---|---|---|---|
 | Veltra, default | 19.5 / 18.6 / 17.3 | 93 / 97 / 88 | 145 (90.6%) | 9.7 GiB |
 | Veltra, `--pareto-max` (beta) | 25.6 / 24.7 / 22.0 | 105 / 127 / 111 | 140 (87.5%) | 9.4 GiB |
+| Veltra, `--apex` (release candidate, changes answers) | 34.5 / 31.0 / 26.6 | 130 / 150 / 127 | 148 (internal run) | 9.4 GiB |
 | llama.cpp | 17.0 / 15.6 / 11.9 | 57 / 66 / 57 | **148 (92.5%)** | 13.6 GiB |
 | ik_llama.cpp | 18.8 / 17.7 / 15.4 | 87 / 96 / 83 | **148 (92.5%)** | 12.2 GiB |
-| ik_llama.cpp `-rtr` | 19.1 / 18.2 / 15.4 | 93 / 97 / 82 | not run | 12.2 GiB |
 
 Veltra runs its own `.vlt` file and scored 145 of 160 tasks against 148 for llama.cpp and ik_llama.cpp
 ([Limitations & Methodology](#limitations--methodology)).
+
+The `--apex` row was measured on 2 December 2026 with the same harness (`benchmarks/harness`, 3 repetitions, 8 threads, greedy), after the other rows, at a
+machine load of 4-9 (the other rows: 8-14), with the public model file `q30b_qk.lbt` (12.04 GB) and the EAGLE-3 drafter; the other Veltra rows ran a different
+file. Veltra default on that same file, run before and after `--apex` in the same session, gave 20.2 / 19.7 / 18.0 tok/s decode and 100 / 105 / 92 tok/s prompt
+processing, so `--apex` is +71% / +58% / +48% in decode and +30% / +44% / +38% in prompt processing against it. The raw files, including those control runs, are in
+[benchmarks/results/raw/apex_rc/](../benchmarks/results/raw/apex_rc/). The score of 148 is an internal run; its per-task file is not part of this repository.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/decode_speed_dark.png">
@@ -25,27 +31,28 @@ Veltra runs its own `.vlt` file and scored 145 of 160 tasks against 148 for llam
 </picture>
 
 ### Improvement in percent
-`(Veltra / other engine - 1) x 100`, computed from the raw measurements by `benchmarks/make_charts.py`; all values, including those against
-ik_llama.cpp without `-rtr`, are in [benchmarks/results/improvements.json](../benchmarks/results/improvements.json). Each cell: 63 / 524 / 2088
-prompt tokens.
+`(Veltra / other engine - 1) x 100`, computed from the raw measurements by `benchmarks/make_charts.py`; all values are in
+[benchmarks/results/improvements.json](../benchmarks/results/improvements.json). Each cell: 63 / 524 / 2088 prompt tokens.
 
 | comparison | decode | prompt processing |
 |---|---|---|
 | default vs llama.cpp | +15.0% / +19.2% / +45.2% | +63.8% / +46.9% / +54.2% |
-| default vs ik_llama.cpp `-rtr` (table values, two sessions) | +2.1% / +2.4% / +12.7% | -0.2% / +0.1% / +6.7% |
-| default vs ik_llama.cpp `-rtr` (same session) | +1.6% / +2.8% / +11.6% | -2.2% / +1.3% / +6.2% |
+| default vs ik_llama.cpp (table values, two sessions) | +3.7% / +5.0% / +12.4% | +6.4% / +0.6% / +5.6% |
+| default vs ik_llama.cpp (same session) | +3.2% / +5.4% / +11.3% | +4.3% / +1.9% / +5.1% |
 | `--pareto-max` (beta) vs llama.cpp (changes answers) | +51.1% / +58.3% / +83.9% | +85.5% / +91.8% / +95.1% |
-| `--pareto-max` (beta) vs ik_llama.cpp `-rtr` (changes answers, two sessions) | +34.2% / +36.0% / +42.8% | +13.0% / +30.7% / +35.0% |
+| `--pareto-max` (beta) vs ik_llama.cpp (changes answers, two sessions) | +36.3% / +39.4% / +42.4% | +20.6% / +31.4% / +33.7% |
+| `--apex` vs llama.cpp (changes answers, different sessions and file) | +103.7% / +98.3% / +122.7% | +129.9% / +127.6% / +122.1% |
+| `--apex` vs ik_llama.cpp (changes answers, different sessions and file) | +83.7% / +74.7% / +72.4% | +49.4% / +55.9% / +52.2% |
+| `--apex` vs Veltra default (changes answers, same session and file) | +70.8% / +57.7% / +47.7% | +29.5% / +43.9% / +37.8% |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/improvement_percent_dark.png">
-  <img alt="Speed difference in percent against llama.cpp and ik_llama.cpp -rtr" src="assets/improvement_percent.png">
+  <img alt="Speed difference in percent against llama.cpp and ik_llama.cpp" src="assets/improvement_percent.png">
 </picture>
 
 **In words.**
-- Against ik_llama.cpp `-rtr`, the default mode is **roughly equal at short prompts** (a few percent, which is within run-to-run noise) and
-  ahead at 2,088 tokens (decode about +12 to +13%, prompt processing about +6 to +7%). ik_llama.cpp without `-rtr` was marginally faster than
-  `-rtr` at that length: against it the default is +12.4% decode and +5.6% prompt processing.
+- Against ik_llama.cpp, the default mode is **roughly equal at short prompts** (a few percent, which is within run-to-run noise) and
+  ahead at 2,088 tokens (decode about +11 to +12%, prompt processing about +5%).
 - The default mode was faster than llama.cpp at all three prompt lengths, in both decode and prompt processing, and used less memory.
 - `--pareto-max` (beta) decoded 27-33% faster than the default **on this server**, at a
   [quality cost; other machines gave different results](EXPERIMENTS.md#pareto-mode-beta-research-preview).
@@ -120,8 +127,7 @@ bash benchmarks/reproduce.sh all
 python benchmarks/assemble.py --raw benchmarks/results/mine --manifest benchmarks/results/manifest.json --out benchmarks/results/mine
 python benchmarks/make_charts.py --results benchmarks/results/mine --out benchmarks/results/mine    # needs matplotlib
 ```
-For ik_llama.cpp `-rtr`, run `speed` again with `IK_FLAGS=-rtr` into a second folder, then copy its `speed_ikllama.json` and
-`rss_speed_ikllama.txt` into the first one as `speed_ikllama_rtr.json` and `rss_speed_ikllama_rtr.txt`. The code tasks run
+The code tasks run
 model-written Python in a sandbox (`systemd-run` or `bwrap`); without a working sandbox the evaluator refuses to run them.
 
 To rebuild the published summaries and charts from the committed raw files:
@@ -133,5 +139,5 @@ python benchmarks/make_charts.py --results benchmarks/results --out docs/assets
 python benchmarks/make_apex_preview.py --results benchmarks/results --out docs/assets
 ```
 The first command gives the same medians and peak RAM as the committed `benchmarks/results/raw/speed_*.json` and `rss_speed_*.txt`.
-`make_apex_preview.py` reads the APEX figure from `benchmarks/results/apex_rc_preview.json`. The dense Pareto overview
+The `--apex` entry is part of the manifest (`raw/speed_apex.json`, `raw/rss_speed_apex.txt`). The dense Pareto overview
 (`make_charts.py --pareto-beta`) also needs `pareto_beta_laptop.json` and `gpu_offload_experimental.json`, which `reproduce.sh` does not produce.

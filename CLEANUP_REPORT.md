@@ -35,7 +35,6 @@ Text was moved, not rewritten; links were fixed (checked: no broken relative lin
 | `benchmarks/night/` -> `benchmarks/harness/` | the folder is the measuring harness used by `reproduce.sh`; references updated |
 | `benchmarks/apex_proto/`, `benchmarks/lbt50/` -> `experiments/` | research prototypes, not part of the benchmark pipeline; references updated |
 | `benchmarks/chartlib.py` (new) | `round_bars` / `tag` shared by both chart scripts instead of copied |
-| `benchmarks/results/apex_rc_preview.json` (new) | the APEX figure is read from a file; no number typed into `make_apex_preview.py` |
 | `smoke_apex2.log`, `st3.json` | untracked stray files in the repo root, moved to `archive/logs/` locally and not committed |
 | `veltra-cowork/sandbox/` | removed 10 debug files (scripts, screenshots, logs) and the test settings; kept the test folders and the recovered copy of `pasted-text.txt` until you have checked it; added `.gitignore` (`.venv`, `build`, `dist`, `sandbox`) |
 
@@ -46,4 +45,4 @@ Checked after the moves: `bash -n` on `reproduce.sh` and the harness scripts, `p
 - **Code comments in the C++ engine and the Python tools** were not reviewed line by line: that is tens of thousands of lines and a risk to a working build. Worth a pass of its own.
 - **`desktop_ui/index.html`** still carries the earlier uncommitted `max_tokens` fix on this branch.
 - **docs that stayed as they were**: `LBT50_LOG.md`, `LBT50_MATH.md`, `TMAC_25BIT_PLAN.md`, `VELTRA_APEX_V2_SPEC.md` (research notes; only path references changed) and the Dutch internal reports in `apex16/docs`.
-- The APEX row in the README table uses the research-build run (35.1 tok/s, 9 prompts); the release-build measurement in `docs/APEX.md` is still marked pending.
+- APEX is in every speed chart and in the README table, measured on 2 December with the same harness (see `docs/BENCHMARKS.md`); its quality score (148 of 160) is an internal run without a per-task file, so the quality chart shows it as text only. `ik_llama.cpp -rtr` was removed from charts, tables and the manifest (its raw files stay in `benchmarks/results/raw/ik2/`).

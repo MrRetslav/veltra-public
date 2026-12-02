@@ -61,9 +61,9 @@ E = {e["id"]: e for e in battle["entries"]}
 HW = battle["hardware"]
 
 # one fixed colour per engine in every chart (checked for colour-vision deficiency on a white surface; every bar also carries its value)
-ORDER = ["veltra", "veltra-pm", "llamacpp", "ikllama", "ikllama-rtr"]
-NAME = {"veltra": "Veltra default", "veltra-pm": "Veltra --pareto-max (beta)", "llamacpp": "llama.cpp", "ikllama": "ik_llama.cpp",
-        "ikllama-rtr": "ik_llama.cpp -rtr"}
+ORDER = ["veltra", "veltra-pm", "apex", "llamacpp", "ikllama"]
+NAME = {"veltra": "Veltra default", "veltra-pm": "Veltra --pareto-max (beta)", "apex": "Veltra --apex (RC)", "llamacpp": "llama.cpp",
+        "ikllama": "ik_llama.cpp"}
 # categorical slots of a palette validated for colour-vision deficiency, stepped separately for light and dark pages; every bar carries its value
 SLOTS = ("#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b") if DARK else ("#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac")
 COLOR = dict(zip(ORDER, SLOTS))
@@ -74,11 +74,13 @@ SURFACE = "#0d1117" if DARK else "#ffffff"   # only for rings around markers and
 BADGE_INK = "#ffb38a" if DARK else "#8a3405"
 CTX = ["ctx0", "ctx500", "ctx2000"]
 BETA = "veltra-pm"   # research preview: drawn translucent with a dashed outline in every chart
+CHANGES = ("veltra-pm", "apex")   # modes that change answers: translucent with a dashed outline
+QUALITY_NOTE = {"apex": "148 (internal run, not in this repo)"}
 BETA_LABEL = "BETA \u2014 research preview; gains depend on hardware and model"
 
 
 def bar_style(i):
-    if i == BETA:
+    if i in CHANGES:
         return {"facecolor": to_rgba(COLOR[i], 0.42), "edgecolor": COLOR[i], "linestyle": (0, (3, 2)), "linewidth": 1.1}
     return {"facecolor": COLOR[i], "linewidth": 0}
 
@@ -126,7 +128,7 @@ def ctx_labels():
 def same_session():
     """Default against ik_llama.cpp from the rounds that were interleaved with each other (their own Veltra default run)."""
     out = {}
-    for eng in ("veltra", "ikllama", "ikllama_rtr"):
+    for eng in ("veltra", "ikllama"):
         rounds = [load("raw", "ik2", "speed", "speed_%s_r%d.json" % (eng, r)) for r in (1, 2)]
         if any(r is None for r in rounds):
             return None
@@ -193,7 +195,7 @@ def save(fig, name):
 
 
 def engine_legend(ids):
-    return [Patch(label=NAME[i] + (": changes answers" if i == BETA else ""), **bar_style(i)) for i in ids]
+    return [Patch(label=NAME[i] + (": changes answers" if i in CHANGES else ""), **bar_style(i)) for i in ids]
 
 
 def grouped_bars(ax, ids, value, spread=None):
@@ -241,8 +243,8 @@ save(fig, "prompt_processing")
 # 3) improvement in percent
 improvements = {"source": "computed by benchmarks/make_charts.py from battle_3way.json and raw/ik2/speed/; percent = (Veltra / other - 1) * 100",
                 "published_medians": {}, "same_session_default": None, "paired_sign_tests": {}}
-bases = [b for b in ("llamacpp", "ikllama", "ikllama-rtr") if b in speed_ids]
-modes = [m for m in ("veltra", "veltra-pm") if m in speed_ids]
+bases = [b for b in ("llamacpp", "ikllama") if b in speed_ids]
+modes = [m for m in ("veltra", "veltra-pm", "apex") if m in speed_ids]
 for m in modes:
     for b in bases:
         improvements["published_medians"]["%s_vs_%s" % (m, b)] = {
@@ -252,7 +254,7 @@ if SAME:
         "medians": SAME,
         **{"veltra_vs_%s" % key.replace("_", "-"): {
             "decode_pct": {c: pct(SAME["veltra"][c]["decode_tok_s"], SAME[key][c]["decode_tok_s"]) for c in CTX},
-            "pp_pct": {c: pct(SAME["veltra"][c]["pp_tok_s"], SAME[key][c]["pp_tok_s"]) for c in CTX}} for key in ("ikllama", "ikllama_rtr")}}
+            "pp_pct": {c: pct(SAME["veltra"][c]["pp_tok_s"], SAME[key][c]["pp_tok_s"]) for c in CTX}} for key in ("ikllama",)}}
 for x, y in (("veltra", "llamacpp"), ("veltra", "ikllama"), ("veltra-pm", "llamacpp"), ("veltra-pm", "ikllama"), ("veltra-pm", "veltra")):
     if x in quality and y in quality:
         improvements["paired_sign_tests"]["%s_vs_%s" % (x, y)] = sign_test(x, y)
@@ -260,7 +262,7 @@ with open(os.path.join(a.results, "improvements.json"), "w", encoding="utf-8", n
     json.dump(improvements, f, indent=2)
     f.write("\n")
 
-cols = [b for b in ("llamacpp", "ikllama-rtr") if b in speed_ids]
+cols = [b for b in ("llamacpp", "ikllama") if b in speed_ids]
 if cols and modes:
     fig, axes = plt.subplots(2, len(cols), figsize=(10, 7.6), sharey="row", squeeze=False)
     for r, (key, rowname) in enumerate((("decode_pct", "Decode"), ("pp_pct", "Prompt processing"))):
@@ -270,10 +272,10 @@ if cols and modes:
             for n, m in enumerate(modes):
                 for j, c in enumerate(CTX):
                     v = improvements["published_medians"]["%s_vs_%s" % (m, b)][key][c]
-                    x = j + (-0.2 if n == 0 else 0.2)
-                    tag(ax.bar(x, v, 0.37, **bar_style(m)), "up")
+                    x = j + (n - (len(modes) - 1) / 2.0) * 0.28
+                    tag(ax.bar(x, v, 0.26, **bar_style(m)), "up")
                     ax.annotate(("%+.1f%%" % v if m == "veltra" else "%+.0f%%" % v).replace("-", "\u2212"), (x, max(v, 0)),
-                                textcoords="offset points", xytext=(0, 4), ha="center", va="bottom", fontsize=12 if m == "veltra" else 10,
+                                textcoords="offset points", xytext=(0, 4), ha="center", va="bottom", fontsize=11 if m == "veltra" else 9,
                                 color=INK if m == "veltra" else INK2, fontweight="bold" if m == "veltra" else "normal")
             ax.axhline(0, color=AXIS, linewidth=1.0)
             ax.set_ylim(min(0.0, min(vals) - 4.0 if min(vals) < 0 else 0.0), max(vals) * 1.2)
@@ -286,8 +288,10 @@ if cols and modes:
     leg = [Patch(label="Veltra standard", **bar_style("veltra"))]
     if "veltra-pm" in modes:
         leg.append(Patch(label="--pareto-max (beta, changes answers)", **bar_style("veltra-pm")))
+    if "apex" in modes:
+        leg.append(Patch(label="--apex (release candidate, changes answers)", **bar_style("apex")))
     frame(fig, "How much faster is Veltra?", "Median speed compared with the other engine. 0% = equal, higher = Veltra faster.",
-          foot_lines(), left=0.02, legend=leg, ncol=2, hspace=0.42, wspace=0.07)
+          foot_lines(), left=0.02, legend=leg, ncol=3, hspace=0.42, wspace=0.07)
     save(fig, "improvement_percent")
 
 # 4) quality right next to speed
@@ -304,7 +308,7 @@ if quality:
             tag(a2.barh(y, q["passed"], 0.62, **bar_style(i)), "right")
             a2.text(q["passed"], y, "  %d (%.1f%%)" % (q["passed"], q["pct"]), va="center", fontsize=9.5)
         else:
-            a2.text(2, y, "quality not run", va="center", fontsize=9, color=INK2, style="italic")
+            a2.text(2, y, QUALITY_NOTE.get(i, "quality not run"), va="center", fontsize=9, color=INK2, style="italic")
     a1.set_yticks(list(ys))
     a1.set_yticklabels([NAME[i] for i in qids], fontsize=10, color=INK)
     a1.invert_yaxis()
@@ -319,7 +323,7 @@ if quality:
         ax.set_xticklabels([])
         ax.spines["bottom"].set_visible(False)
         ax.tick_params(axis="both", length=0)
-    frame(fig, "Speed and quality together", "Decode speed next to the score on 160 tasks. --pareto-max (beta) changes answers.", foot_lines(), left=0.22, wspace=0.08)
+    frame(fig, "Speed and quality together", "Decode speed next to the score on 160 tasks. --pareto-max (beta) and --apex change answers.", foot_lines(), left=0.22, wspace=0.08)
     save(fig, "quality_vs_speed")
 
 # 5) memory and footprint

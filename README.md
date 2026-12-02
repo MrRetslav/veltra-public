@@ -17,11 +17,11 @@ Apache-2.0 · no model weights included ([model card](MODEL_CARD.md)) · [third-
 | Veltra | 19.5 / 18.6 / 17.3 | 93 / 97 / 88 | 145 | 9.7 GiB |
 | Veltra `--pareto-max` (beta, changes answers) | 25.6 / 24.7 / 22.0 | 105 / 127 / 111 | 140 | 9.4 GiB |
 | llama.cpp | 17.0 / 15.6 / 11.9 | 57 / 66 / 57 | 148 | 13.6 GiB |
-| ik_llama.cpp `-rtr` | 19.1 / 18.2 / 15.4 | 93 / 97 / 82 | not run | 12.2 GiB |
-| Veltra `--apex` (release candidate, changes answers) | 35.1 (9 prompts, separate run) | not measured | 148 (internal) | 10.4 GiB |
+| Veltra `--apex` (release candidate, changes answers) | 34.5 / 31.0 / 26.6 | 130 / 150 / 127 | 148 (internal) | 9.4 GiB |
 
 Prompts of 63 / 524 / 2088 tokens. Qwen3-30B-A3B, AMD Ryzen 9 3900, CPU only, 8 threads, greedy, medians. The engines run different model
-files. Method and limits: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+files; the APEX row was measured later (2 December) on the public model file, where Veltra default gave 20.2 / 19.7 / 18.0. Method and limits:
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Status
 

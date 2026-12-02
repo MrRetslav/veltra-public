@@ -1,0 +1,64 @@
+{
+  "label": "default_b",
+  "model": "hf30",
+  "reps": 3,
+  "max_tokens": 128,
+  "load_start": 5.14501953125,
+  "contexts": {
+    "ctx0": {
+      "prompt_tokens": 63,
+      "completion_tokens": 128,
+      "decode_tok_s": 20.34,
+      "pp_tok_s": 102.96,
+      "prefill_s": 0.54,
+      "wall_s": 6.92,
+      "decode_all": [
+        20.36,
+        19.97,
+        20.34
+      ],
+      "completion_all": [
+        128,
+        128,
+        128
+      ]
+    },
+    "ctx500": {
+      "prompt_tokens": 524,
+      "completion_tokens": 128,
+      "decode_tok_s": 19.62,
+      "pp_tok_s": 104.58,
+      "prefill_s": 4.99,
+      "wall_s": 11.45,
+      "decode_all": [
+        20.17,
+        17.52,
+        19.62
+      ],
+      "completion_all": [
+        128,
+        128,
+        128
+      ]
+    },
+    "ctx2000": {
+      "prompt_tokens": 2088,
+      "completion_tokens": 128,
+      "decode_tok_s": 17.91,
+      "pp_tok_s": 92.19,
+      "prefill_s": 22.75,
+      "wall_s": 29.8,
+      "decode_all": [
+        17.9,
+        18.14,
+        17.91
+      ],
+      "completion_all": [
+        128,
+        128,
+        128
+      ]
+    }
+  },
+  "load_end": 9.21337890625
+}
