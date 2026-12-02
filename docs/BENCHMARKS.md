@@ -30,6 +30,21 @@ processing, so `--apex` is +71% / +58% / +48% in decode and +30% / +44% / +38% i
   <img alt="Decode speed at three prompt lengths for five engine settings" src="assets/decode_speed.png">
 </picture>
 
+### APEX in more detail
+Two charts from committed raw files (`benchmarks/results/raw/apex_rc/`), drawn by `benchmarks/make_apex_charts.py`.
+
+**By kind of task** (Qwen3-30B-A3B, `yard.json`): nine prompts (code, math, JSON, English, Dutch; short, 500 and 2000-token prompts), 1-2 repetitions each,
+all settings run back to back on the same machine in one session on one model file. `--apex` is **+18% to +87%** faster than Veltra default (median of the
+nine prompts +53%), `--apex-exact` +14% to +65%. The gain is largest where the text is predictable (code, math, JSON), smallest on short Dutch text. The
+highest speed seen was 41 tok/s (code, short prompt). With 1-2 repetitions per prompt the single bars are indicative; the ordering between kinds of task is
+consistent, the exact percentages are not precise.
+
+**Qwen3.6-35B-A3B** (`qwen36_35b_flags.json`): plain decoding 15.7 tok/s (median of four prompts); `--mtp 1` (exact) +34% to +58%; `--apex --mtp 1`
++94% to +127%, about 2x. One repetition per prompt; the plain and APEX rounds ran four minutes apart on the shared test server.
+
+Percentages are relative to a baseline on the same machine; absolute tokens per second depend on the CPU and the memory bandwidth, so expect different
+numbers on other hardware (a faster memory system helps the bandwidth-bound baseline as well).
+
 ### Improvement in percent
 `(Veltra / other engine - 1) x 100`, computed from the raw measurements by `benchmarks/make_charts.py`; all values are in
 [benchmarks/results/improvements.json](../benchmarks/results/improvements.json). Each cell: 63 / 524 / 2088 prompt tokens.
@@ -137,6 +152,7 @@ python benchmarks/merge_speed.py --out build/merged benchmarks/results/raw/ik2/s
 python benchmarks/assemble.py --raw benchmarks/results/raw --manifest benchmarks/results/manifest.json --out benchmarks/results
 python benchmarks/make_charts.py --results benchmarks/results --out docs/assets
 python benchmarks/make_apex_preview.py --results benchmarks/results --out docs/assets
+python benchmarks/make_apex_charts.py --results benchmarks/results --out docs/assets
 ```
 The first command gives the same medians and peak RAM as the committed `benchmarks/results/raw/speed_*.json` and `rss_speed_*.txt`.
 The `--apex` entry is part of the manifest (`raw/speed_apex.json`, `raw/rss_speed_apex.txt`). The dense Pareto overview

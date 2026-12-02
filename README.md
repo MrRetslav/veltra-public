@@ -9,7 +9,7 @@ Apache-2.0 · no model weights included ([model card](MODEL_CARD.md)) · [third-
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/apex_preview_dark.png">
-  <img alt="Decode speed of llama.cpp, Veltra, Pareto mode and APEX on Qwen3-30B-A3B" src="docs/assets/apex_preview.png">
+  <img alt="How much faster than llama.cpp: ik_llama.cpp, Veltra, Pareto mode and APEX on Qwen3-30B-A3B, in percent" src="docs/assets/apex_preview.png">
 </picture>
 
 | engine | decode, tok/s | prompt processing, tok/s | tasks passed (of 160) | peak RAM |
@@ -22,6 +22,18 @@ Apache-2.0 · no model weights included ([model card](MODEL_CARD.md)) · [third-
 Prompts of 63 / 524 / 2088 tokens. Qwen3-30B-A3B, AMD Ryzen 9 3900, CPU only, 8 threads, greedy, medians. The engines run different model
 files; the APEX row was measured later (2 December) on the public model file, where Veltra default gave 20.2 / 19.7 / 18.0. Method and limits:
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+More APEX results, all in percent so they carry over to other hardware ([details](docs/BENCHMARKS.md#apex-in-more-detail)):
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/apex_by_task_dark.png">
+  <img alt="APEX gain per kind of task on Qwen3-30B-A3B" src="docs/assets/apex_by_task.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/apex_35b_dark.png">
+  <img alt="APEX with native MTP on Qwen3.6-35B-A3B" src="docs/assets/apex_35b.png">
+</picture>
 
 ## Status
 
