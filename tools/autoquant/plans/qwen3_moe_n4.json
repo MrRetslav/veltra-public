@@ -1,0 +1,7 @@
+{
+  "_comment": "Plans that work today with python/export_qwen3_moe_stream.py (HF Qwen3-MoE safetensors -> .vlt). Add rows to widen the search; `cmd` may be any command that writes {out}.",
+  "plans": [
+    {"name": "n4_head_int8", "description": "all INT4 g128 (n4), int8 head", "cmd": ["python", "{python_dir}/export_qwen3_moe_stream.py", "--model", "{model_dir}", "--out", "{out}", "--fmt", "n4", "--threads", "{threads}"]},
+    {"name": "n4_head_f16", "description": "all INT4 g128 (n4), f16 head", "cmd": ["python", "{python_dir}/export_qwen3_moe_stream.py", "--model", "{model_dir}", "--out", "{out}", "--fmt", "n4", "--head", "f16", "--threads", "{threads}"]}
+  ]
+}

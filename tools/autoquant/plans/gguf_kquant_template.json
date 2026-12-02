@@ -1,0 +1,7 @@
+{
+  "_comment": "TEMPLATE, NOT TESTED HERE. The route for 2-3 bit plans: llama.cpp's llama-quantize with an importance matrix (imatrix made from PUBLIC text) writes a mixed-bit GGUF, then python/export_qwen3_moe_qk.py takes the K-quant tensors over losslessly. Make a small wrapper script (quant_via_llama.sh) that runs llama-imatrix once, llama-quantize with per-tensor overrides, then the exporter, and writes {out}. One row per mix, e.g. attention/shared/first+last layers at Q5_K/Q6_K and routed experts at Q3_K, or Q2_K for the rarely used ones. Check python/export_qwen3_moe_qk.py --help for its flags.",
+  "plans": [
+    {"name": "mix_q3_experts", "description": "routed experts Q3_K, rest Q5_K (wrapper script)", "cmd": ["bash", "{workdir}/quant_via_llama.sh", "{model_dir}", "{out}", "Q3_K", "Q5_K"]},
+    {"name": "mix_q2_experts", "description": "routed experts Q2_K, rest Q5_K (wrapper script)", "cmd": ["bash", "{workdir}/quant_via_llama.sh", "{model_dir}", "{out}", "Q2_K", "Q5_K"]}
+  ]
+}
