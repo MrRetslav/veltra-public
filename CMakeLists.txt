@@ -60,6 +60,10 @@ set(LB_CORE_SRC
   engine/search_verifier.cpp
   engine/q4k_quant.cpp
   engine/budget_probe.cpp
+  engine/membw.cpp
+  engine/cpu_topology.cpp
+  engine/veltra_config.cpp
+  engine/setup_selftest.cpp
 )
 add_library(littlebit_core STATIC ${LB_CORE_SRC})
 target_include_directories(littlebit_core PUBLIC engine)
@@ -134,6 +138,8 @@ endif()
 
 set(VELTRA_SERVER_SRC engine/server.cpp engine/hw_detect.cpp engine/model_hub.cpp engine/catalog.cpp engine/hf_convert.cpp engine/cluster.cpp
     engine/relay.cpp engine/remote_client.cpp engine/test_runner.cpp)
+# the `veltra` command (setup | tune | run | serve): the same server code plus engine/veltra_cli.cpp
+set(VELTRA_CLI_SRC engine/veltra_cli.cpp)
 function(veltra_server_target name)
   add_executable(${name} ${VELTRA_SERVER_SRC})
   target_link_libraries(${name} PRIVATE littlebit_core ${CMAKE_DL_LIBS})
@@ -151,13 +157,20 @@ endfunction()
 if(LB_BUILD_SERVER)
   veltra_server_target(veltra-server)
   veltra_compat_link(veltra-server lb_server)
+  if(NOT WIN32)
+    # veltra: guided setup / auto-tune / run / serve (engine/veltra_cli.cpp). The server code is linked in with its main() left out
+    # (VELTRA_DESKTOP), engine/veltra_main.cpp supplies main(). veltra-server stays as it is and ignores config.json.
+    veltra_server_target(veltra)
+    target_sources(veltra PRIVATE ${VELTRA_CLI_SRC} engine/veltra_main.cpp)
+    target_compile_definitions(veltra PRIVATE VELTRA_DESKTOP=1 VELTRA_VERSION="${PROJECT_VERSION}")
+  endif()
   if(WIN32)
     # veltra.exe: native desktop app (engine/win_app.cpp: Win32 window + WebView2, server in-process on an ephemeral
     # loopback port); `veltra.exe --headless` = veltra-server. Single file: UI embedded, static runtime, no WebView2Loader.dll.
     veltra_server_target(veltra)
-    target_sources(veltra PRIVATE engine/win_app.cpp engine/win/veltra.rc)
+    target_sources(veltra PRIVATE engine/win_app.cpp engine/win/veltra.rc ${VELTRA_CLI_SRC})
     set_target_properties(veltra PROPERTIES WIN32_EXECUTABLE ON)
-    target_compile_definitions(veltra PRIVATE VELTRA_STANDALONE=1 VELTRA_DESKTOP=1 _WIN32_WINNT=0x0A00)
+    target_compile_definitions(veltra PRIVATE VELTRA_STANDALONE=1 VELTRA_DESKTOP=1 _WIN32_WINNT=0x0A00 VELTRA_VERSION="${PROJECT_VERSION}")
     target_include_directories(veltra PRIVATE third_party/webview2 engine/win)   # engine/win: veltra.rc finds its .ico/.manifest
     if(NOT MSVC)
       target_include_directories(veltra PRIVATE engine/win/shim)   # "EventToken.h" -> MinGW's eventtoken.h

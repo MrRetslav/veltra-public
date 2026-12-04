@@ -6,6 +6,10 @@
 //                                   WebView2's AddScriptToExecuteOnDocumentCreated, or in the browser fallback through
 //                                   the #veltra_token= URL fragment; the server never serves it).
 //   veltra.exe --headless [args]    no window: exactly veltra-server (console output; attaches to the parent console).
+//   veltra.exe                      with <app data>\config.json: the window, with the defaults of the config (engine/veltra_cli.cpp);
+//                                   without it (first start): the guided setup in a console, then the window.
+//   veltra.exe setup|tune|serve|version|--help [args]   the `veltra` command in the console of the shell that started it.
+//   veltra.exe run [args]           the window (same as no arguments, extra server flags allowed).
 //
 // WebView2 without WebView2Loader.dll: the Evergreen runtime's location comes from the EdgeUpdate registry keys and its
 // EBWebView\<arch>\EmbeddedBrowserWebView.dll exports CreateWebViewEnvironmentWithOptionsInternal, which is what the
@@ -57,6 +61,7 @@
 #include "platform.h"
 #include "remote_client.h"
 #include "server_main.h"
+#include "veltra_cli.h"
 
 namespace {
 
@@ -183,21 +188,31 @@ bool std_handle_usable(DWORD which) {
     return h && h != INVALID_HANDLE_VALUE && GetFileType(h) != FILE_TYPE_UNKNOWN;
 }
 
-// The exe is a GUI-subsystem program: for --headless, keep redirected handles (pipes/files) as they are, otherwise
-// attach to the parent's console (cmd / PowerShell) or open a new one (started from Explorer).
-void attach_console() {
-    if (redirect_to_log_file()) return;
-    if (std_handle_usable(STD_OUTPUT_HANDLE) && std_handle_usable(STD_ERROR_HANDLE)) {
-        bind_handle(GetStdHandle(STD_OUTPUT_HANDLE), 1, stdout);
-        bind_handle(GetStdHandle(STD_ERROR_HANDLE), 2, stderr);
-        return;
-    }
-    if (!AttachConsole(ATTACH_PARENT_PROCESS) && !AllocConsole()) return;
-    std::freopen("CONOUT$", "w", stdout);
-    std::freopen("CONOUT$", "w", stderr);
-    std::freopen("CONIN$", "r", stdin);
+// The exe is a GUI-subsystem program: keep redirected handles (pipes/files) as they are, and give every stream that is not
+// redirected the console of the parent shell (cmd / PowerShell) or, when started from Explorer, a new one. Returns true when this
+// process owns the console (nobody else is attached to it), i.e. the window would vanish when the process ends.
+bool attach_console() {
+    if (redirect_to_log_file()) return false;
+    const bool out_ok = std_handle_usable(STD_OUTPUT_HANDLE), err_ok = std_handle_usable(STD_ERROR_HANDLE), in_ok = std_handle_usable(STD_INPUT_HANDLE);   // before the console exists
+    if (out_ok) bind_handle(GetStdHandle(STD_OUTPUT_HANDLE), 1, stdout);
+    if (err_ok) bind_handle(GetStdHandle(STD_ERROR_HANDLE), 2, stderr);
+    if (out_ok && err_ok) return false;
+    if (!AttachConsole(ATTACH_PARENT_PROCESS) && !AllocConsole()) return false;
+    if (!out_ok) std::freopen("CONOUT$", "w", stdout);
+    if (!err_ok) std::freopen("CONOUT$", "w", stderr);
+    if (!in_ok) std::freopen("CONIN$", "r", stdin);
     std::setvbuf(stderr, nullptr, _IONBF, 0);
     SetConsoleOutputCP(CP_UTF8);
+    DWORD pids[2] = {0, 0};
+    return GetConsoleProcessList(pids, 2) == 1;
+}
+
+// First start and subcommands in a console of our own: keep it open until the user has read the result.
+void wait_for_enter() {
+    std::fputs("\nDruk op Enter om af te sluiten...", stdout);
+    std::fflush(stdout);
+    char buf[64];
+    if (!std::fgets(buf, sizeof buf, stdin)) Sleep(15000);   // no usable stdin: still give the user time to read
 }
 
 // ---- random token -------------------------------------------------------------------------------------------------
@@ -1547,6 +1562,54 @@ std::vector<std::string> utf8_args() {
     return out;
 }
 
+// Starts this exe again without arguments (the window), detached from this console.
+bool start_window_process() {
+    wchar_t path[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return false;
+    std::wstring cmd = L"\"" + std::wstring(path, n) + L"\"";
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    std::memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    if (!CreateProcessW(path, cmd.data(), nullptr, nullptr, FALSE, DETACHED_PROCESS, nullptr, nullptr, &si, &pi)) return false;
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    return true;
+}
+
+bool is_cli_command(const std::string& a) {
+    for (const char* c : {"setup", "tune", "serve", "version", "help", "--help", "-h", "--version", "--reconfigure"})
+        if (a == c) return true;
+    return false;
+}
+
+int run_cli_here(const std::vector<std::string>& args, bool owned_console) {
+    std::vector<std::string> all = {"veltra"};
+    all.insert(all.end(), args.begin(), args.end());
+    std::vector<char*> argv;
+    for (std::string& s : all) argv.push_back(s.data());
+    argv.push_back(nullptr);
+    veltra::cli::Host host;
+    host.windows_exe = true;
+    int rc = veltra::cli::run_cli(static_cast<int>(all.size()), argv.data(), host);
+    if (owned_console) wait_for_enter();
+    return veltra::cli::finish(rc);
+}
+
+// The window with the defaults of config.json in front of the user's own server flags (those always win).
+int open_window(HINSTANCE inst, int show, const std::vector<std::string>& user_args) {
+    std::string notice;
+    std::vector<std::string> args = veltra::cli::window_server_args(user_args, &notice);
+    if (!notice.empty()) {
+        const std::wstring msg = widen("Veltra start met de standaardinstellingen.\n\n" + notice +
+                                       "\n\nStart 'veltra.exe tune' in PowerShell om Veltra voor deze computer af te stemmen.");
+        MessageBoxW(nullptr, msg.c_str(), L"Veltra", MB_OK | MB_ICONINFORMATION);
+    }
+    args.insert(args.end(), user_args.begin(), user_args.end());
+    return run_desktop(inst, show, args);
+}
+
 }  // namespace
 
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
@@ -1557,7 +1620,31 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
         if (a == "--headless") headless = true;
         else rest.push_back(a);
     }
-    if (!headless) return run_desktop(inst, show, rest);
+    if (!headless) {
+        if (args.empty()) {
+            if (veltra::cli::config_exists()) return open_window(inst, show, {});   // normal start: straight to the window
+            // first start: the guided setup in a console, then the window (a new process, so the setup's server thread is gone)
+            const bool owned = attach_console();
+            std::fputs("Welkom bij Veltra. De eerste keer loopt een korte installatiehulp (hardware, modus, model, test).\n\n", stdout);
+            std::vector<std::string> all = {"veltra", "setup"};
+            std::vector<char*> argv;
+            for (std::string& s : all) argv.push_back(s.data());
+            argv.push_back(nullptr);
+            veltra::cli::Host host;
+            host.windows_exe = true;
+            const int rc = veltra::cli::run_cli(2, argv.data(), host);
+            if (rc == 0 || (rc == 4 && veltra::cli::config_exists())) {
+                std::fputs(start_window_process() ? "\nVeltra wordt geopend in een nieuw venster.\n" : "\nStart veltra.exe opnieuw om het venster te openen.\n", stdout);
+            } else {
+                std::fprintf(stdout, "\nDe installatie is niet voltooid (code %d). Start veltra.exe opnieuw om het nogmaals te proberen.\n", rc);
+            }
+            if (owned) wait_for_enter();   // on success and on errors: the console must not flash away
+            return veltra::cli::finish(rc);
+        }
+        if (args[0] == "run") return open_window(inst, show, std::vector<std::string>(args.begin() + 1, args.end()));
+        if (is_cli_command(args[0]) || args[0][0] != '-') return run_cli_here(args, attach_console());   // a word that is no command: the CLI says so (exit 2)
+        return open_window(inst, show, rest);   // veltra.exe [server flags]: as before, with the config defaults behind them
+    }
 
     attach_console();
     std::vector<std::string> all = {"veltra"};

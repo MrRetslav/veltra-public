@@ -15,6 +15,7 @@
 #include "chat_template.h"
 #include "lbt_model.h"
 #include "model_config.h"
+#include "prefix_budget.h"
 #include "search.h"
 #include "speculative.h"
 #include "apex_dtc.h"
@@ -78,9 +79,11 @@ public:
             hyb_on_ = prefix_cache_;   // --prefix-cache / VELTRA_PREFIX_CACHE=0|1
             if (const char* e = lb::env_get("PREFIX_CACHE_SLOTS")) hyb_max_ = std::max(1, std::atoi(e));
             if (const char* e = lb::env_get("PREFIX_MARGIN")) hyb_margin_ = std::max(0, std::atoi(e));
+            hyb_budget_ = static_cast<size_t>(opt.prefix_cache_bytes);
+            if (const char* e = lb::env_get("PREFIX_CACHE_BYTES")) hyb_budget_ = static_cast<size_t>(std::strtoull(e, nullptr, 10));
             prefix_cache_ = false;
         }
-        model_->moe_turbo.apply(opt.turbo, opt.moe_alpha, opt.moe_min_k, opt.moe_kmax, opt.moe_mass, opt.moe_edge, opt.moe_edge_k, opt.moe_prefill_prune);
+        model_->moe_turbo.apply(opt.turbo, opt.moe_alpha, opt.moe_min_k, opt.moe_kmax, opt.moe_mass, opt.moe_edge, opt.moe_edge_k, opt.moe_prefill_prune, opt.moe_tau);
         model_->moe_k = std::max(0, opt.moe_k);
         if (opt.rc3_nrm > 0) {
             model_->rc3_nrm = opt.rc3_nrm;
@@ -167,7 +170,7 @@ public:
         slots_[active_].tokens = dec.committed();
         slots_[active_].stamp = ++clock_;
         st.cached_tokens = reuse;
-        if (hyb && lb::env_get("DEBUG_PC")) std::fprintf(stderr, "[pc-hyb] P=%zu cached=%d restore_ms=%.1f save_ms=%.1f snap_at=%d entries=%zu prefill_s=%.2f\n", prompt.size(), reuse, sel_ms, save_ms, dec.snap_at, hyb_cache_.size(), st.prefill_s);
+        if (hyb && lb::env_get("DEBUG_PC")) std::fprintf(stderr, "[pc-hyb] P=%zu cached=%d restore_ms=%.1f save_ms=%.1f snap_at=%d entries=%zu bytes=%zu budget=%zu prefill_s=%.2f\n", prompt.size(), reuse, sel_ms, save_ms, dec.snap_at, hyb_cache_.size(), hyb_bytes(), hyb_budget_, st.prefill_s);
         if (cancelled) st.finish_reason = "cancelled";
         if (model_->moe_turbo.active() && model_->moe_stat_tokens() > 0)
             std::fprintf(stderr, "[moe-turbo] avg experts/token-layer %.3f over %ld decode tokens*layers\n", model_->moe_avg_experts(), model_->moe_stat_tokens());
@@ -351,17 +354,20 @@ private:
         }
         hyb_hit_ = nullptr;
         hyb_cache_.push_back(std::move(e));
-        while ((int)hyb_cache_.size() > hyb_max_) {
-            size_t v = 0;
-            for (size_t i = 1; i < hyb_cache_.size(); i++) if (hyb_cache_[i]->stamp < hyb_cache_[v]->stamp) v = i;
-            hyb_cache_.erase(hyb_cache_.begin() + v);
-        }
+        // at most hyb_max_ entries and, when a byte budget is set (--prefix-cache-mb / VELTRA_PREFIX_CACHE_BYTES), within it: least recently used go first
+        std::vector<PcEntryInfo> info;
+        for (const auto& x : hyb_cache_) info.push_back({x->snap.bytes(), x->stamp});
+        std::vector<size_t> drop = pc_evict_plan(info, (size_t)hyb_max_, hyb_budget_);
+        std::sort(drop.rbegin(), drop.rend());
+        for (size_t i : drop) hyb_cache_.erase(hyb_cache_.begin() + i);
     }
     std::vector<std::unique_ptr<HybEntry>> hyb_cache_;
+    size_t hyb_bytes() const { size_t n = 0; for (const auto& x : hyb_cache_) n += x->snap.bytes(); return n; }   // DEBUG_PC output
     HybEntry* hyb_hit_ = nullptr;
     std::mutex hyb_mu_;
     bool hyb_on_ = false;
     int hyb_max_ = 3, hyb_margin_ = 16;
+    size_t hyb_budget_ = 0;   // bytes the snapshots may use together (0 = no limit, only hyb_max_ entries)
 
     KvCache spare_;
     Slot slots_[2];

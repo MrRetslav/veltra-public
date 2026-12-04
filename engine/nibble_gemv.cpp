@@ -1,5 +1,7 @@
 #include "nibble_gemv.h"
 #include "lb_common.h"
+#include "dgprof.h"
+#include "ops.h"
 
 #include <algorithm>
 #include <cmath>
@@ -25,7 +27,8 @@ void nibble_scalar(const NibView& v, const int8_t* q, size_t qs, const int32_t* 
     const int nt = v.ntile;
     for (int rb = rb0; rb < rb1; rb++) {
         const uint8_t* wb = v.w + (size_t)rb * nt * kNibTileBytes;
-        const float* gb = v.gs + (size_t)rb * nt * 64;
+        const float* gb = v.gs ? v.gs + (size_t)rb * nt * 64 : nullptr;
+        const uint16_t* gb16 = v.gs16 ? v.gs16 + (size_t)rb * nt * 64 : nullptr;
         for (int e = 0; e < E; e++) {
             const int8_t* qe = q + (size_t)e * qs;
             for (int r = 0; r < 64; r++) {
@@ -35,7 +38,7 @@ void nibble_scalar(const NibView& v, const int8_t* q, size_t qs, const int32_t* 
                     int32_t s = 0;
                     for (int i = 0; i < 64; i++) s += (int32_t)(wr[i] & 15) * qe[t * 128 + i] + (int32_t)(wr[i] >> 4) * qe[t * 128 + 64 + i];
                     const int32_t z = 2 * s - 15 * A[(size_t)e * nt + t];
-                    float g = gb[(size_t)t * 64 + r];
+                    float g = gb16 ? 0.5f * f16_to_f32(gb16[(size_t)t * 64 + r]) : gb[(size_t)t * 64 + r];
                     if (ss) g *= ss[(size_t)e * nt + t];
                     acc = std::fma((float)z, g, acc);
                 }
@@ -46,8 +49,8 @@ void nibble_scalar(const NibView& v, const int8_t* q, size_t qs, const int32_t* 
 }
 
 #if defined(__x86_64__) || defined(_M_X64)
-#define NB_AVX2 __attribute__((target("avx2,fma")))
-#define NB_VNNI __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,avx2,fma")))
+#define NB_AVX2 __attribute__((target("avx2,fma,f16c")))
+#define NB_VNNI __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,avx2,fma,f16c")))
 
 // lane i of the result = horizontal sum of the 8 int32 lanes of s[i]
 NB_AVX2 static inline __m256i nb_red8(const __m256i* s) {
@@ -97,7 +100,7 @@ NB_VNNI static void nb_zmm_dispatch(int tg, const NibView& v, int rb, const int8
 static const int g_nib_tg = lb::env_get("NIB_TG") ? std::max(1, std::min(8, std::atoi(lb::env_get("NIB_TG")))) : 8;   // slots per weight pass (AVX2 / ymm-VNNI)
 NB_AVX2 void nibble_avx2(const NibView& v, const int8_t* q, size_t qs, const int32_t* A, int E, float* yE, size_t yst, int rb0, int rb1, const float* ss) {
     for (int rb = rb0; rb < rb1; rb++)
-        for (int e0 = 0; e0 < E; e0 += g_nib_tg) nb_avx2_dispatch(std::min(g_nib_tg, E - e0), v, rb, q, qs, A, ss, e0, yE, yst);
+        for (int e0 = 0; e0 < E; e0 += g_nib_tg) { if (dgs().on) __atomic_fetch_add(&dgs().nb_calls[std::min(g_nib_tg, E - e0)], 1L, __ATOMIC_RELAXED); nb_avx2_dispatch(std::min(g_nib_tg, E - e0), v, rb, q, qs, A, ss, e0, yE, yst); }
 }
 
 static const int g_nib_zmm = lb::env_get("NIB_ZMM") ? std::atoi(lb::env_get("NIB_ZMM")) : NB_DEFAULT_ZMM;

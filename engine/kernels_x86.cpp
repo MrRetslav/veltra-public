@@ -29,6 +29,32 @@ LB_AVX2 static inline void avx2_widen_add(int32_t* dst, __m256i a) {
     _mm256_storeu_si256((__m256i*)(dst + 8), _mm256_add_epi32(_mm256_loadu_si256((const __m256i*)(dst + 8)), w1));
 }
 
+template <int NT>
+LB_AVX2 static void gemv_avx2_tile_half(const uint8_t* wp, const int8_t* const* Lptr, int32_t acc[][64], int half_off) {
+    __m256i aL[NT], aH[NT];
+    for (int t = 0; t < NT; t++) { aL[t] = _mm256_setzero_si256(); aH[t] = _mm256_setzero_si256(); }
+    const __m256i m0f = _mm256_set1_epi8(0x0f);
+    for (int p = 0; p < 16; p++, wp += 64) {
+        const __m256i w = _mm256_loadu_si256((const __m256i*)(wp + half_off));
+        const __m256i i0 = _mm256_and_si256(w, m0f);
+        const __m256i i1 = _mm256_and_si256(_mm256_srli_epi16(w, 4), m0f);
+        const size_t loff = (size_t)p * 64;
+        for (int t = 0; t < NT; t++) {
+            const __m256i* L = (const __m256i*)(Lptr[t] + loff);
+            const __m256i t0l = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)L));
+            const __m256i t0h = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)((const int8_t*)L + 16)));
+            avx2_group(aL[t], aH[t], t0l, t0h, i0);
+            const __m256i t1l = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)((const int8_t*)L + 32)));
+            const __m256i t1h = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)((const int8_t*)L + 48)));
+            avx2_group(aL[t], aH[t], t1l, t1h, i1);
+        }
+    }
+    for (int t = 0; t < NT; t++) {
+        avx2_widen_add(&acc[t][half_off], aL[t]);
+        avx2_widen_add(&acc[t][half_off + 16], aH[t]);
+    }
+}
+
 LB_AVX2 void gemv_avx2(const BinMatView& w, const int8_t* luts, int T, int32_t* out, int rb_begin, int rb_end) {
     if (rb_end < 0) rb_end = pad_rows(w.rows) / kRowBlock;
     const int rp = pad_rows(w.rows), kp = pad_k(w.cols);
@@ -39,30 +65,49 @@ LB_AVX2 void gemv_avx2(const BinMatView& w, const int8_t* luts, int T, int32_t* 
 
     for (int rb = rb_begin; rb < rb_end; rb++) {
         const uint8_t* wb = w.lut_w + (size_t)rb * pairs * 64;
-        std::memset(acc, 0, sizeof(acc));
+        std::memset(acc, 0, (size_t)T * 64 * sizeof(int32_t));
         for (int tile = 0; tile < ntile; tile++) {
             const uint8_t* wp0 = wb + (size_t)tile * 16 * 64;
-            for (int t = 0; t < T; t++) {
-                const int8_t* L = luts + t * lutTok + (size_t)tile * kTileGroups * 32;
-                __m256i a0l = _mm256_setzero_si256(), a0h = a0l, a1l = a0l, a1h = a0l;
-                const uint8_t* wp = wp0;
-                for (int p = 0; p < 16; p++, wp += 64, L += 64) {
-                    __m256i w0 = _mm256_loadu_si256((const __m256i*)wp);
-                    __m256i w1 = _mm256_loadu_si256((const __m256i*)(wp + 32));
-                    __m256i t0l = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)L));
-                    __m256i t0h = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)(L + 16)));
-                    __m256i t1l = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)(L + 32)));
-                    __m256i t1h = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)(L + 48)));
-                    // low nibbles -> group 2p, high nibbles -> group 2p+1
-                    avx2_group(a0l, a0h, t0l, t0h, _mm256_and_si256(w0, m0f));
-                    avx2_group(a1l, a1h, t0l, t0h, _mm256_and_si256(w1, m0f));
-                    avx2_group(a0l, a0h, t1l, t1h, _mm256_and_si256(_mm256_srli_epi16(w0, 4), m0f));
-                    avx2_group(a1l, a1h, t1l, t1h, _mm256_and_si256(_mm256_srli_epi16(w1, 4), m0f));
+            for (int t0 = 0; t0 < T; t0 += 4) {
+                const int nt = std::min(4, T - t0);
+                if (nt == 1) {
+                    const int8_t* L = luts + (size_t)t0 * lutTok + (size_t)tile * kTileGroups * 32;
+                    __m256i a0l = _mm256_setzero_si256(), a0h = a0l, a1l = a0l, a1h = a0l;
+                    const uint8_t* wp = wp0;
+                    for (int p = 0; p < 16; p++, wp += 64, L += 64) {
+                        const __m256i t0l = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)L));
+                        const __m256i t0h = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)(L + 16)));
+                        const __m256i t1l = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)(L + 32)));
+                        const __m256i t1h = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)(L + 48)));
+                        const __m256i w0 = _mm256_loadu_si256((const __m256i*)wp);
+                        avx2_group(a0l, a0h, t0l, t0h, _mm256_and_si256(w0, m0f));
+                        avx2_group(a0l, a0h, t1l, t1h, _mm256_and_si256(_mm256_srli_epi16(w0, 4), m0f));
+                        const __m256i w1 = _mm256_loadu_si256((const __m256i*)(wp + 32));
+                        avx2_group(a1l, a1h, t0l, t0h, _mm256_and_si256(w1, m0f));
+                        avx2_group(a1l, a1h, t1l, t1h, _mm256_and_si256(_mm256_srli_epi16(w1, 4), m0f));
+                    }
+                    avx2_widen_add(&acc[t0][0], a0l);
+                    avx2_widen_add(&acc[t0][16], a0h);
+                    avx2_widen_add(&acc[t0][32], a1l);
+                    avx2_widen_add(&acc[t0][48], a1h);
+                } else {
+                    const int8_t* Lp[4];
+                    for (int k = 0; k < nt; k++) Lp[k] = luts + (size_t)(t0 + k) * lutTok + (size_t)tile * kTileGroups * 32;
+                    switch (nt) {
+                        case 4:
+                            gemv_avx2_tile_half<4>(wp0, Lp, &acc[t0], 0);
+                            gemv_avx2_tile_half<4>(wp0, Lp, &acc[t0], 32);
+                            break;
+                        case 3:
+                            gemv_avx2_tile_half<3>(wp0, Lp, &acc[t0], 0);
+                            gemv_avx2_tile_half<3>(wp0, Lp, &acc[t0], 32);
+                            break;
+                        default:
+                            gemv_avx2_tile_half<2>(wp0, Lp, &acc[t0], 0);
+                            gemv_avx2_tile_half<2>(wp0, Lp, &acc[t0], 32);
+                            break;
+                    }
                 }
-                avx2_widen_add(&acc[t][0], a0l);
-                avx2_widen_add(&acc[t][16], a0h);
-                avx2_widen_add(&acc[t][32], a1l);
-                avx2_widen_add(&acc[t][48], a1h);
             }
         }
         // storage index s = R*16 + e ; R: 0=a0l 1=a0h 2=a1l 3=a1h ; row = half*32 + 16*(e/8) + isH*8 + e%8

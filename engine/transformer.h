@@ -41,6 +41,7 @@ struct LayerWeights {
 // so the state of the committed position is never destroyed; the next forward decides how much of the pending chain to keep (hyb_commit).
 struct DnLayerState {
     AlignedVec<float> S[2];        // [VH][dk][dv] f32
+    AlignedVec<uint16_t> S16[2];   // [VH][dk][dv] f16 (opt-in LB_DN_F16=1)
     AlignedVec<float> conv[2];     // [(kernel-1)][C]: the last kernel-1 conv inputs, oldest first
     int cur = 0;
     // log of the pending chain (T <= kDnLogMax): replay of the first n tokens after a partial accept
@@ -56,6 +57,7 @@ struct MoeTurbo {
     int min_k = 4;            // experts always kept
     int kmax = 0;             // hard cap on experts (0 = num_experts_per_tok)
     float mass = 2.f;         // stop adding experts once the kept softmax mass >= mass (>= 1 = off)
+    float tau = 0.f;          // keep expert j >= min_k only while pr[j] / sum(top-K) >= tau (0 = off)
     int edge_layers = 0;      // first/last N layers use max(min_k, edge_min_k) as floor (0 = off)
     int edge_min_k = 6;
     bool prefill_prune = false;   // also prune when T > 1 (prefill / verify batches)
@@ -71,7 +73,7 @@ struct MoeTurbo {
         return v;
     }
     // -1 = unset sentinel for every argument; explicit values win over --mode turbo, env is read first.
-    void apply(bool turbo, float a, int mk, int kx, float ms, int edge, int edge_k, int pp) {
+    void apply(bool turbo, float a, int mk, int kx, float ms, int edge, int edge_k, int pp, float tau_arg = -1.f) {
         from_env();
         if (turbo && alpha <= 0.f) { alpha = kTurboAlpha; min_k = kTurboMinK; }
         if (a >= 0.f) alpha = a;
@@ -81,10 +83,12 @@ struct MoeTurbo {
         if (edge >= 0) edge_layers = edge;
         if (edge_k >= 0) edge_min_k = edge_k;
         if (pp >= 0) prefill_prune = pp == 1;
+        if (tau_arg >= 0.f) tau = tau_arg;
     }
-    bool active() const { return alpha > 0.f || kmax > 0 || mass < 1.f || !kmax_layers.empty(); }
+    bool active() const { return alpha > 0.f || tau > 0.f || kmax > 0 || mass < 1.f || !kmax_layers.empty(); }
     void from_env() {
         if (const char* e = lb::env_get("MOE_ALPHA")) alpha = (float)std::atof(e);
+        if (const char* e = lb::env_get("MOE_TAU")) tau = (float)std::atof(e);
         if (const char* e = lb::env_get("MOE_MIN_K")) min_k = std::atoi(e);
         if (const char* e = lb::env_get("MOE_KMAX")) kmax = std::atoi(e);
         if (const char* e = lb::env_get("MOE_MASS")) mass = (float)std::atof(e);
@@ -117,12 +121,15 @@ struct HybSnapshot {
     int pos = 0;
     KvMode mode = KvMode::Int8;
     int kv_layers = 0, kv_heads = 0, head_dim = 0, nb = 1, max_seq = 0;
+    bool dn_f16 = false;
     std::vector<AlignedVec<float>> S, conv;      // per layer (empty for full-attention layers)
+    std::vector<AlignedVec<uint16_t>> S16;       // per layer when dn_f16 = true
     std::vector<int8_t> k8, v8;                  // [layer*kv_head][pos][head_dim] (compact: stride pos, not max_seq)
     std::vector<float> ks, vs, kf, vf;
     size_t bytes() const {
         size_t n = k8.size() + v8.size() + (ks.size() + vs.size() + kf.size() + vf.size()) * 4;
         for (const auto& v : S) n += v.size() * 4;
+        for (const auto& v : S16) n += v.size() * 2;
         for (const auto& v : conv) n += v.size() * 4;
         return n;
     }
@@ -139,6 +146,7 @@ struct ForwardOpts {
     // L2 across the tokens) instead of streaming the full int8 head; head_cand[t] (or -1) is the drafted token whose exact score lifts the pruning threshold of position t.
     bool union_head = false;
     const int* head_cand = nullptr;
+    int* greedy_argmax = nullptr;  // optional [Tl]: when greedy && screen1_on_, fills exact argmax ids directly without writing Tl*V logits
 };
 
 // Weight-stationary batched decode (engine/batch_forward.cpp): one pass over the weights for T tokens of independent streams (or of several consecutive
@@ -270,9 +278,25 @@ public:
     float rc3_nrm_g = 1.f;
     bool mtp_available() const { return mtp_l_ >= 0; }
     int mtp_step(const float* hid, const int* next, int T, int start, int hnorm, bool draft, float* out_hidden);
-    void set_mtp_extra(const std::vector<int>& ids) { mtp_extra_ = ids; }
+    void set_mtp_extra(const std::vector<int>& ids) {
+        mtp_extra_.clear();
+        mtp_extra_seen_.assign((size_t)cfg_.vocab_size, 0);
+        for (int id : ids) add_mtp_extra(id);
+    }
+    void add_mtp_extra(int id) {
+        if (id < 16384 || id >= cfg_.vocab_size) return;
+        if ((int)mtp_extra_seen_.size() != cfg_.vocab_size) mtp_extra_seen_.assign((size_t)cfg_.vocab_size, 0);
+        if (mtp_extra_seen_[id] || mtp_extra_.size() >= 512) return;
+        mtp_extra_seen_[id] = 1;
+        mtp_extra_.push_back(id);
+    }
     int mtp_vocab = 32768;
     float mtp_last_p() const { return mtp_p_; }             // softmax probability of the last draft within the draft vocabulary (confidence)
+    int mtp_alt_id(int r) const { return (r >= 0 && r < 2) ? mtp_alt_id_[r] : -1; }
+    float mtp_alt_p(int r) const { return (r >= 0 && r < 2) ? mtp_alt_p_[r] : 0.f; }
+    void set_tree_capture(bool on) { tree_capture_ = on; if (!on) tree_tok_mask_.clear(); }
+    const std::vector<uint64_t>& tree_tok_mask() const { return tree_tok_mask_; }
+    void set_verify_reach(const float* reach, int n) { if (reach && n > 0) verify_reach_.assign(reach, reach + n); else verify_reach_.clear(); }
     const float* resid_buf() const { return x_.data(); }    // pre output-norm hidden rows (residual stream) of every token of the last forward()
 
 private:
@@ -291,13 +315,26 @@ private:
     int screen2_k_ = 0;
     std::vector<int> h2_ch_;               // [K] channel ids (ascending)
     std::vector<int8_t> h2o_;              // [V][K] exact int8 head weights of those channels
-    struct ScreenX { std::vector<int8_t> xq; std::vector<float> xg; std::vector<int16_t> xo; float xs = 1.f, xos = 0.f, xn = 0.f, dxn = 0.f; int32_t sumx = 0; };
+    bool screen1_on_ = false;
+    int screen1_k1_ = 8192, screen1_k2_ = 128, screen1_mtp_k1_ = 1024, screen1_mtp_k2_ = 64, screen1_mtp_v_ = 65536;
+    AlignedVec<uint8_t> h1_lut_;           // [pad_rows(V)/64][H/8][64] LUT8 packed 1-bit sign weights (bit=1 iff w>=0)
+    std::vector<uint32_t> h1_out_;         // [V] sign bits of the K<=32 outlier channels
+    std::vector<float> h1_alpha_;          // [V] per-row 1a scale = mean(|w|) * row_scale
+    float h1_alpha_mean_ = 0.f;            // mean(h1_alpha_) for 1-pass histogram range estimation
+    std::vector<int> scr_bin_;             // reusable histogram bin scratch [Tl * V]
+    std::vector<uint32_t> scr_lhist_;      // reusable Stage-1 histogram scratch
+    std::vector<std::vector<int>> scr_chunk_cand_;
+    struct ScreenX { std::vector<int8_t> xq; std::vector<float> xg, xo_f; std::vector<int16_t> xo; float xs = 1.f, xos = 0.f, xn = 0.f, dxn = 0.f; int32_t sumx = 0; };
     void screen_prep(const float* x, ScreenX* sx) const;
     void screen_chunk(int r0, int r1, const ScreenX& sx, float* est) const;   // est[r - r0] for rows [r0, r1), r1 - r0 <= 256
+    void screen_2lvl_run(const float* hidden, int Tl, const int* cand, float* logits_out,
+                         std::vector<int>* s3_ids, std::vector<float>* s3_vals, bool count_dg, int k1, int k2,
+                         int v_limit = 0, const std::vector<int>* extra_ids = nullptr, int* argmax_out = nullptr);
     float screen_sg() const { return screen_bits_ == 2 ? screen_sigma2 : screen_sigma; }
     bool screen_head_ = false;
     bool lm_head_screen_ok_ = true;   // from ForwardOpts::screen_ok of the running forward
     float* screen_est_out_ = nullptr; // probe only: lm_head_screen() copies the raw 4-bit scores here and returns
+    int* lm_head_argmax_ = nullptr;
     void probe_capture(int l, int T);
     // ---- hybrid (Gated DeltaNet) layers, engine/hybrid_forward.cpp
     void load_hybrid_layer(int i, LayerWeights& w);
@@ -307,9 +344,15 @@ private:
     LbLinear mtp_fc_;
     std::vector<float> mtp_pre_emb_, mtp_pre_hid_, mtp_norm_, mtp_cat_, mtp_tmp_;
     std::vector<int> mtp_extra_;
+    std::vector<uint8_t> mtp_extra_seen_;
     struct MtpBest { float v; int id; float s; };   // per chunk: best score, its id, sum of exp(score - v)
     std::vector<MtpBest> mtp_best_;
     float mtp_p_ = 0.f;
+    int mtp_alt_id_[2] = {-1, -1};
+    float mtp_alt_p_[2] = {0.f, 0.f};
+    bool tree_capture_ = false;
+    std::vector<uint64_t> tree_tok_mask_;
+    std::vector<float> verify_reach_;
     void hyb_begin(int start, int T, const ForwardOpts& o);          // commit / roll back the pending DeltaNet chain so that the state is at `start`
     void hyb_commit(int n);                                         // keep the first n tokens of the pending chain (n == pend_T: just swap the buffers)
     void hyb_mixer(int layer, int T, int start, bool use_res);      // h_ (normed) -> x_ += mixer output, for a DeltaNet or a gated full-attention layer
@@ -322,8 +365,11 @@ private:
     bool dn_pending_ = false;
     int dn_pend_start_ = 0, dn_pend_T_ = 0;
     bool dn_logged_ = false;                                        // the pending chain has a replay log
+    bool dn_f16_ = lb::env_get("DN_F16") && std::atoi(lb::env_get("DN_F16")) != 0;   // store DeltaNet recurrent state S in fp16 (VELTRA_DN_F16=1)
+    bool dn_nt_ = true;                                             // non-temporal state writes (enabled only when total state > 75% of L3)
+    bool sh_done_in_moe_ = false;
     int rope_half_ = 0;
-    std::vector<float> hy_qkv_, hy_z_, hy_ab_, hy_qn_, hy_kn_, hy_y_, hy_delta_, hy_a_, hy_qg_, hy_gate_, hy_sg_, hy_su_, hy_st_, hy_sy_;
+    std::vector<float> hy_qkv_, hy_z_, hy_ab_, hy_qn_, hy_kn_, hy_y_, hy_delta_, hy_a_, hy_qg_, hy_gate_, hy_sg_, hy_su_, hy_st_, hy_sy_, hy_o_;
     void attention(int layer, const float* q, int T, int start, float* out);
     void attention_gqa(int layer, const float* q, int T, int start, float* out);
     bool attn_force_old_ = false;      // debug (LB_ATTN_CHECK): run the old kernel inside attention()
@@ -387,6 +433,7 @@ private:
     std::vector<LinJob> moe_jobs_;
     ApexPrep apex_hp_;                  // APEX_PREP / APEX_FLOW: int8 planes of the MoE input of one layer
     ApexFlowPtr apex_flow_;
+    std::vector<int8_t> shq_q_; std::vector<float> shq_ss_; std::vector<int> moe_tokidx_;   // exp_42: token-shared quantised MoE input
     std::vector<int> apex_tok_;         // token index of every routed row (order of moe_off_)
     std::vector<ApexExpert> apex_ex_;
     bool all_moe_ = false;                                       // every layer is MoE: dense MLP scratch is never needed

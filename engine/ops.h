@@ -4,6 +4,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace lb {
 
@@ -15,6 +16,7 @@ void softmax_inplace(float* x, int n);
 
 // dot(x[n] float, w[n] f16 bits) -> float with a deterministic order (8 lanes + tree reduce when SIMD).
 float dot_f16(const float* x, const uint16_t* w, int n);
+void dot_f16_x4(const float* x, size_t xs, const uint16_t* w, int n, float* out);   // 4 rows x[k * xs ..], bit-identical to 4 dot_f16 calls
 // dot(xq[n] int8, wq[n] int8) -> int32
 int32_t dot_i8(const int8_t* x, const int8_t* w, int n);
 // int8 dot against a float vector with per-row scale applied by the caller: sum x[i]*q[i]
@@ -42,7 +44,14 @@ void vec_acc_i32(float* o, const int32_t* a, float sc, int n);                  
 // Grouped-query attention over one chunk of n cached positions for G (1,2,4,8) query heads sharing one KV head. head_dim must be 128, int8 KV with
 // 8 scales per row (one per 16 dims). q: [G][128] (already scaled by 1/sqrt(d)); k8/v8: [n][128]; ks/vs: [n][8]. Outputs per head: m = max score,
 // l = sum exp(s-m), acc[h][128] = sum exp(s-m) * v. scratch: >= n*8 + 32*128 floats. Returns false (nothing written) when no SIMD kernel exists.
+// exp_42: bit-identical (to the generic Transformer::attention path) attention of one token for the G query heads of one KV head, head_dim 256, int8 KV with 16 scales per row.
+// q: [G][256] (unscaled), k8 / v8: [n][256], ks / vs: [n][16], out: [G][256]. scratch: per-thread buffer. Returns false when unsupported (no AVX2 / FMA / G > 8).
+bool attn_exact_hd256(int G, const float* q, const int8_t* k8, const float* ks, const int8_t* v8, const float* vs, int n, float scale, float* out, std::vector<float>& scratch);
+// exp_42: head_dim 128 or 256 (scales per 16 dims: HD / 16 per row); scratch >= n * 8 + 32 * HD + 64 floats
+bool attn_gqa_chunk_hd(int HD, int G, const float* q, const int8_t* k8, const float* ks, const int8_t* v8, const float* vs, int n, float* m, float* l, float* acc, float* scratch);
 bool attn_gqa_chunk(int G, const float* q, const int8_t* k8, const float* ks, const int8_t* v8, const float* vs, int n, float* m, float* l, float* acc, float* scratch);
+// KV-stationary T-batched GQA chunk (bt in 1..8 tokens sharing the same KV chunk): q[bt][G*HD], m[bt][8], l[bt][8], acc[bt][G*HD]; scratch >= bt*n*8 + 32*HD + 64 floats
+bool attn_gqa_chunk_batch_hd(int HD, int G, int bt, const float* q, const int8_t* k8, const float* ks, const int8_t* v8, const float* vs, int n, float* m, float* l, float* acc, float* scratch);
 
 bool cpu_has_f16c_fma();
 

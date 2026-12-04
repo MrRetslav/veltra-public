@@ -40,7 +40,8 @@ int physical_perf_cores(std::string* how = nullptr);
 
 // Directory of the running executable (no trailing slash); "." when unknown.
 std::string exe_dir();
-// Opens url in the user's default browser (Windows: ShellExecuteA "open"). No-op elsewhere; returns false then.
+// Opens url in the user's default browser (Windows: ShellExecuteA "open"; Linux: xdg-open when a desktop session exists, http:// only).
+// Returns false when nothing was started (headless Linux, other platforms): the caller prints the address instead.
 bool open_url(const std::string& url);
 
 // Per-user data directory of the app, created on first call (and re-checked on every call):

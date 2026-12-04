@@ -76,6 +76,14 @@ struct ApexExpert {
     float *g, *u, *tm, *y;
 };
 struct ApexSpan { const uint8_t* p; size_t n; };
+struct ApexShared {
+    const LbLinear* gate = nullptr;
+    const LbLinear* up = nullptr;
+    const LbLinear* down = nullptr;
+    const uint16_t* router = nullptr;
+    float *g = nullptr, *u = nullptr, *tm = nullptr, *y = nullptr, *gate_sc = nullptr;
+    bool tile_act = false;
+};
 
 struct ApexFlow;   // scratch, defined in apex_moe.inl
 struct ApexFlowDel { void operator()(ApexFlow*) const; };
@@ -84,8 +92,12 @@ ApexFlow* apex_flow_new();
 
 // true when every weight of the experts has the shape the flow path supports (K-quant, gate/up n == H, down n == I, I % 16 == 0).
 bool apex_experts_supported(const LbLinear& gate, const LbLinear& up, const LbLinear& down, int H, int I);
-// gate/up -> silu -> down for all experts in one parallel region. hp must have room for ntok rows; it is filled here from h.
+// gate/up -> silu -> down for all experts in one parallel region (optionally fused with nibble shared_expert `sh`). hp must have room for ntok rows; it is filled here from h.
 void apex_moe_flow(ApexFlow& st, const ApexExpert* ex, int nex, const float* h, int ntok, int H, int I, ApexPrep& hp, Isa isa, ThreadPool& pool,
-                   const ApexSpan* prefetch, int nprefetch);
+                   const ApexSpan* prefetch, int nprefetch, const ApexShared* sh = nullptr);
+// Single-token (T=1) fused .n4 MoE (e.g., MTP block): quantizes h once, runs all routed + optional shared .n4 experts
+// (gate+up -> silu+quant -> down) inside ONE parallel region. Bit-identical to nibble linear_forward_jobs + hyb_shared_expert.
+void nibble_moe_t1_fused(const ApexExpert* ex, int nex, const float* h, int H, int I, Isa isa, ThreadPool& pool,
+                         const ApexShared* sh = nullptr);
 
 }  // namespace lb

@@ -58,6 +58,20 @@ inline std::string apex_enable_product(ApexMode mode, void (*set_env)(const char
     return on;
 }
 
+// Fills in the VELTRA_* variables of the --apex-turbo geometric 0.85^t BMASS preset that are not already set by the user.
+inline void apex_enable_turbo(void (*set_env)(const char*, const char*)) {
+    auto dflt = [&](const char* key, const char* value, const char* alt = nullptr) {
+        if (!env_get(key) && (!alt || !env_get(alt))) set_env((std::string("VELTRA_") + key).c_str(), value);
+    };
+    dflt("MOE_BMASS", "1");
+    dflt("BMASS_CONF", "0");
+    dflt("BMASS_TAU", "0.20", "MOE_BMASS_TAU");
+    dflt("BMASS_SURV", "0.85", "MOE_BMASS_SURV");
+    dflt("BMASS_MINK", "4", "MOE_BMASS_MINK");
+    dflt("BMASS_EDGE", "4", "MOE_BMASS_EDGE");
+    dflt("BMASS_PROT", "1", "MOE_BMASS_PROT");
+}
+
 inline uint64_t apex_file_bytes(const std::string& path) { return veltra::plat::file_size_bytes(path); }
 
 // <model without extension>.egl next to the model, "" when there is none.

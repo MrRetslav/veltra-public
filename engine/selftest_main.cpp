@@ -8,6 +8,7 @@
 #include "q2k_selftest.h"
 #include "search.h"
 #include "selftest.h"
+#include "setup_selftest.h"
 
 int main(int argc, char** argv) {
     std::string model, report;
@@ -19,10 +20,12 @@ int main(int argc, char** argv) {
         else if (a == "--steps") steps = std::atoi(argv[i + 1]);
     }
     int f = lb::run_kernel_selftest(report);
+    f += lb::run_screen2lvl_selftest(report);
     f += lb::run_qk_selftest(report);
     f += lb::run_deltanet_selftest(report);
     f += lb::run_iq_selftest(report);
     f += lb::search_verifier_selftest(&report);
+    f += veltra::run_setup_selftest(report);
     if (!model.empty()) {
         try {
             f += lb::run_shared_prefix_selftest(model, prompt_len, steps, report);

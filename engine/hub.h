@@ -55,6 +55,12 @@ bool start_download(const std::string& id, const std::string& url, const std::st
 std::string download_status_json();   // GET /api/models/download/status
 void cancel_download();               // POST /api/models/download/cancel; no-op when idle
 
+// Hugging Face login for gated models (the abliterated Qwen3 build): is a token configured (env VELTRA_HF_TOKEN / HF_TOKEN or
+// <data dir>/hf_token.txt)? The token itself never leaves model_hub.cpp: it is sent to huggingface.co only and never logged.
+bool hf_token_present();
+// Saves a token to <data dir>/hf_token.txt (owner-only on POSIX) after checking it looks like one. Only called when the user agreed.
+bool save_hf_token(const std::string& token, std::string* err);
+
 // Accepts a bare file name from scan_models(dir) or an absolute path to an existing .vlt / .lbt; returns the path or "".
 std::string resolve_model_path(const std::string& name_or_path, const std::string& models_dir, std::string* err);
 

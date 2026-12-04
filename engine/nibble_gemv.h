@@ -20,6 +20,7 @@ struct NibView {
     int rows = 0, ntile = 0;
     const uint8_t* w = nullptr;   // n4 tensor data, 64-byte aligned
     const float* gs = nullptr;    // f32 HALF group scales 0.5*gs, layout [row_block][tile][64 rows] (rows >= `rows` are 0)
+    const uint16_t* gs16 = nullptr;   // optional f16 full group scales [row_block][tile][64 rows] (kernel multiplies by 0.5f after cvtph)
 };
 
 constexpr size_t kNibTileBytes = 64 * 64;   // one 64-row x 128-col tile

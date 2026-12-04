@@ -119,7 +119,7 @@ I3_AVX2 static inline void i3_unpack(const uint8_t* wr, __m256i* w) {
     w[3] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(lo, 6), m3), h3);
 }
 
-template <int TT, int TG>
+template <int TT, int TG, bool HAS_SS>
 I3_AVX2 static inline void i3_tile(const uint8_t* hdr, const uint8_t* dat, int tl, int nt, const int8_t* q, size_t qs, const int32_t* A, const float* ss, int e0,
                                    float (*acc)[8][8]) {
     const __m256i ones = _mm256_set1_epi16(1);
@@ -128,32 +128,62 @@ I3_AVX2 static inline void i3_tile(const uint8_t* hdr, const uint8_t* dat, int t
     for (int k = 0; k < TG; k++) {
         ap[k] = q + (size_t)(e0 + k) * qs + (size_t)tl * 128;
         af[k] = (float)A[(size_t)(e0 + k) * nt + tl];
-        sk[k] = ss ? ss[(size_t)(e0 + k) * nt + tl] : 1.f;
+        if constexpr (HAS_SS) sk[k] = ss[(size_t)(e0 + k) * nt + tl];
     }
     for (int rg = 0; rg < 8; rg++) {
-        __m256i s[TG][8];
-        for (int j = 0; j < 8; j++) {
-            __m256i w[4];
-            i3_unpack<TT>(dat + (size_t)(rg * 8 + j) * 96, w);
-            for (int k = 0; k < TG; k++) {
-                const __m256i a0 = _mm256_loadu_si256((const __m256i*)(ap[k])), a1 = _mm256_loadu_si256((const __m256i*)(ap[k] + 32));
-                const __m256i a2 = _mm256_loadu_si256((const __m256i*)(ap[k] + 64)), a3 = _mm256_loadu_si256((const __m256i*)(ap[k] + 96));
-                const __m256i p = _mm256_add_epi16(_mm256_add_epi16(_mm256_maddubs_epi16(w[0], a0), _mm256_maddubs_epi16(w[1], a1)),
-                                                   _mm256_add_epi16(_mm256_maddubs_epi16(w[2], a2), _mm256_maddubs_epi16(w[3], a3)));
-                s[k][j] = _mm256_madd_epi16(p, ones);
-            }
-        }
         const __m256 sc = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(hdr + (size_t)(TT * 2 + 0) * 128 + rg * 16)));
         const __m256 mn = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(hdr + (size_t)(TT * 2 + 1) * 128 + rg * 16)));
-        for (int k = 0; k < TG; k++) {
-            const __m256 c = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i3_red8(s[k])), sc, _mm256_mul_ps(_mm256_set1_ps(af[k]), mn));
-            const __m256 a = _mm256_load_ps(acc[k][rg]);
-            _mm256_store_ps(acc[k][rg], ss ? _mm256_fmadd_ps(c, _mm256_set1_ps(sk[k]), a) : _mm256_add_ps(a, c));
+        const uint8_t* rdat = dat + (size_t)(rg * 8) * 96;
+        // Process pairs of slots (or singletons) inside L1D-hot 768 B weight strip: 0 stack spills and 1x DRAM read across all TG <= 16.
+        int k = 0;
+        for (; k + 1 < TG; k += 2) {
+            __m256i s0[8], s1[8];
+            const int8_t* a_k0 = ap[k];
+            const int8_t* a_k1 = ap[k + 1];
+            for (int j = 0; j < 8; j++) {
+                __m256i w[4];
+                i3_unpack<TT>(rdat + (size_t)j * 96, w);
+                const __m256i p0 = _mm256_add_epi16(
+                    _mm256_add_epi16(_mm256_maddubs_epi16(w[0], _mm256_loadu_si256((const __m256i*)(a_k0))),
+                                     _mm256_maddubs_epi16(w[1], _mm256_loadu_si256((const __m256i*)(a_k0 + 32)))),
+                    _mm256_add_epi16(_mm256_maddubs_epi16(w[2], _mm256_loadu_si256((const __m256i*)(a_k0 + 64))),
+                                     _mm256_maddubs_epi16(w[3], _mm256_loadu_si256((const __m256i*)(a_k0 + 96)))));
+                s0[j] = _mm256_madd_epi16(p0, ones);
+                const __m256i p1 = _mm256_add_epi16(
+                    _mm256_add_epi16(_mm256_maddubs_epi16(w[0], _mm256_loadu_si256((const __m256i*)(a_k1))),
+                                     _mm256_maddubs_epi16(w[1], _mm256_loadu_si256((const __m256i*)(a_k1 + 32)))),
+                    _mm256_add_epi16(_mm256_maddubs_epi16(w[2], _mm256_loadu_si256((const __m256i*)(a_k1 + 64))),
+                                     _mm256_maddubs_epi16(w[3], _mm256_loadu_si256((const __m256i*)(a_k1 + 96)))));
+                s1[j] = _mm256_madd_epi16(p1, ones);
+            }
+            const __m256 c0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i3_red8(s0)), sc, _mm256_mul_ps(_mm256_set1_ps(af[k]), mn));
+            const __m256 a0 = _mm256_load_ps(acc[k][rg]);
+            _mm256_store_ps(acc[k][rg], HAS_SS ? _mm256_fmadd_ps(c0, _mm256_set1_ps(sk[k]), a0) : _mm256_add_ps(a0, c0));
+            const __m256 c1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i3_red8(s1)), sc, _mm256_mul_ps(_mm256_set1_ps(af[k + 1]), mn));
+            const __m256 a1 = _mm256_load_ps(acc[k + 1][rg]);
+            _mm256_store_ps(acc[k + 1][rg], HAS_SS ? _mm256_fmadd_ps(c1, _mm256_set1_ps(sk[k + 1]), a1) : _mm256_add_ps(a1, c1));
+        }
+        if (k < TG) {
+            __m256i s0[8];
+            const int8_t* a_k0 = ap[k];
+            for (int j = 0; j < 8; j++) {
+                __m256i w[4];
+                i3_unpack<TT>(rdat + (size_t)j * 96, w);
+                const __m256i p0 = _mm256_add_epi16(
+                    _mm256_add_epi16(_mm256_maddubs_epi16(w[0], _mm256_loadu_si256((const __m256i*)(a_k0))),
+                                     _mm256_maddubs_epi16(w[1], _mm256_loadu_si256((const __m256i*)(a_k0 + 32)))),
+                    _mm256_add_epi16(_mm256_maddubs_epi16(w[2], _mm256_loadu_si256((const __m256i*)(a_k0 + 64))),
+                                     _mm256_maddubs_epi16(w[3], _mm256_loadu_si256((const __m256i*)(a_k0 + 96)))));
+                s0[j] = _mm256_madd_epi16(p0, ones);
+            }
+            const __m256 c0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(i3_red8(s0)), sc, _mm256_mul_ps(_mm256_set1_ps(af[k]), mn));
+            const __m256 a0 = _mm256_load_ps(acc[k][rg]);
+            _mm256_store_ps(acc[k][rg], HAS_SS ? _mm256_fmadd_ps(c0, _mm256_set1_ps(sk[k]), a0) : _mm256_add_ps(a0, c0));
         }
     }
 }
 
-template <int TG>
+template <int TG, bool HAS_SS>
 I3_AVX2 static void i3_rb(const I3View& v, int rb, const int8_t* q, size_t qs, const int32_t* A, const float* ss, int e0, float* yE, size_t yst) {
     const int nt = v.ntile, npair = nt / 2;
     alignas(32) float acc[TG][8][8];
@@ -162,18 +192,22 @@ I3_AVX2 static void i3_rb(const I3View& v, int rb, const int8_t* q, size_t qs, c
     for (int p = 0; p < npair; p++) {
         const uint8_t* hdr = base + (size_t)p * kI3Chunk;
         const uint8_t* dat = hdr + kI3Hdr;
-        i3_tile<0, TG>(hdr, dat, 2 * p, nt, q, qs, A, ss, e0, acc);
-        i3_tile<1, TG>(hdr, dat, 2 * p + 1, nt, q, qs, A, ss, e0, acc);
+        i3_tile<0, TG, HAS_SS>(hdr, dat, 2 * p, nt, q, qs, A, ss, e0, acc);
+        i3_tile<1, TG, HAS_SS>(hdr, dat, 2 * p + 1, nt, q, qs, A, ss, e0, acc);
     }
     for (int k = 0; k < TG; k++) std::memcpy(yE + (size_t)(e0 + k) * yst + (size_t)rb * 64, acc[k], 64 * sizeof(float));
 }
 
-#define I3_CASE(N) case N: i3_rb<N>(v, rb, q, qs, A, ss, e0, yE, yst); break;
+#define I3_CASE(N) case N: if (ss) i3_rb<N, true>(v, rb, q, qs, A, ss, e0, yE, yst); else i3_rb<N, false>(v, rb, q, qs, A, ss, e0, yE, yst); break;
 I3_AVX2 static void i3_dispatch(int tg, const I3View& v, int rb, const int8_t* q, size_t qs, const int32_t* A, const float* ss, int e0, float* yE, size_t yst) {
-    switch (tg) { I3_CASE(1) I3_CASE(2) I3_CASE(3) I3_CASE(4) I3_CASE(5) I3_CASE(6) I3_CASE(7) default: i3_rb<8>(v, rb, q, qs, A, ss, e0, yE, yst); }
+    switch (tg) {
+        I3_CASE(1) I3_CASE(2) I3_CASE(3) I3_CASE(4) I3_CASE(5) I3_CASE(6) I3_CASE(7) I3_CASE(8)
+        I3_CASE(9) I3_CASE(10) I3_CASE(11) I3_CASE(12) I3_CASE(13) I3_CASE(14) I3_CASE(15)
+        default: if (ss) i3_rb<16, true>(v, rb, q, qs, A, ss, e0, yE, yst); else i3_rb<16, false>(v, rb, q, qs, A, ss, e0, yE, yst);
+    }
 }
 
-static const int g_i3_tg = lb::env_get("I3_TG") ? std::max(1, std::min(8, std::atoi(lb::env_get("I3_TG")))) : 4;   // slots per weight pass
+static const int g_i3_tg = lb::env_get("I3_TG") ? std::max(1, std::min(16, std::atoi(lb::env_get("I3_TG")))) : 16;   // 1 weight pass for all T<=6 slots
 I3_AVX2 void i3_avx2(const I3View& v, const int8_t* q, size_t qs, const int32_t* A, int E, float* yE, size_t yst, int rb0, int rb1, const float* ss) {
     for (int rb = rb0; rb < rb1; rb++)
         for (int e0 = 0; e0 < E; e0 += g_i3_tg) i3_dispatch(std::min(g_i3_tg, E - e0), v, rb, q, qs, A, ss, e0, yE, yst);

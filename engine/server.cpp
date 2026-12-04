@@ -139,11 +139,13 @@ struct Options {
     int rest_k = 2;         // --rest-k N (byte accountant caps it at 2 = T <= 3 unless VELTRA_/LB_REST_MAXK)
     float rest_min_gain = 1.30f;   // --rest-min-gain X
     bool mtp = false;       // --mtp [0|1]: native MTP drafts for greedy requests (models with an MTP block; request field "mtp" overrides)
+    int mtp_k = 0;          // --mtp-k N (1..7; 0 = preset default: 6 for --apex-turbo, else 2)
     int search_n = 1;       // --search-n N: default test-time search width (request field "search_n" overrides; 1 = off)
     int lookup_n = 0;       // --lookup-n K: prompt-lookup (n-gram) drafting with up to K tokens per verify pass (0 = engine default)
     int prefill_chunk = 0;  // --prefill-chunk N: tokens per prefill forward (0 = default 64)
     bool pareto_max = false;
-    lb::ApexMode apex = lb::ApexMode::Off;   // --apex / --apex-exact: pareto_max + the APEX features (apex_switch.h)
+    lb::ApexMode apex = lb::ApexMode::Off;   // --apex / --apex-exact / --apex-turbo: pareto_max + the APEX features (apex_switch.h)
+    bool apex_turbo = false;                 // --apex-turbo: --apex + geometric 0.85^t BMASS routing (tau=0.20, min-k=4, edge=4, prot=1, mtp-k=6)
     bool screen_given = false, moe_k_given = false;   // explicit flags win over --pareto-max
     lb::EngineOptions eng;  // --int8-head / --exact-head / --head-vocab / --head-vocab-file (+ threads)
     std::string bench_json; // --bench-json PATH: served at GET /api/benchmarks, "quick" updated by POST /api/benchmarks/run
@@ -382,6 +384,8 @@ ChatRequest parse_chat(const Json& root, const Server& srv) {
     cr.gen.spec.rest_k = static_cast<int>(opt_int(root, "rest_k", 1, 8).value_or(srv.opt.rest_k));
     cr.gen.spec.rest_min_gain = srv.opt.rest_min_gain;
     cr.gen.spec.mtp = opt_bool(root, "mtp").value_or(srv.opt.mtp);   // MTP self-disables for sampling requests and models without an MTP block (SpecDecoder)
+    const int def_mtp_k = srv.opt.mtp_k > 0 ? srv.opt.mtp_k : (srv.opt.apex_turbo ? 6 : 2);
+    cr.gen.spec.mtp_k = static_cast<int>(opt_int(root, "mtp_k", 1, 7).value_or(def_mtp_k));
     cr.gen.n_threads = static_cast<int>(opt_int(root, "n_threads", 0, kMaxThreads).value_or(srv.opt.threads));
     if (srv.opt.lookup_n > 0) {
         cr.gen.spec.ngram = true;
@@ -463,7 +467,8 @@ std::string timings_json(const lb::GenStats& st, int prompt, int completion, con
            ",\"head_full\":" + itos(st.head_full) + ",\"rest_lookups\":" + itos(st.rest_lookups) + ",\"rest_hits\":" + itos(st.rest_hits) +
            ",\"rest_passes\":" + itos(st.rest_passes) + ",\"rest_drafted\":" + itos(st.rest_drafted) + ",\"rest_accepted\":" + itos(st.rest_accepted) +
            ",\"rest_draft_s\":" + num(st.rest_draft_s) + ",\"verify_passes\":" + itos(st.verify_passes) +
-           ",\"mtp_drafted\":" + itos(st.mtp_drafted[0] + st.mtp_drafted[1]) + ",\"mtp_accepted\":" + itos(st.mtp_accepted[0] + st.mtp_accepted[1]) +
+           ",\"mtp_drafted\":" + itos(st.mtp_drafted[0] + st.mtp_drafted[1] + st.mtp_drafted[2] + st.mtp_drafted[3] + st.mtp_drafted[4] + st.mtp_drafted[5] + st.mtp_drafted[6]) +
+           ",\"mtp_accepted\":" + itos(st.mtp_accepted[0] + st.mtp_accepted[1] + st.mtp_accepted[2] + st.mtp_accepted[3] + st.mtp_accepted[4] + st.mtp_accepted[5] + st.mtp_accepted[6]) +
            (st.search_branches > 0 ? ",\"search\":{\"branches_evaluated\":" + itos(st.search_branches) + ",\"valid_branches\":" + itos(st.search_valid) +
                                          ",\"pruned_branches\":" + itos(st.search_pruned) + ",\"winner\":" + itos(st.search_winner) +
                                          ",\"consensus_ratio\":" + num(st.search_consensus) + ",\"total_tokens\":" + itos(st.search_total_tokens) +
@@ -2625,7 +2630,7 @@ void usage(std::FILE* f) {
                  "  --models-dir DIR  folder scanned for .vlt / .lbt files and used for downloads (default: <exe dir>/models on Windows, ./models)\n"
                  "  --cuda-selftest   check every CUDA kernel against a CPU reference (plus real expert linears of --model) and exit (CUDA builds)\n"
                  "  --no-browser      do not open the start page in the default browser (default)\n"
-                 "  --open-browser    open the start page once listening (Windows only)\n"
+                 "  --open-browser    open the start page once listening (Windows; Linux in a desktop session via xdg-open)\n"
                  "  --ui hub|desktop  page served at GET / (default hub; desktop = the desktop app UI, also at GET /desktop)\n"
                  "  --require-token T  every /api/*, /v1/* and /compare/* request (loopback too) needs header X-Veltra-Token: T;\n"
                  "                    CORS is then limited to the server's own origin (veltra.exe desktop mode sets this)\n"
@@ -2640,15 +2645,18 @@ void usage(std::FILE* f) {
                  "  --head-vocab N        only token ids < N (plus eos/special ids 151643..151699 and --head-vocab-file ids) get logits\n"
                  "  --head-vocab-file P   text file of token ids (one per line or comma/space separated) added to the head vocabulary\n"
                  "  --prefix-cache [0|1]  keep the KV state of the last 2 prompts and reuse the longest common token prefix (default on; bit-identical output)\n"
+                 "  --prefix-cache-mb N  byte budget of the prompt-cache snapshots of hybrid models (default 0 = only the entry count limits; env VELTRA_PREFIX_CACHE_BYTES)\n"
                  "  --mode strict|turbo  turbo = MoE expert pruning in decode (T=1): keep experts j>=--moe-min-k (turbo 6; default 4) only while p[j] >= --moe-alpha (turbo 0.50) * p[0]\n"
-                 "                 [--moe-kmax N] [--moe-mass M] [--moe-edge N --moe-edge-k K] [--moe-prefill-prune 0|1]; env VELTRA_MOE_* / LB_MOE_*; default strict = all experts\n"
+                 "                 [--moe-kmax N] [--moe-mass M] [--moe-edge N --moe-edge-k K] [--moe-prefill-prune 0|1] [--moe-prune TAU]; env VELTRA_MOE_* / LB_MOE_*; default strict = all experts\n"
                  "  --no-spec    disable self-speculative decoding unless a request sets \"speculative\"\n"
                  "  --mtp [0|1]  native MTP drafts (Qwen3.6 MTP block) for greedy requests; lossless, byte-accounted; request field \"mtp\" overrides\n"
+                 "  --mtp-k N    maximum MTP drafts per verify pass (1..7; default 2, or 6 with --apex-turbo)\n"
                  "  --pareto-max CPU speed preset for MoE models (top-6 experts, screened head, 512-token prefill, prompt lookup); trades a\n"
                  "               little quality for speed. Flags given explicitly win. Off by default.\n"
                  "  --apex       APEX, fastest setting for Qwen3-30B-A3B: --pareto-max with top-5 experts, EAGLE-3 drafter and copy drafts.\n"
                  "               Changes answers, like --pareto-max. Off by default.\n"
                  "  --apex-exact APEX, lossless: same greedy tokens as --pareto-max (top-6 experts), faster through EAGLE-3 drafts.\n"
+                 "  --apex-turbo APEX + geometric 0.85^t Batch-Mass MoE routing (tau=0.20, min-k=4, edge=4, prot=1, --mtp-k 6; env overrides win)\n"
                  "  --apex-eagle FILE  EAGLE-3 drafter (.egl, scripts/eagle_convert.py); default: <model name>.egl next to the model\n"
                  "  --apex-tune  measure the verify-cost timings of this machine again (also done on first use, cached in the data folder)\n"
                  "  --apex-dtc [0|1]  diff-tracking copy drafts on/off (on in --apex). Without --threads APEX uses the physical\n"
@@ -2780,6 +2788,10 @@ ArgResult parse_args(int argc, char** argv, Options& o, std::string& err) {
         } else if (a == "--mtp") {   // bare flag = on; optional 0/1 value
             o.mtp = true;
             if (i + 1 < argc && (std::string(argv[i + 1]) == "0" || std::string(argv[i + 1]) == "1")) o.mtp = argv[++i][0] == '1';
+        } else if (a == "--mtp-k") {
+            const char* v = next();
+            if (!v) return ArgResult::Error;
+            if (!parse_int_arg(v, 1, 7, o.mtp_k)) { err = "--mtp-k must be 1..7"; return ArgResult::Error; }
         } else if (a == "--apex-dtc") {   // diff-tracking copy drafts (apex_dtc.h); bare flag = on, optional 0/1; explicit value wins over the preset
             bool on = true;
             if (i + 1 < argc && (std::string(argv[i + 1]) == "0" || std::string(argv[i + 1]) == "1")) on = argv[++i][0] == '1';
@@ -2791,6 +2803,8 @@ ArgResult parse_args(int argc, char** argv, Options& o, std::string& err) {
             o.apex = lb::ApexMode::Fast; o.pareto_max = true;
         } else if (a == "--apex-exact") {
             o.apex = lb::ApexMode::Exact; o.pareto_max = true;
+        } else if (a == "--apex-turbo") {
+            o.apex = lb::ApexMode::Fast; o.pareto_max = true; o.apex_turbo = true;
         } else if (a == "--apex-tune") {
             veltra_set_env("VELTRA_APEX_CALIB", "2");
         } else if (a == "--pareto-max") {
@@ -2849,7 +2863,7 @@ ArgResult parse_args(int argc, char** argv, Options& o, std::string& err) {
             if (!v) return ArgResult::Error;
             if (std::string(v) == "turbo") o.eng.turbo = true;
             else if (std::string(v) != "strict") { err = "--mode must be strict or turbo"; return ArgResult::Error; }
-        } else if (a == "--moe-alpha" || a == "--moe-mass" || a == "--moe-min-k" || a == "--moe-kmax" || a == "--moe-edge" || a == "--moe-edge-k" || a == "--moe-prefill-prune") {
+        } else if (a == "--moe-alpha" || a == "--moe-mass" || a == "--moe-min-k" || a == "--moe-kmax" || a == "--moe-edge" || a == "--moe-edge-k" || a == "--moe-prefill-prune" || a == "--moe-prune") {
             const char* v = next();
             if (!v) return ArgResult::Error;
             if (a == "--moe-alpha") o.eng.moe_alpha = (float)std::atof(v);
@@ -2858,11 +2872,21 @@ ArgResult parse_args(int argc, char** argv, Options& o, std::string& err) {
             else if (a == "--moe-kmax") o.eng.moe_kmax = std::atoi(v);
             else if (a == "--moe-edge") o.eng.moe_edge = std::atoi(v);
             else if (a == "--moe-edge-k") o.eng.moe_edge_k = std::atoi(v);
+            else if (a == "--moe-prune") o.eng.moe_tau = (float)std::atof(v);
             else o.eng.moe_prefill_prune = std::atoi(v);
         } else if (a == "--prefix-cache") {  // bare flag = on; optional 0/1 value
             int v = 1;
             if (i + 1 < argc && (std::string(argv[i + 1]) == "0" || std::string(argv[i + 1]) == "1")) v = argv[++i][0] - '0';
             o.eng.prefix_cache = v;
+        } else if (a == "--prefix-cache-mb") {   // byte budget of the hybrid models' prompt-cache snapshots (0 = entry count only)
+            const char* v = next();
+            int mb = 0;
+            if (!v) return ArgResult::Error;
+            if (!parse_int_arg(v, 0, 1 << 22, mb)) {
+                err = "--prefix-cache-mb must be 0..4194304";
+                return ArgResult::Error;
+            }
+            o.eng.prefix_cache_bytes = static_cast<uint64_t>(mb) << 20;
         } else if (a == "--head-vocab") {
             const char* v = next();
             if (!v) return ArgResult::Error;
@@ -2950,6 +2974,20 @@ int veltra_server_main(int argc, char** argv) {
             if (!err.empty()) std::fprintf(stderr, "veltra-server: %s\n", err.c_str());
             usage(stderr);
             return 2;
+    }
+    if (opt.apex_turbo) {
+        lb::apex_enable_turbo(veltra_set_env);
+        if (opt.mtp_k <= 0) opt.mtp_k = 6;
+        std::fprintf(stderr, "[apex-turbo] BMASS geometric 0.85^t (tau=%s, min-k=%s, edge=%s, prot=%s, conf=%s, mtp-k=%d)\n",
+                     lb::env_get("BMASS_TAU") ? lb::env_get("BMASS_TAU") : "0.20",
+                     lb::env_get("BMASS_MINK") ? lb::env_get("BMASS_MINK") : "4",
+                     lb::env_get("BMASS_EDGE") ? lb::env_get("BMASS_EDGE") : "4",
+                     lb::env_get("BMASS_PROT") ? lb::env_get("BMASS_PROT") : "1",
+                     lb::env_get("BMASS_CONF") ? lb::env_get("BMASS_CONF") : "0",
+                     opt.mtp_k);
+    } else if (opt.eng.moe_tau > 0.f) {
+        if (opt.eng.moe_min_k < 0) opt.eng.moe_min_k = 3;
+        if (opt.eng.moe_prefill_prune < 0) opt.eng.moe_prefill_prune = 1;
     }
     if (opt.pareto_max) {
         using P = lb::ParetoMaxPreset;

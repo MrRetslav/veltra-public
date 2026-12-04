@@ -7,15 +7,32 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <random>
 #include <string>
+#include <utility>
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
 #include "lb_common.h"
 #include "ops.h"
+#include "pfprof.h"
+#include "dgprof.h"
+#include "iq_gemv.h"
+#include "selftest.h"
 
 namespace lb {
+
+double g_pf[PF_N] = {0};
+bool g_pf_on = lb::env_get("PFPROF") != nullptr;
+static void pf_report() {
+    static const char* nm[PF_N] = {"norm","dn proj (qkv+z)","dn gates","dn conv","dn l2norm","dn delta rule+gnorm","dn out","at qkv","at prep(norm/rope/kv)","at core","at gate","at o","moe router","moe topk","moe route/gather","moe gate+up","moe silu","moe down","moe combine","sh gate+up","sh silu","sh down","sh combine","residual adds","embed","head","[lin prep (quant)]","[lin gemm]","[lin layout (serial)]","[lin task count]"};
+    double tot = 0; for (int i = 0; i < PF_N; i++) if (i < PF_LIN_PREP) tot += g_pf[i];
+    for (int i = 0; i < PF_N; i++) std::fprintf(stderr, "[pfprof] %-24s %9.1f ms  %5.1f%%\n", nm[i], g_pf[i], tot > 0 ? 100.0 * g_pf[i] / tot : 0.0);
+    std::fprintf(stderr, "[pfprof] %-24s %9.1f ms\n", "total (excl [..])", tot);
+}
+struct PfInit { PfInit() { if (g_pf_on) std::atexit(pf_report); } };
+static PfInit g_pf_init;
 
 // Optional per-section timing (LB_PROFILE=1); printed by lb_gen after a run.
 double g_prof_ms[16] = {0};
@@ -124,6 +141,19 @@ Transformer::Transformer(const LbtFile& f, const ModelConfig& cfg, int max_ctx, 
             must_load(f, b + "gate", &w.gate); must_load(f, b + "up", &w.up); must_load(f, b + "down", &w.down);
         }
     }
+    if (dg_env_on()) {   // DG: bytes of every expert (gate+up+down tensors incl. .gs), layer index num_layers = the MTP block
+        DgState& ds = dgs(); ds.exE = std::max(1, cfg.num_experts); ds.exb.assign((size_t)(L + 1) * ds.exE, 0);
+        for (const auto& kv : f.tensors()) {
+            const std::string& nm = kv.first; int ly = -1, ex = -1; size_t pos = 0;
+            if (nm.rfind("mtp.blk.0.e", 0) == 0) { ly = L; pos = 11; } else if (nm.rfind("blk.", 0) == 0) { ly = std::atoi(nm.c_str() + 4); const size_t d = nm.find(".e", 4); if (d == std::string::npos) continue; pos = d + 2; } else continue;
+            if (pos >= nm.size() || !isdigit((unsigned char)nm[pos])) continue;
+            ex = std::atoi(nm.c_str() + pos);
+            const size_t d2 = nm.find('.', pos); if (d2 == std::string::npos) continue;
+            const std::string tail = nm.substr(d2 + 1);
+            if (tail.rfind("gate", 0) != 0 && tail.rfind("up", 0) != 0 && tail.rfind("down", 0) != 0) continue;
+            if (ly >= 0 && ly <= L && ex >= 0 && ex < ds.exE) ds.exb[(size_t)ly * ds.exE + ex] += kv.second.nbytes;
+        }
+    }
     if (hybrid_ && f.has("mtp.norm") && f.has("mtp.blk.0.moe_gate") && !lb::env_get("MTP_OFF")) load_mtp();   // optional MTP block: one extra layer + KV layer (plain decoding never touches it)
     all_moe_ = true;
     for (const auto& lw : layers_) all_moe_ = all_moe_ && lw.moe;
@@ -172,11 +202,12 @@ void Transformer::linear(const LbLinear& w, const float* in, int T, float* out, 
 // All selected experts of a chunk run through ONE parallel region for gate+up and ONE for down (linear_forward_jobs), nothing is
 // allocated after warm-up (per-expert lists / scratch are members), and tokens are processed in chunks of kMoeChunk.
 void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
+    sh_done_in_moe_ = false;
     const int H = cfg_.hidden_size, E = cfg_.num_experts, I = cfg_.moe_intermediate_size;
     const int layer_k = moe_layer_ >= 0 && moe_layer_ < (int)moe_k_layer.size() ? moe_k_layer[moe_layer_] : 0;
     const int want_k = layer_k > 0 ? layer_k : moe_k;
     const int Kfull = cfg_.num_experts_per_tok, K = want_k > 0 ? std::min(want_k, Kfull) : Kfull;
-    constexpr int kMoeChunk = 256;
+    static const int kMoeChunk = lb::env_get("MOE_CHUNK") ? std::max(1, std::atoi(lb::env_get("MOE_CHUNK"))) : 1024;   // exp_42: tokens per expert-grouping pass (bigger = more tokens per expert weight decode)
     const int KS = K;   // stride of the per-token expert lists
     if ((int)moe_list_.size() != E) { moe_list_.assign(E, {}); moe_off_.assign(E + 1, 0); }
     for (int c0 = 0; c0 < T; c0 += kMoeChunk) {
@@ -184,7 +215,7 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
         const float* hc = &h_[(size_t)c0 * H];
         float* oc = &o_[(size_t)c0 * H];
         // router logits for every (token, expert chunk of 16) in one region
-        ProfScope psr(8);
+        ProfScope psr(8); PfScope pfr(PF_MOE_ROUTER); dg_switch(DG_MOE_ROUTER);
         moe_lg_.resize((size_t)Tc * E);
         const int ech = (E + 15) / 16;
         {
@@ -198,14 +229,27 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
                     }
                 });
             } else
+        if (Tc >= 2) {   // batched router reads across all decode/verify Tc >= 2 (1x w.router read per layer pass)
+            const int ntb = (Tc + 3) / 4;
+            pool_.run(ntb * ech, [&](int ti) {
+                const int tb = ti / ech, cc = ti % ech, t0 = tb * 4, nt = std::min(4, Tc - t0);
+                for (int e = cc * 16; e < std::min(E, cc * 16 + 16); e++) {
+                    if (nt == 4) {
+                        float r4[4];
+                        dot_f16_x4(hc + (size_t)t0 * H, (size_t)H, w.router + (size_t)e * H, H, r4);
+                        for (int k = 0; k < 4; k++) moe_lg_[(size_t)(t0 + k) * E + e] = r4[k];
+                    } else for (int k = 0; k < nt; k++) moe_lg_[(size_t)(t0 + k) * E + e] = dot_f16(hc + (size_t)(t0 + k) * H, w.router + (size_t)e * H, H);
+                }
+            });
+        } else
         pool_.run(Tc * ech, [&](int ti) {
             const int t = ti / ech, cc = ti % ech;
             const float* x = hc + (size_t)t * H;
             for (int e = cc * 16; e < std::min(E, cc * 16 + 16); e++) moe_lg_[(size_t)t * E + e] = dot_f16(x, w.router + (size_t)e * H, H);
         });
         }
-        psr.stop();
-        ProfScope psq(9);
+        psr.stop(); pfr.stop();
+        ProfScope psq(9); PfScope pft(PF_MOE_TOPK); dg_switch(DG_MOE_ROUTE);
         for (auto& l : moe_list_) l.clear();
         moe_tk_e_.resize((size_t)Tc * KS); moe_tk_w_.resize((size_t)Tc * KS); moe_tk_i_.resize((size_t)Tc * KS); moe_tk_n_.resize(Tc);
         // turbo routing (decode T=1 only unless prefill_prune): keep expert j >= min_k only while p[j] >= alpha * p[0] (and cumulative mass < cap)
@@ -218,7 +262,7 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
             kmax_l = std::min(kmax_l, mt.kmax_layers[moe_layer_]); kmin_l = std::min(kmin_l, kmax_l);
         }
         std::vector<float> dbg_gap; if (g_dump_prefix) dbg_gap.assign(Tc, 0.f);
-        pool_.run(Tc, [&](int t) {   // per-token softmax + top-k (independent per token -> parallel)
+        auto topk_fn = [&](int t) {   // per-token softmax + top-k (independent per token -> parallel)
             static thread_local std::vector<float> pr_v;
             static thread_local std::vector<int> ord_v;
             pr_v.resize(E); ord_v.resize(E);
@@ -239,9 +283,12 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
                 float cum = 0.f;
                 for (int j = 0; j < nk; j++) cum += pr[ord[j]];
                 const float thr = mt.alpha * pr[ord[0]];
+                float tk_sum = 0.f;
+                if (mt.tau > 0.f || mt.mass_topk) for (int j = 0; j < K; j++) tk_sum += pr[ord[j]];
+                const float tau_thr = mt.tau > 0.f ? mt.tau * tk_sum : 0.f;
                 float mcap = mt.mass;
-                if (mt.mass_topk) { float tk = 0.f; for (int j = 0; j < K; j++) tk += pr[ord[j]]; mcap *= tk; }
-                while (nk < kmax_l && pr[ord[nk]] >= thr && cum < mcap) { cum += pr[ord[nk]]; nk++; }
+                if (mt.mass_topk) mcap *= tk_sum;
+                while (nk < kmax_l && pr[ord[nk]] >= thr && pr[ord[nk]] >= tau_thr && cum < mcap) { cum += pr[ord[nk]]; nk++; }
             }
             moe_tk_n_[t] = nk;
             float norm = 1.f;
@@ -253,7 +300,69 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
             }
             if (cfg_.norm_topk_prob && rc3_nrm > nk) { float m = 0.f; for (int j = 0; j < std::min(rc3_nrm, Kfull); j++) m += pr[ord[j]]; norm += rc3_nrm_g * (m - norm); }   // rc3a top-N normalisation
             for (int j = 0; j < nk; j++) { moe_tk_e_[(size_t)t * KS + j] = ord[j]; moe_tk_w_[(size_t)t * KS + j] = pr[ord[j]] / norm; }
-        });
+        };
+        if (Tc == 1) topk_fn(0); else pool_.run(Tc, topk_fn);
+        {   // Submodular Batch-Mass & Survival-Weighted MoE routing (VELTRA_MOE_BMASS=1 / --apex-turbo):
+            // Keep ALL shared experts (cnt[e] >= 2 -> zero extra DRAM) and prune only low-mass singletons on speculative slots t >= prot.
+            auto bmass_env = [](const char* a, const char* b) { const char* v = lb::env_get(a); return v ? v : lb::env_get(b); };
+            static const bool bmass_on = lb::env_get("MOE_BMASS") && std::atoi(lb::env_get("MOE_BMASS")) != 0;
+            static const bool bmass_conf = lb::env_get("BMASS_CONF") && std::atoi(lb::env_get("BMASS_CONF")) != 0;
+            static const float bmass_tau = bmass_env("BMASS_TAU", "MOE_BMASS_TAU") ? (float)std::atof(bmass_env("BMASS_TAU", "MOE_BMASS_TAU")) : 0.20f;
+            static const float bmass_surv = bmass_env("BMASS_SURV", "MOE_BMASS_SURV") ? (float)std::atof(bmass_env("BMASS_SURV", "MOE_BMASS_SURV")) : 0.85f;
+            static const int bmass_mink = bmass_env("BMASS_MINK", "MOE_BMASS_MINK") ? std::max(1, std::atoi(bmass_env("BMASS_MINK", "MOE_BMASS_MINK"))) : 4;
+            static const int bmass_edge = bmass_env("BMASS_EDGE", "MOE_BMASS_EDGE") ? std::max(0, std::atoi(bmass_env("BMASS_EDGE", "MOE_BMASS_EDGE"))) : 4;
+            static const int bmass_prot = bmass_env("BMASS_PROT", "MOE_BMASS_PROT") ? std::max(0, std::atoi(bmass_env("BMASS_PROT", "MOE_BMASS_PROT"))) : 1;
+            if (bmass_on && Tc >= 2 && T < 16 && !lscratch_.fast_prefill && E <= 256 &&
+                moe_layer_ >= bmass_edge && moe_layer_ < cfg_.num_layers - bmass_edge) {
+                const bool use_conf = bmass_conf && (int)verify_reach_.size() >= Tc;
+                int cnt[256] = {};
+                float bm[256] = {};
+                float ws = 1.f;
+                for (int t = 0; t < Tc; t++) {
+                    const float w_t = use_conf ? verify_reach_[t] : ws;
+                    for (int j = 0; j < moe_tk_n_[t]; j++) {
+                        const int e = moe_tk_e_[(size_t)t * KS + j];
+                        cnt[e]++;
+                        bm[e] += w_t * moe_tk_w_[(size_t)t * KS + j];
+                    }
+                    ws *= bmass_surv;
+                }
+                for (int t = bmass_prot; t < Tc; t++) {
+                    const int n0 = moe_tk_n_[t];
+                    if (n0 <= bmass_mink) continue;
+                    int kept = 0;
+                    float s_before = 0.f, s_after = 0.f;
+                    for (int j = 0; j < n0; j++) s_before += moe_tk_w_[(size_t)t * KS + j];
+                    for (int j = 0; j < n0; j++) {
+                        const int e = moe_tk_e_[(size_t)t * KS + j];
+                        const float wj = moe_tk_w_[(size_t)t * KS + j];
+                        if (kept < bmass_mink || cnt[e] >= 2 || bm[e] >= bmass_tau) {
+                            moe_tk_e_[(size_t)t * KS + kept] = e;
+                            moe_tk_w_[(size_t)t * KS + kept] = wj;
+                            s_after += wj;
+                            kept++;
+                        }
+                    }
+                    moe_tk_n_[t] = kept;
+                    if (kept < n0 && s_after > 0.f) {
+                        const float scale = s_before / s_after;
+                        for (int j = 0; j < kept; j++) moe_tk_w_[(size_t)t * KS + j] *= scale;
+                    }
+                }
+            }
+        }
+        if (tree_capture_ && moe_layer_ >= 0 && moe_layer_ < cfg_.num_layers && T < 16) {
+            const int L = cfg_.num_layers;
+            if (tree_tok_mask_.size() < (size_t)T * L * 4) tree_tok_mask_.assign((size_t)T * L * 4, 0ull);
+            for (int t = 0; t < Tc; t++) {
+                uint64_t* dst = &tree_tok_mask_[((size_t)(c0 + t) * L + moe_layer_) * 4];
+                dst[0] = dst[1] = dst[2] = dst[3] = 0;
+                for (int j = 0; j < moe_tk_n_[t]; j++) {
+                    const int e = moe_tk_e_[(size_t)t * KS + j];
+                    dst[e >> 6] |= 1ull << (e & 63);
+                }
+            }
+        }
         if (g_dump_prefix) if (FILE* fe = dump_file(2)) {
             for (int t = 0; t < Tc; t++) {
                 int ex[64]; const int n = moe_tk_n_[t];
@@ -262,7 +371,10 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
                 std::fwrite(ex, 4, K, fe); std::fwrite(&dbg_gap[t], 4, 1, fe);
             }
         }
-        if (T == 1) { moe_stat_sel_ += moe_tk_n_[0]; moe_stat_tok_++; }
+        pft.stop(); PfScope pfg(PF_MOE_ROUTE);
+        if (T <= 16 && moe_layer_ >= 0 && moe_layer_ < cfg_.num_layers) {
+            for (int t = 0; t < Tc; t++) { moe_stat_sel_ += moe_tk_n_[t]; moe_stat_tok_++; }
+        }
         for (int t = 0; t < Tc; t++)
             for (int j = 0; j < moe_tk_n_[t]; j++) {
                 auto& l = moe_list_[moe_tk_e_[(size_t)t * KS + j]];
@@ -272,10 +384,33 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
         // gather rows per expert (contiguous), offsets in routed-row units
         int tot = 0;
         { uint64_t m0 = 0, m1 = 0; long uq = 0;
-          for (int e = 0; e < E; e++) { moe_off_[e] = tot; const int ne = (int)moe_list_[e].size(); tot += ne; if (ne) { uq++; if (e < 64) m0 |= 1ull << e; else m1 |= 1ull << (e - 64); } }
+          for (int e = 0; e < E; e++) { moe_off_[e] = tot; const int ne = (int)moe_list_[e].size(); tot += ne; if (ne) { uq++; dg_exb(moe_layer_, e); if (e < 64) m0 |= 1ull << e; else m1 |= 1ull << (e - 64); } }
           if ((int)moe_mask_last_.size() < 2 * cfg_.num_layers) moe_mask_last_.assign(2 * (size_t)cfg_.num_layers, 0);
           if (moe_layer_ >= 0 && moe_layer_ < cfg_.num_layers) { moe_mask_last_[2 * moe_layer_] = m0; moe_mask_last_[2 * moe_layer_ + 1] = m1; }
-          moe_uniq_last_ += uq; }   // (E <= 128; chunked prefill forwards accumulate over chunks)
+          moe_uniq_last_ += uq;
+          if (dgs().audit_on && !lscratch_.fast_prefill && T < 16 && moe_layer_ >= 0 && moe_layer_ < cfg_.num_layers) {
+              DgState& ds = dgs();
+              const int nw64 = (E + 63) / 64;
+              if ((int)ds.ex_hits.size() != cfg_.num_layers * E) {
+                  ds.ex_hits.assign((size_t)cfg_.num_layers * E, 0);
+                  ds.prev_mask.assign((size_t)cfg_.num_layers * nw64, 0);
+              }
+              ds.audit_slots += tot;
+              ds.audit_uniq += uq;
+              uint64_t* pm = &ds.prev_mask[(size_t)moe_layer_ * nw64];
+              std::vector<uint64_t> cur(nw64, 0);
+              for (int e = 0; e < E; e++) {
+                  const int ne = (int)moe_list_[e].size();
+                  if (!ne) continue;
+                  ds.ex_hits[(size_t)moe_layer_ * E + e] += (uint32_t)ne;
+                  const uint64_t bit = 1ull << (e & 63);
+                  cur[e >> 6] |= bit;
+                  ds.audit_ov_tot++;
+                  if (pm[e >> 6] & bit) ds.audit_ov_hits++;
+              }
+              for (int w64 = 0; w64 < nw64; w64++) pm[w64] = cur[w64];
+          }
+        }   // (E <= 128; chunked prefill forwards accumulate over chunks)
         moe_off_[E] = tot;
         eh_.resize((size_t)tot * H); ey_.resize((size_t)tot * H);
         moe_g_.resize((size_t)tot * I); moe_u_.resize((size_t)tot * I); moe_t_.resize((size_t)tot * I);
@@ -287,6 +422,9 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
             apex_tok_.resize(tot);
             for (int e = 0; e < E; e++) for (int i = 0; i < (int)moe_list_[e].size(); i++) apex_tok_[moe_off_[e] + i] = moe_list_[e][i].first;
         }
+        dg_switch(DG_MOE_EXPERTS);
+        bool sh_fused = false;
+        float sh_gate_sc[16]{};
         if (apx && ao.flow && pool_.size() > 1) {
             apex_ex_.clear();
             for (int e = 0; e < E; e++) {
@@ -301,14 +439,92 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
                 const LayerWeights& nx = layers_[moe_layer_ + 1];
                 for (const LbLinear* lw : {&nx.q, &nx.k, &nx.v}) if (lw->is_nibble()) pf[npf++] = {lw->nib.w, (size_t)pad_rows(lw->m) * lw->n / 2};
             }
+            ApexShared sh;
+            const ApexShared* sh_ptr = nullptr;
+            if (w.shared && Tc == T && T <= 15 && w.sh_gate_w.is_nibble() && w.sh_up.is_nibble() && w.sh_down.is_nibble() &&
+                w.sh_gate_w.bias.empty() && w.sh_up.bias.empty() && w.sh_down.bias.empty() &&
+                H % 128 == 0 && I % 128 == 0 && H % 64 == 0 && I % 64 == 0 && !use_res == false) {
+                const int sh_I = cfg_.shared_expert_inter;
+                if (sh_I == I) {
+                    hy_sg_.resize((size_t)T * sh_I); hy_su_.resize((size_t)T * sh_I);
+                    hy_st_.resize((size_t)T * sh_I); hy_sy_.resize((size_t)T * H);
+                    sh.gate = &w.sh_gate_w; sh.up = &w.sh_up; sh.down = &w.sh_down; sh.router = w.sh_router;
+                    sh.g = hy_sg_.data(); sh.u = hy_su_.data(); sh.tm = hy_st_.data(); sh.y = hy_sy_.data();
+                    sh.gate_sc = sh_gate_sc;
+                    sh.tile_act = get_nibble_act_tile() || lscratch_.tile_act;
+                    sh_ptr = &sh;
+                    sh_fused = true;
+                    sh_done_in_moe_ = true;
+                }
+            }
             if (!apex_flow_) apex_flow_.reset(apex_flow_new());
             psq.stop();
-            { ProfScope p10(10); apex_moe_flow(*apex_flow_, apex_ex_.data(), (int)apex_ex_.size(), hc, Tc, H, I, apex_hp_, isa_, pool_, pf, npf); }
+            { ProfScope p10(10); apex_moe_flow(*apex_flow_, apex_ex_.data(), (int)apex_ex_.size(), hc, Tc, H, I, apex_hp_, isa_, pool_, pf, npf, sh_ptr); }
+        } else {
+        static const bool mtp_nib_fuse = !lb::env_get("MTP_NIB_FUSE") || std::atoi(lb::env_get("MTP_NIB_FUSE")) != 0;
+        bool nib_t1 = mtp_nib_fuse && T == 1 && Tc == 1 && !apx && !lscratch_.fast_prefill && !gpu_be_ && !teal_mode_ &&
+                      !(shadow_full > 0 && !shadow_mask.empty()) && !get_nibble_act_tile() && pool_.size() > 1 && tot > 0 && tot <= 15 &&
+                      H % 128 == 0 && I % 128 == 0 && H % 64 == 0 && I % 64 == 0;
+        for (int e = 0; nib_t1 && e < E; e++)
+            nib_t1 = moe_list_[e].empty() ||
+                     (w.egate[e].is_nibble() && w.eup[e].is_nibble() && w.edown[e].is_nibble() &&
+                      w.egate[e].bias.empty() && w.eup[e].bias.empty() && w.edown[e].bias.empty() &&
+                      w.egate[e].n == H && w.eup[e].n == H && w.edown[e].n == I && w.egate[e].m == I && w.eup[e].m == I && w.edown[e].m == H);
+        if (nib_t1) {
+            apex_ex_.clear();
+            for (int e = 0; e < E; e++) {
+                const int n = (int)moe_list_[e].size();
+                if (n == 0) continue;
+                const size_t off = (size_t)moe_off_[e];
+                apex_ex_.push_back({&w.egate[e], &w.eup[e], &w.edown[e], n, nullptr, &moe_g_[off * I], &moe_u_[off * I], &moe_t_[off * I], &ey_[off * H]});
+            }
+            ApexShared sh;
+            const ApexShared* sh_ptr = nullptr;
+            if (w.shared && cfg_.shared_expert_inter == I && w.sh_gate_w.is_nibble() && w.sh_up.is_nibble() && w.sh_down.is_nibble() &&
+                w.sh_gate_w.bias.empty() && w.sh_up.bias.empty() && w.sh_down.bias.empty() && use_res) {
+                hy_sg_.resize((size_t)I); hy_su_.resize((size_t)I);
+                hy_st_.resize((size_t)I); hy_sy_.resize((size_t)H);
+                sh.gate = &w.sh_gate_w; sh.up = &w.sh_up; sh.down = &w.sh_down; sh.router = w.sh_router;
+                sh.g = hy_sg_.data(); sh.u = hy_su_.data(); sh.tm = hy_st_.data(); sh.y = hy_sy_.data();
+                sh.gate_sc = sh_gate_sc;
+                sh_ptr = &sh;
+                sh_fused = true;
+                sh_done_in_moe_ = true;
+            }
+            psq.stop(); pfg.stop();
+            { ProfScope p10(10); nibble_moe_t1_fused(apex_ex_.data(), (int)apex_ex_.size(), hc, H, I, isa_, pool_, sh_ptr); }
         } else {
         if (apx) {   // APEX_PREP: quantise every token of h once; the gate/up jobs read these planes (no gather)
             apex_hp_.resize(Tc, H);
             if (Tc <= 2) for (int t = 0; t < Tc; t++) apex_hp_.run(hc, t);
             else pool_.run(Tc, [&](int t) { apex_hp_.run(hc, t); });
+        }
+        // exp_42: tiled IQ prefill: quantise every token of this chunk ONCE (biased int8 rows) instead of once per (token, expert); the gate / up jobs read the rows through the token map
+        SharedQ sqv;
+        bool use_shq = false;
+        {
+            static const bool shq_env = !lb::env_get("IQ_SHAREQ") || std::atoi(lb::env_get("IQ_SHAREQ")) != 0;
+            use_shq = shq_env && !apx && !gpu_be_ && lscratch_.tile_act && isa_ != Isa::Scalar && tot > 0 && Tc >= 8 && H % 256 == 0;
+            for (int e = 0; use_shq && e < E; e++)
+                if (!moe_list_[e].empty()) use_shq = w.egate[e].is_qk() && w.eup[e].is_qk() && iq_bias_ok(w.egate[e].qk.type) && iq_bias_ok(w.eup[e].qk.type) &&
+                                                     w.egate[e].n == H && w.eup[e].n == H && w.egate[e].m % 8 == 0 && w.eup[e].m % 8 == 0;
+        }
+        if (use_shq) {
+            const int nsbq = H / 256;
+            const size_t stride = (size_t)H + 64;   // row stride padded by one cache line: tokens at 2 KB multiples would fight over the same L1 sets
+            shq_q_.resize((size_t)Tc * stride);
+            shq_ss_.resize((size_t)Tc * nsbq);
+            moe_tokidx_.resize((size_t)tot);
+            ProfScope psq2(9);
+            pool_.run(Tc, [&](int t) {
+                for (int b = 0; b < nsbq; b++) {
+                    int8_t* dst = &shq_q_[(size_t)t * stride + (size_t)b * 256];
+                    shq_ss_[(size_t)t * nsbq + b] = quantize_activations_i8(hc + (size_t)t * H + (size_t)b * 256, 256, 256, dst);
+                    iq_bias_i8(dst, 256);
+                }
+            });
+            for (int e = 0; e < E; e++) for (int i = 0; i < (int)moe_list_[e].size(); i++) moe_tokidx_[moe_off_[e] + i] = moe_list_[e][i].first;
+            sqv.q = shq_q_.data(); sqv.ss = shq_ss_.data(); sqv.stride = stride;
         }
         moe_jobs_.clear();
         for (int e = 0; e < E; e++) {
@@ -316,21 +532,22 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
             const int n = (int)list.size();
             if (n == 0) continue;
             LinJob jb;
+            if (use_shq) { jb.sq = &sqv; jb.ptok = &moe_tokidx_[moe_off_[e]]; }
             jb.nw = 2; jb.w[0] = &w.egate[e]; jb.w[1] = &w.eup[e];
             jb.x = &eh_[(size_t)moe_off_[e] * H]; jb.T = n;
             if (apx) { jb.prep = &apex_hp_; jb.ptok = &apex_tok_[moe_off_[e]]; }
             jb.y[0] = &moe_g_[(size_t)moe_off_[e] * I]; jb.y[1] = &moe_u_[(size_t)moe_off_[e] * I];
             moe_jobs_.push_back(jb);
         }
-        if (apx) {}   // the jobs read apex_hp_
+        if (apx || use_shq) {}   // the jobs read apex_hp_ / the shared rows
         else if (tot > 1) pool_.run(E, [&](int e) {
             const auto& list = moe_list_[e];
             for (int i = 0; i < (int)list.size(); i++) std::memcpy(&eh_[(size_t)(moe_off_[e] + i) * H], hc + (size_t)list[i].first * H, (size_t)H * 4);
         });
         else for (int e = 0; e < E; e++) for (int i = 0; i < (int)moe_list_[e].size(); i++) std::memcpy(&eh_[(size_t)(moe_off_[e] + i) * H], hc + (size_t)moe_list_[e][i].first * H, (size_t)H * 4);
-        psq.stop();
-        { ProfScope p10(10); run_moe_jobs(); }
-        { ProfScope p11(11);
+        psq.stop(); pfg.stop();
+        { PfScope pf(PF_MOE_GATEUP); ProfScope p10(10); run_moe_jobs(); }
+        { PfScope pf(PF_MOE_SILU); ProfScope p11(11);
           const size_t nel = (size_t)tot * I, sl = 4096;
           if (nel <= 2 * sl) silu_mul(moe_g_.data(), moe_u_.data(), (int)nel, moe_t_.data());
           else pool_.run((int)((nel + sl - 1) / sl), [&](int ci) { const size_t a = ci * sl, b = std::min(nel, a + sl); silu_mul(&moe_g_[a], &moe_u_[a], (int)(b - a), &moe_t_[a]); });
@@ -355,10 +572,11 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
             jb.y[0] = &ey_[(size_t)moe_off_[e] * H];
             moe_jobs_.push_back(jb);
         }
-        { ProfScope p12(12); run_moe_jobs(); }
+        { PfScope pf(PF_MOE_DOWN); ProfScope p12(12); run_moe_jobs(); }
+        }
         }   // end of the barrier path
-        ProfScope p13(13);
-        pool_.run(Tc, [&](int t) {   // per token: experts in ascending order (same summation order as the per-expert loop)
+        ProfScope p13(13); PfScope pfc(PF_MOE_COMBINE); dg_switch(DG_MOE_COMBINE);
+        auto combine_fn = [&](int t) {   // per token: experts in ascending order (same summation order as the per-expert loop)
             int ex[64], ix[64], n = moe_tk_n_[t];
             float wt[64];
             for (int j = 0; j < n; j++) { ex[j] = moe_tk_e_[(size_t)t * KS + j]; ix[j] = moe_tk_i_[(size_t)t * KS + j]; wt[j] = moe_tk_w_[(size_t)t * KS + j]; }
@@ -369,7 +587,13 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
                 const float* y = &ey_[(size_t)(moe_off_[ex[j]] + ix[j]) * H];
                 for (int c = 0; c < H; c++) o[c] += wt[j] * y[c];
             }
-        });
+            if (sh_fused) {
+                const float g = sh_gate_sc[t];
+                const float* sy = &hy_sy_[(size_t)t * H];
+                for (int c = 0; c < H; c++) o[c] += g * sy[c];
+            }
+        };
+        if (Tc == 1) combine_fn(0); else pool_.run(Tc, combine_fn);
     }
 }
 
@@ -461,7 +685,9 @@ void Transformer::attention(int layer, const float* q, int T, int start, float* 
     static const bool old_attn = lb::env_get("ATTN_OLD") != nullptr;   // A/B switch: the per-head float x int8 reference kernel
     static const bool attn_check = lb::env_get("ATTN_CHECK") != nullptr;   // debug: new kernel vs old kernel vs fp64 reference on the real q/KV (stderr)
     static const double attn_jitter = lb::env_get("ATTN_JITTER") ? std::atof(lb::env_get("ATTN_JITTER")) : 0.0;   // debug: old kernel + relative noise of this size (noise control)
-    const bool gqa_ok = i8 && hd == 128 && kv_.nb == 8 && (group == 1 || group == 2 || group == 4 || group == 8) && cpu_has_f16c_fma();
+    static const bool gqa256_ = lb::env_get("ATTN_GQA256") && std::atoi(lb::env_get("ATTN_GQA256")) != 0;   // near-identical (online-softmax) kernel, opt-in
+    static const bool exact256 = !lb::env_get("ATTN_EXACT") || std::atoi(lb::env_get("ATTN_EXACT")) != 0;   // bit-identical head-sharing kernel for prefill-sized T   // exp_42: head_dim 256 grouped-query kernel (A/B switch)
+    const bool gqa_ok = i8 && ((hd == 128 && kv_.nb == 8) || (hd == 256 && kv_.nb == 16 && gqa256_)) && (group == 1 || group == 2 || group == 4 || group == 8) && cpu_has_f16c_fma();
     if (gqa_ok && !old_attn && !attn_force_old_) {
         attention_gqa(layer, q, T, start, out);
         if (attn_check) {
@@ -491,6 +717,16 @@ void Transformer::attention(int layer, const float* q, int T, int start, float* 
             }
             std::fprintf(stderr, "[attn-check] layer %d T %d start %d: rel L2 err vs fp64 new worst %.3g mean %.3g | old worst %.3g mean %.3g | new-vs-old worst %.3g\n", layer, T, start, wn, sn / cnt, wo, so / cnt, wno);
         }
+        return;
+    }
+    if (exact256 && T >= 8 && i8 && hd == 256 && kv_.nb == 16 && group <= 8 && !attn_force_old_ && attn_jitter == 0.0 && cpu_has_f16c_fma()) {
+        pool_.run(T * KVH, [&](int ti) {
+            const int g = ti % KVH, t = T - 1 - ti / KVH, pos = start + t;   // longest contexts first
+            static thread_local std::vector<float> scr;
+            const size_t base = ((size_t)layer * KVH + g) * kv_.max_seq;
+            attn_exact_hd256(group, q + ((size_t)t * H + (size_t)g * group) * 256, &kv_.k8[base * 256], &kv_.ks[base * 16], &kv_.v8[base * 256], &kv_.vs[base * 16], pos + 1, scale,
+                             out + ((size_t)t * H + (size_t)g * group) * 256, scr);
+        });
         return;
     }
     pool_.run(T * H, [&](int task) {
@@ -541,20 +777,24 @@ void Transformer::attention(int layer, const float* q, int T, int start, float* 
 // as separate tasks (flash-decoding style; the last finisher of a (token, kv-head) merges), otherwise one task walks all chunks of its (token, kv-head).
 void Transformer::attention_gqa(int layer, const float* q, int T, int start, float* out) {
     const int H = cfg_.num_heads, KVH = cfg_.num_kv_heads, G = H / KVH;
-    constexpr int kCS = 128, kPart = 16 + 8 * 128;
-    const float scale = cfg_.attention_scale();   // head_dim == 128 here
+    constexpr int kCS = 128;
+    const int HD = cfg_.head_dim, NBK = kv_.nb, kPart = 16 + 8 * HD;   // head_dim 128 (nb 8) or 256 (nb 16)
+    const float scale = cfg_.attention_scale();
     const int maxn = (start + T - 1) / kCS + 1;
-    const bool split = (long)T * KVH < 4L * pool_.size() && maxn > 1;
+    static const bool attn_kvbatch = !lb::env_get("ATTN_KVBATCH") || std::atoi(lb::env_get("ATTN_KVBATCH")) != 0;
+    const int nfull = (start + 1) / kCS;
+    const bool use_kvb = attn_kvbatch && T >= 2 && T <= 16 && nfull >= 1;
+    const bool split = use_kvb || ((long)T * KVH < 4L * pool_.size() && maxn > 1);
     if (split) { attn_part_.resize((size_t)T * KVH * maxn * kPart); attn_cnt_.assign((size_t)T * KVH, 0); }
     auto chunk = [&](int t, int g, int c, float* part) {
         const int n = std::min(kCS, start + t + 1 - c * kCS);
         static thread_local std::vector<float> scr, qs;
-        scr.resize((size_t)kCS * 8 + 32 * 128 + 64);
-        qs.resize((size_t)G * 128);
-        const float* qh = q + ((size_t)t * H + (size_t)g * G) * 128;
-        for (int i = 0; i < G * 128; i++) qs[i] = qh[i] * scale;
+        scr.resize((size_t)kCS * 8 + 32 * HD + 64);
+        qs.resize((size_t)G * HD);
+        const float* qh = q + ((size_t)t * H + (size_t)g * G) * HD;
+        for (int i = 0; i < G * HD; i++) qs[i] = qh[i] * scale;
         const size_t base = ((size_t)layer * KVH + g) * kv_.max_seq + (size_t)c * kCS;
-        attn_gqa_chunk(G, qs.data(), &kv_.k8[base * 128], &kv_.ks[base * 8], &kv_.v8[base * 128], &kv_.vs[base * 8], n, part, part + 8, part + 16, scr.data());
+        attn_gqa_chunk_hd(HD, G, qs.data(), &kv_.k8[base * HD], &kv_.ks[base * NBK], &kv_.v8[base * HD], &kv_.vs[base * NBK], n, part, part + 8, part + 16, scr.data());
     };
     auto merge = [&](float* run, const float* p) {
         for (int h = 0; h < G; h++) {
@@ -562,19 +802,67 @@ void Transformer::attention_gqa(int layer, const float* q, int T, int start, flo
             const float a1 = std::exp(run[h] - mn), a2 = std::exp(p[h] - mn);
             run[8 + h] = run[8 + h] * a1 + p[8 + h] * a2;
             run[h] = mn;
-            float* ra = run + 16 + h * 128;
-            const float* pa = p + 16 + h * 128;
-            for (int d = 0; d < 128; d++) ra[d] = ra[d] * a1 + pa[d] * a2;
+            float* ra = run + 16 + h * HD;
+            const float* pa = p + 16 + h * HD;
+            for (int d = 0; d < HD; d++) ra[d] = ra[d] * a1 + pa[d] * a2;
         }
     };
     auto finish = [&](int t, int g, const float* run) {
         for (int h = 0; h < G; h++) {
             const float inv = 1.f / run[8 + h];
-            float* o = out + ((size_t)t * H + (size_t)g * G + h) * 128;
-            for (int d = 0; d < 128; d++) o[d] = run[16 + h * 128 + d] * inv;
+            float* o = out + ((size_t)t * H + (size_t)g * G + h) * HD;
+            for (int d = 0; d < HD; d++) o[d] = run[16 + h * HD + d] * inv;
         }
     };
-    if (split) {
+    auto finish_if_last = [&](int t, int g) {
+        const int tg = t * KVH + g, nc = (start + t) / kCS + 1;
+        if (__atomic_add_fetch(&attn_cnt_[tg], 1, __ATOMIC_ACQ_REL) != nc) return;
+        static thread_local std::vector<float> run;
+        run.resize(kPart);
+        std::memcpy(run.data(), &attn_part_[(size_t)tg * maxn * kPart], kPart * 4);
+        for (int cc = 1; cc < nc; cc++) merge(run.data(), &attn_part_[((size_t)tg * maxn + cc) * kPart]);
+        finish(t, g, run.data());
+    };
+    if (use_kvb) {
+        const int nfull_tasks = KVH * nfull, tail_chunks = maxn - nfull;
+        pool_.run(nfull_tasks + T * KVH * tail_chunks, [&](int ti) {
+            if (ti < nfull_tasks) {
+                const int c = ti % nfull, g = ti / nfull;
+                const size_t base = ((size_t)layer * KVH + g) * kv_.max_seq + (size_t)c * kCS;
+                static thread_local std::vector<float> scr, qs, m_b, l_b, a_b;
+                const int bmax = std::min(8, T);
+                scr.resize((size_t)bmax * kCS * 8 + 32 * HD + 64);
+                qs.resize((size_t)bmax * G * HD);
+                m_b.resize((size_t)bmax * 8); l_b.resize((size_t)bmax * 8);
+                a_b.resize((size_t)bmax * G * HD);
+                for (int t0 = 0; t0 < T; t0 += 8) {
+                    const int bt = std::min(8, T - t0);
+                    for (int dt = 0; dt < bt; dt++) {
+                        const float* qh = q + ((size_t)(t0 + dt) * H + (size_t)g * G) * HD;
+                        float* dst = &qs[(size_t)dt * G * HD];
+                        for (int i = 0; i < G * HD; i++) dst[i] = qh[i] * scale;
+                    }
+                    attn_gqa_chunk_batch_hd(HD, G, bt, qs.data(), &kv_.k8[base * HD], &kv_.ks[base * NBK],
+                                            &kv_.v8[base * HD], &kv_.vs[base * NBK], kCS,
+                                            m_b.data(), l_b.data(), a_b.data(), scr.data());
+                    for (int dt = 0; dt < bt; dt++) {
+                        float* part = &attn_part_[((size_t)(t0 + dt) * KVH + g) * maxn * kPart + (size_t)c * kPart];
+                        std::memcpy(part, &m_b[(size_t)dt * 8], 8 * 4);
+                        std::memcpy(part + 8, &l_b[(size_t)dt * 8], 8 * 4);
+                        std::memcpy(part + 16, &a_b[(size_t)dt * G * HD], (size_t)G * HD * 4);
+                    }
+                }
+                for (int t = 0; t < T; t++) finish_if_last(t, g);
+            } else {
+                const int ri = ti - nfull_tasks;
+                const int c = nfull + ri % tail_chunks, tg = ri / tail_chunks, g = tg % KVH, t = tg / KVH;
+                const int nc = (start + t) / kCS + 1;
+                if (c >= nc) return;
+                chunk(t, g, c, &attn_part_[((size_t)tg * maxn + c) * kPart]);
+                finish_if_last(t, g);
+            }
+        });
+    } else if (split) {
         pool_.run(T * KVH * maxn, [&](int ti) {
             const int c = ti % maxn, tg = ti / maxn, g = tg % KVH, t = tg / KVH;
             const int nc = (start + t) / kCS + 1;
@@ -720,6 +1008,202 @@ static void head2_dots_avx2(const uint8_t* w2, const uint16_t* sm, int rows, int
         out[r] = _mm_cvtss_f32(lo);
     }
 }
+
+// Prefetch one 2-bit row (all 8 cache lines of h2 + sm + wo).
+static inline void prefetch_head2_row(const uint8_t* w2, const uint16_t* sm, const int8_t* wo, int hq, int NG, int K, int rn) {
+    const uint8_t* pn = w2 + (size_t)rn * hq;
+    for (int off = 0; off < 512; off += 64) _mm_prefetch((const char*)(pn + off), _MM_HINT_T0);
+    _mm_prefetch((const char*)(sm + (size_t)rn * 2 * NG), _MM_HINT_T0);
+    if (K > 0) _mm_prefetch((const char*)(wo + (size_t)rn * K), _MM_HINT_T0);
+}
+
+// Single-row 2-bit asymmetric scorer (shared by sparse Tl=1 and coalesced Tl>1 Stage-2 paths).
+__attribute__((target("avx2,fma,f16c")))
+static inline float head2_one_row_avx2(const uint8_t* w2, const uint16_t* sm, int r, int NG, int hq,
+                                       const int8_t* x, const float* xg, float xs,
+                                       const int8_t* wo, const int16_t* xo, int K, float xos, float rs) {
+    const __m256i m3 = _mm256_set1_epi8(3), ones = _mm256_set1_epi16(1);
+    const uint8_t* p = w2 + (size_t)r * hq;
+    const uint16_t* s = sm + (size_t)r * 2 * NG;
+    __m256 acc0 = _mm256_setzero_ps(), acc1 = acc0;
+    for (int g0 = 0; g0 < NG; g0 += 8) {
+        const __m256 sv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(s + g0)));
+        acc1 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(s + NG + g0))), _mm256_loadu_ps(xg + g0), acc1);
+        for (int j = 0; j < 8; j += 2) {
+#define H2RGRP(J, A) { const int g = g0 + (J); const __m256i w = _mm256_loadu_si256((const __m256i*)(p + (size_t)g * 32)); const int8_t* xx = x + (size_t)g * 128; \
+            __m256i t = _mm256_maddubs_epi16(_mm256_and_si256(w, m3), _mm256_loadu_si256((const __m256i*)xx)); \
+            t = _mm256_add_epi16(t, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(w, 2), m3), _mm256_loadu_si256((const __m256i*)(xx + 32)))); \
+            t = _mm256_add_epi16(t, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(w, 4), m3), _mm256_loadu_si256((const __m256i*)(xx + 64)))); \
+            t = _mm256_add_epi16(t, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(w, 6), m3), _mm256_loadu_si256((const __m256i*)(xx + 96)))); \
+            A = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(t, ones)), _mm256_permutevar8x32_ps(sv, _mm256_set1_epi32(J)), A); }
+            H2RGRP(j, acc0) H2RGRP(j + 1, acc1)
+#undef H2RGRP
+        }
+    }
+    __m256 a = _mm256_mul_ps(_mm256_add_ps(acc0, acc1), _mm256_set1_ps(xs));
+    if (K > 0) {
+        __m256i io = _mm256_setzero_si256();
+        const int8_t* pw = wo + (size_t)r * K;
+        for (int k = 0; k < K; k += 16)
+            io = _mm256_add_epi32(io, _mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(pw + k))), _mm256_loadu_si256((const __m256i*)(xo + k))));
+        a = _mm256_fmadd_ps(_mm256_cvtepi32_ps(io), _mm256_set1_ps(xos * rs), a);
+    }
+    __m128 lo = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps(a, 1));
+    lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
+    lo = _mm_add_ss(lo, _mm_movehdup_ps(lo));
+    return _mm_cvtss_f32(lo);
+}
+
+// Sparse 2-bit asymmetric scorer for selected candidate row indices (identical arithmetic to head2_dots_avx2).
+__attribute__((target("avx2,fma,f16c")))
+static void head2_rows_avx2(const uint8_t* w2, const uint16_t* sm, const int* row_ids, int n_ids, int H, const int8_t* x, const float* xg, float xs,
+                            const int8_t* wo, const int16_t* xo, int K, float xos, const float* rsc, float* out) {
+    const int NG = H / 128, hq = H / 4;
+    for (int idx = 0; idx < n_ids; idx++) {
+        if (idx + 4 < n_ids) prefetch_head2_row(w2, sm, wo, hq, NG, K, row_ids[idx + 4]);
+        const int r = row_ids[idx];
+        out[idx] = head2_one_row_avx2(w2, sm, r, NG, hq, x, xg, xs, wo, xo, K, xos, rsc ? rsc[r] : 1.f);
+    }
+}
+
+__attribute__((target("avx2")))
+static void screen1_bins_avx2(const float* s, int n, float mx, float inv, int* bin, uint32_t* hist, int kBins) {
+    const __m256 vmx = _mm256_set1_ps(mx), vinv = _mm256_set1_ps(inv);
+    const __m256i v0 = _mm256_setzero_si256(), vmaxb = _mm256_set1_epi32(kBins - 1);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256i b = _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_sub_ps(vmx, _mm256_loadu_ps(s + i)), vinv));
+        b = _mm256_min_epi32(vmaxb, _mm256_max_epi32(v0, b));
+        _mm256_storeu_si256((__m256i*)(bin + i), b);
+    }
+    for (; i < n; i++) {
+        int b = (int)((mx - s[i]) * inv);
+        bin[i] = b < 0 ? 0 : (b >= kBins ? kBins - 1 : b);
+    }
+    for (int k = 0; k < n; k++) hist[(size_t)bin[k]]++;
+}
+
+__attribute__((target("avx2")))
+static void screen1_collect_avx2(const int* bin, int r_start, int n, int cut, std::vector<int>& out) {
+    const __m256i vc = _mm256_set1_epi32(cut);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        int m = ~_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(_mm256_loadu_si256((const __m256i*)(bin + i)), vc))) & 255;
+        while (m) {
+            out.push_back(r_start + i + __builtin_ctz(m));
+            m &= m - 1;
+        }
+    }
+    for (; i < n; i++) if (bin[i] <= cut) out.push_back(r_start + i);
+}
+
+__attribute__((target("avx2")))
+static void screen1_collect_f32_avx2(const float* s, int r_start, int n, float thr, std::vector<int>& out) {
+    const __m256 vthr = _mm256_set1_ps(thr);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        int m = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(s + i), vthr, _CMP_GE_OQ));
+        while (m) {
+            out.push_back(r_start + i + __builtin_ctz(m));
+            m &= m - 1;
+        }
+    }
+    for (; i < n; i++) if (s[i] >= thr) out.push_back(r_start + i);
+}
+
+__attribute__((target("avx2")))
+static inline __m256 screen1_out_lookup_avx2(__m256i cur, const float* tbl, __m256 vsignbit) {
+    const __m256i m = _mm256_srai_epi32(_mm256_slli_epi32(cur, 28), 31);
+    const __m256i idx = _mm256_xor_si256(cur, m);
+    const __m256 val = _mm256_permutevar8x32_ps(_mm256_load_ps(tbl), idx);
+    return _mm256_xor_ps(val, _mm256_and_ps(_mm256_castsi256_ps(m), vsignbit));
+}
+
+__attribute__((target("avx2")))
+static void screen1_score_hist_avx2(const int32_t* dt, int nr, const uint32_t* h1_out, const float* h1_alpha,
+                                    float xs, const float (*out_lut)[16], int nout_g,
+                                    float hi, float inv, int kBins, float* e, uint32_t* lh,
+                                    float* mn_io, float* mx_io) {
+    float mn = *mn_io, mx = *mx_io;
+    int i = 0;
+    if (nout_g == 8) {
+        alignas(32) float tbl8[8][8];
+        for (int g = 0; g < 8; g++) std::memcpy(tbl8[g], out_lut[g], 8 * sizeof(float));
+        const __m256 vsignbit = _mm256_castsi256_ps(_mm256_set1_epi32((int)0x80000000u));
+        const __m256 vxs = _mm256_set1_ps(xs);
+        const __m256 vhi = _mm256_set1_ps(hi), vinv = _mm256_set1_ps(inv);
+        const __m256i vzero = _mm256_setzero_si256(), vmaxb = _mm256_set1_epi32(kBins - 1);
+        __m256 vmn = _mm256_set1_ps(mn), vmx = _mm256_set1_ps(mx);
+        for (; i + 8 <= nr; i += 8) {
+            __m256i cur = _mm256_loadu_si256((const __m256i*)(h1_out + i));
+            const __m256 v0 = screen1_out_lookup_avx2(cur, tbl8[0], vsignbit); cur = _mm256_srli_epi32(cur, 4);
+            const __m256 v1 = screen1_out_lookup_avx2(cur, tbl8[1], vsignbit); cur = _mm256_srli_epi32(cur, 4);
+            const __m256 s01 = _mm256_add_ps(v0, v1);
+            const __m256 v2 = screen1_out_lookup_avx2(cur, tbl8[2], vsignbit); cur = _mm256_srli_epi32(cur, 4);
+            const __m256 v3 = screen1_out_lookup_avx2(cur, tbl8[3], vsignbit); cur = _mm256_srli_epi32(cur, 4);
+            const __m256 s0123 = _mm256_add_ps(s01, _mm256_add_ps(v2, v3));
+            const __m256 v4 = screen1_out_lookup_avx2(cur, tbl8[4], vsignbit); cur = _mm256_srli_epi32(cur, 4);
+            const __m256 v5 = screen1_out_lookup_avx2(cur, tbl8[5], vsignbit); cur = _mm256_srli_epi32(cur, 4);
+            const __m256 s45 = _mm256_add_ps(v4, v5);
+            const __m256 v6 = screen1_out_lookup_avx2(cur, tbl8[6], vsignbit); cur = _mm256_srli_epi32(cur, 4);
+            const __m256 v7 = screen1_out_lookup_avx2(cur, tbl8[7], vsignbit);
+            const __m256 od = _mm256_add_ps(s0123, _mm256_add_ps(s45, _mm256_add_ps(v6, v7)));
+            const __m256 dtf = _mm256_cvtepi32_ps(_mm256_loadu_si256((const __m256i*)(dt + i)));
+            const __m256 raw = _mm256_add_ps(_mm256_mul_ps(dtf, vxs), od);
+            const __m256 vv = _mm256_mul_ps(raw, _mm256_loadu_ps(h1_alpha + i));
+            _mm256_storeu_ps(e + i, vv);
+            vmn = _mm256_min_ps(vmn, vv);
+            vmx = _mm256_max_ps(vmx, vv);
+            __m256i vb = _mm256_cvttps_epi32(_mm256_mul_ps(_mm256_sub_ps(vhi, vv), vinv));
+            vb = _mm256_min_epi32(vmaxb, _mm256_max_epi32(vzero, vb));
+            alignas(32) int32_t bb[8];
+            _mm256_store_si256((__m256i*)bb, vb);
+            for (int k = 0; k < 8; k++) lh[bb[k]]++;
+        }
+        alignas(32) float mn8[8], mx8[8];
+        _mm256_store_ps(mn8, vmn);
+        _mm256_store_ps(mx8, vmx);
+        for (int k = 0; k < 8; k++) { mn = std::min(mn, mn8[k]); mx = std::max(mx, mx8[k]); }
+    }
+    for (; i < nr; i++) {
+        const uint32_t ob = h1_out[i];
+        float od = 0.f;
+        if (nout_g == 8) {
+            od = ((out_lut[0][ob & 15u] + out_lut[1][(ob >> 4) & 15u]) +
+                  (out_lut[2][(ob >> 8) & 15u] + out_lut[3][(ob >> 12) & 15u])) +
+                 ((out_lut[4][(ob >> 16) & 15u] + out_lut[5][(ob >> 20) & 15u]) +
+                  (out_lut[6][(ob >> 24) & 15u] + out_lut[7][ob >> 28]));
+        } else {
+            for (int g = 0; g < nout_g; g++) od += out_lut[g][(ob >> (4 * g)) & 15u];
+        }
+        const float v = ((float)dt[i] * xs + od) * h1_alpha[i];
+        e[i] = v;
+        mn = v < mn ? v : mn;
+        mx = v > mx ? v : mx;
+        int b = (int)((hi - v) * inv);
+        if (b < 0) b = 0; else if (b >= kBins) b = kBins - 1;
+        lh[b]++;
+    }
+    *mn_io = mn;
+    *mx_io = mx;
+}
+
+static inline void pack_h1_row_to_blk(const int8_t* w, int H, int ri, uint8_t* blk) {
+    const int pairs = H / 8;
+    for (int p = 0; p < pairs; p++) {
+        const int8_t* wp = w + (size_t)p * 8;
+        uint8_t b = 0;
+        b |= (uint8_t)((wp[0] >= 0) << 0);
+        b |= (uint8_t)((wp[1] >= 0) << 1);
+        b |= (uint8_t)((wp[2] >= 0) << 2);
+        b |= (uint8_t)((wp[3] >= 0) << 3);
+        b |= (uint8_t)((wp[4] >= 0) << 4);
+        b |= (uint8_t)((wp[5] >= 0) << 5);
+        b |= (uint8_t)((wp[6] >= 0) << 6);
+        b |= (uint8_t)((wp[7] >= 0) << 7);
+        blk[(size_t)p * kRowBlock + ri] = b;
+    }
+}
 #endif
 
 void Transformer::enable_screen_head(int bits) {
@@ -752,11 +1236,40 @@ void Transformer::enable_screen_head(int bits) {
         h2_.assign((size_t)V * hq, 0);
         h2_sm_.assign((size_t)V * 2 * NG, 0);
         h2o_.assign((size_t)V * std::max(K, 1), 0);
+        const bool want_s1 = !(lb::env_get("SCREEN1_OFF") && std::atoi(lb::env_get("SCREEN1_OFF")) != 0);
+        screen1_k1_ = lb::env_get("SCREEN1_K1") ? std::clamp(std::atoi(lb::env_get("SCREEN1_K1")), 256, V) : std::min(8192, V);
+        screen1_k2_ = lb::env_get("SCREEN1_K2") ? std::clamp(std::atoi(lb::env_get("SCREEN1_K2")), 16, screen1_k1_) : std::min(128, screen1_k1_);
+        screen1_mtp_k1_ = lb::env_get("MTP_K1") ? std::clamp(std::atoi(lb::env_get("MTP_K1")), 256, V) : std::min(1024, V);
+        screen1_mtp_k2_ = lb::env_get("MTP_K2") ? std::clamp(std::atoi(lb::env_get("MTP_K2")), 16, screen1_mtp_k1_) : std::min(64, screen1_mtp_k1_);
+        int mtp_v = lb::env_get("MTP_SCREEN_V") ? std::atoi(lb::env_get("MTP_SCREEN_V")) : 32768;
+        screen1_mtp_v_ = (mtp_v > 0 && mtp_v < V) ? std::max(256, mtp_v & ~255) : 0;
+        const bool build_s1 = want_s1 && K <= 32 && V > screen1_k1_ && V > screen1_mtp_k1_ && (H % 128) == 0;
+        if (build_s1) {
+            h1_lut_.assign(packed_weight_bytes(V, H), 0);
+            h1_out_.assign((size_t)V, 0u);
+            h1_alpha_.assign((size_t)V, 0.f);
+        }
         pool_.run((V + 255) / 256, [&](int ti) {
             const int r0 = ti * 256, r1 = std::min(V, r0 + 256);
+            std::vector<uint8_t> h1blk(build_s1 ? (size_t)(H / 8) * kRowBlock : 0, 0);
             for (int r = r0; r < r1; r++) {
                 const int8_t* w = w8 + (size_t)r * H;
                 const float rs = out_scale_f_.empty() ? 1.f : out_scale_f_[r];
+                if (build_s1) {
+                    double sa = 0.0;
+                    for (int i = 0; i < H; i++) sa += std::abs((int)w[i]);
+                    h1_alpha_[r] = (float)(sa / (double)H) * rs;
+                    uint32_t ob = 0;
+                    for (int k = 0; k < K; k++) if (w[h2_ch_[k]] >= 0) ob |= (1u << k);
+                    h1_out_[r] = ob;
+                    const int ri = r & (kRowBlock - 1);
+                    if (ri == 0) std::memset(h1blk.data(), 0, h1blk.size());
+                    pack_h1_row_to_blk(w, H, ri, h1blk.data());
+                    if (ri == kRowBlock - 1 || r + 1 == r1) {
+                        const size_t blk_bytes = h1blk.size();
+                        std::memcpy(&h1_lut_[(size_t)(r / kRowBlock) * blk_bytes], h1blk.data(), blk_bytes);
+                    }
+                }
                 double ww = 0.0, res = 0.0;
                 uint8_t* o = &h2_[(size_t)r * hq];
                 uint16_t* sm = &h2_sm_[(size_t)r * 2 * NG];
@@ -831,6 +1344,12 @@ void Transformer::enable_screen_head(int bits) {
                 h4_wn_[r] = rs * (float)std::sqrt(ww / H);
             }
         });
+        if (build_s1) {
+            double sa_sum = 0.0;
+            for (int r = 0; r < V; r++) sa_sum += (double)h1_alpha_[r];
+            h1_alpha_mean_ = V > 0 ? (float)(sa_sum / (double)V) : 0.f;
+        }
+        screen1_on_ = build_s1;
         screen_head_ = true;
         return;
     }
@@ -872,10 +1391,11 @@ void Transformer::screen_prep(const float* x, ScreenX* sx) const {
     if (screen_bits_ == 2) {   // outlier channels: int16 activations, scored exactly; the rest: int8 with its own (much finer) scale
         const int K = screen2_k_, NG = H / 128;
         sx->xo.assign(std::max(K, 16), 0);
+        sx->xo_f.resize(K);
         float mo = 0.f, mx = 0.f;
         double ss = 0.0, dd = 0.0;
         std::vector<uint8_t> isout(H, 0);
-        for (int k = 0; k < K; k++) { isout[h2_ch_[k]] = 1; mo = std::max(mo, std::fabs(x[h2_ch_[k]])); }
+        for (int k = 0; k < K; k++) { const int c = h2_ch_[k]; isout[c] = 1; sx->xo_f[k] = x[c]; mo = std::max(mo, std::fabs(x[c])); }
         for (int i = 0; i < H; i++) if (!isout[i]) { mx = std::max(mx, std::fabs(x[i])); ss += (double)x[i] * x[i]; }
         sx->xos = mo > 0.f ? mo / 32767.f : 1.f;
         for (int k = 0; k < K; k++) {
@@ -937,9 +1457,307 @@ void Transformer::screen_estimate(const float* hidden, float* est, float* sigma)
     });
 }
 
+// 2-level screen core: Stage 1 (1a 1-bit sign scan over all V, shared across Tl) -> top-K1 histogram ->
+// Stage 2 (sparse 2-bit rescore over K1) -> top-K2 -> Stage 3 (exact int8 dot products).
+void Transformer::screen_2lvl_run(const float* hidden, int Tl, const int* cand, float* logits_out,
+                                  std::vector<int>* s3_ids, std::vector<float>* s3_vals, bool count_dg, int k1, int k2,
+                                  int v_limit, const std::vector<int>* extra_ids, int* argmax_out) {
+#if defined(__x86_64__) || defined(_M_X64)
+    const int V = cfg_.vocab_size, H = cfg_.hidden_size, K = screen2_k_;
+    const int Vs = (v_limit > 0 && v_limit < V) ? std::max(256, v_limit & ~255) : V;
+    if (Tl < 1 || Tl > kMaxBatch) fail("screen_2lvl_run: invalid batch size");
+    const size_t lutTok = lut_bytes_per_token(H);
+    std::vector<ScreenX> sx(Tl);
+    AlignedVec<int8_t> luts((size_t)Tl * lutTok);
+    const int nout_g = (K + 3) / 4;
+    alignas(64) float out_lut[kMaxBatch][8][16];
+    for (int t = 0; t < Tl; t++) {
+        screen_prep(hidden + (size_t)t * H, &sx[t]);
+        build_luts(sx[t].xq.data(), H, &luts[(size_t)t * lutTok], false);
+        for (int g = 0; g < nout_g; g++) {
+            for (int m = 0; m < 16; m++) {
+                float s = 0.f;
+                for (int j = 0; j < 4; j++) {
+                    const int k = 4 * g + j;
+                    if (k < K) s += ((m >> j) & 1) ? sx[t].xo_f[k] : -sx[t].xo_f[k];
+                }
+                out_lut[t][g][m] = s;
+            }
+        }
+    }
+
+    constexpr int kBins = 2048;
+    float hi_est[kMaxBatch], inv_est[kMaxBatch];
+    for (int t = 0; t < Tl; t++) {
+        double ss_all = (double)sx[t].xn * sx[t].xn;
+        for (float v : sx[t].xo_f) ss_all += (double)v * v;
+        const float norm_all = (float)std::sqrt(ss_all);
+        const float sig = std::max(1e-6f, norm_all * (h1_alpha_mean_ > 0.f ? h1_alpha_mean_ : 1.f));
+        hi_est[t] = 16.f * sig;
+        const float lo = -8.f * sig;
+        inv_est[t] = (kBins - 1) / (hi_est[t] - lo);
+    }
+
+    if (count_dg) {
+        if (Tl == 1) dgs().head_scr1++;
+        else dgs().head_scrN++;
+        dg_switch(DG_HEAD_SCR);
+    }
+    scr_est_.resize((size_t)Tl * Vs);
+    const int nblk_total = (Vs + 255) / 256;
+    const int ntask = std::min(nblk_total, std::max(1, pool_.size()));
+    const size_t block_lut_stride = (size_t)(H / 8) * kRowBlock;
+    std::vector<float> tmin((size_t)ntask * Tl, 1e30f), tmax((size_t)ntask * Tl, -1e30f);
+    scr_lhist_.assign((size_t)ntask * Tl * kBins, 0);
+    pool_.run(ntask, [&](int ti) {
+        const int b0 = (ti * nblk_total) / ntask, b1 = ((ti + 1) * nblk_total) / ntask;
+        alignas(64) int32_t dot_chunk[kMaxBatch * 256];
+        float lmn[kMaxBatch], lmx[kMaxBatch];
+        for (int t = 0; t < Tl; t++) { lmn[t] = 1e30f; lmx[t] = -1e30f; }
+        for (int blk = b0; blk < b1; blk++) {
+            const int r0 = blk * 256, r1 = std::min(Vs, r0 + 256), nr = r1 - r0, nr_pad = pad_rows(nr);
+            const BinMatView sv{nr, H, h1_lut_.data() + (size_t)(r0 / kRowBlock) * block_lut_stride, nullptr, nullptr};
+            binary_gemv(Isa::Avx2, sv, luts.data(), Tl, dot_chunk);
+            for (int t = 0; t < Tl; t++) {
+                screen1_score_hist_avx2(&dot_chunk[(size_t)t * nr_pad], nr, &h1_out_[r0], &h1_alpha_[r0],
+                                        sx[t].xs, out_lut[t], nout_g, hi_est[t], inv_est[t], kBins,
+                                        &scr_est_[(size_t)t * Vs + r0], &scr_lhist_[((size_t)ti * Tl + t) * kBins],
+                                        &lmn[t], &lmx[t]);
+            }
+        }
+        for (int t = 0; t < Tl; t++) {
+            tmin[(size_t)ti * Tl + t] = lmn[t];
+            tmax[(size_t)ti * Tl + t] = lmx[t];
+        }
+    });
+
+    // Stage-1 histogram top-k1 threshold (1-pass when within estimated range; fallback 2nd-pass bin only for out-of-range tokens)
+    std::vector<std::vector<int>> s1_cand(Tl);
+    float thr[kMaxBatch];
+    bool need_fb[kMaxBatch] = {};
+    bool any_fb = false;
+    for (int t = 0; t < Tl; t++) {
+        uint32_t ghist[kBins] = {0};
+        for (int ti = 0; ti < ntask; ti++) {
+            const uint32_t* h = &scr_lhist_[((size_t)ti * Tl + t) * kBins];
+            for (int b = 0; b < kBins; b++) ghist[b] += h[b];
+        }
+        int c = 0;
+        uint32_t tot = 0;
+        for (; c < kBins - 1; c++) { tot += ghist[c]; if ((int)tot >= k1) break; }
+        if (c > 0 && c < kBins - 1 && (int)tot >= k1 && (int)tot <= k1 + 4096) {
+            thr[t] = hi_est[t] - ((float)(c + 1) + 0.05f) / inv_est[t];
+        } else {
+            need_fb[t] = true;
+            any_fb = true;
+        }
+    }
+    const int nt_h = std::min(std::max(1, pool_.size()), 12);
+    if (any_fb) {
+        scr_bin_.resize((size_t)Tl * Vs);
+        std::vector<uint32_t> fb_hist((size_t)nt_h * Tl * kBins, 0);
+        float mx_all[kMaxBatch], inv_fb[kMaxBatch];
+        for (int t = 0; t < Tl; t++) {
+            if (!need_fb[t]) continue;
+            float mn = 1e30f, mx = -1e30f;
+            for (int ti = 0; ti < ntask; ti++) { mn = std::min(mn, tmin[(size_t)ti * Tl + t]); mx = std::max(mx, tmax[(size_t)ti * Tl + t]); }
+            mx_all[t] = mx;
+            inv_fb[t] = (mx > mn) ? (kBins - 1) / (mx - mn) : 0.f;
+        }
+        pool_.run(nt_h, [&](int ci) {
+            const int r0 = (int)(((size_t)ci * Vs) / nt_h), r1 = (int)(((size_t)(ci + 1) * Vs) / nt_h), nr = r1 - r0;
+            for (int t = 0; t < Tl; t++) {
+                if (!need_fb[t]) continue;
+                screen1_bins_avx2(scr_est_.data() + (size_t)t * Vs + r0, nr, mx_all[t], inv_fb[t],
+                                  scr_bin_.data() + (size_t)t * Vs + r0, &fb_hist[((size_t)ci * Tl + t) * kBins], kBins);
+            }
+        });
+        for (int t = 0; t < Tl; t++) {
+            if (!need_fb[t]) continue;
+            uint32_t ghist[kBins] = {0};
+            for (int ci = 0; ci < nt_h; ci++) {
+                const uint32_t* h = &fb_hist[((size_t)ci * Tl + t) * kBins];
+                for (int b = 0; b < kBins; b++) ghist[b] += h[b];
+            }
+            int c = 0; uint32_t tot = 0;
+            for (; c < kBins - 1; c++) { tot += ghist[c]; if ((int)tot >= k1) break; }
+            thr[t] = mx_all[t] - ((float)(c + 1) + 0.05f) / inv_fb[t];
+        }
+    }
+    if (scr_chunk_cand_.size() < (size_t)nt_h * Tl) scr_chunk_cand_.resize((size_t)nt_h * Tl);
+    pool_.run(nt_h, [&](int ci) {
+        const int r0 = (int)(((size_t)ci * Vs) / nt_h), r1 = (int)(((size_t)(ci + 1) * Vs) / nt_h), nr = r1 - r0;
+        for (int t = 0; t < Tl; t++) {
+            auto& outv = scr_chunk_cand_[(size_t)ci * Tl + t];
+            outv.clear();
+            outv.reserve((size_t)k1 / nt_h + 128);
+            screen1_collect_f32_avx2(scr_est_.data() + (size_t)t * Vs + r0, r0, nr, thr[t], outv);
+        }
+    });
+    for (int t = 0; t < Tl; t++) {
+        size_t total_c = 0;
+        for (int ci = 0; ci < nt_h; ci++) total_c += scr_chunk_cand_[(size_t)ci * Tl + t].size();
+        s1_cand[t].reserve(total_c);
+        for (int ci = 0; ci < nt_h; ci++) {
+            const auto& cv = scr_chunk_cand_[(size_t)ci * Tl + t];
+            s1_cand[t].insert(s1_cand[t].end(), cv.begin(), cv.end());
+        }
+        if ((int)s1_cand[t].size() > k1 + 4096) {
+            const float* est_t = scr_est_.data() + (size_t)t * Vs;
+            std::nth_element(s1_cand[t].begin(), s1_cand[t].begin() + k1, s1_cand[t].end(),
+                             [&](int a, int b) { return est_t[a] > est_t[b] || (est_t[a] == est_t[b] && a < b); });
+            s1_cand[t].resize((size_t)k1);
+            std::sort(s1_cand[t].begin(), s1_cand[t].end());
+        }
+    }
+    if (extra_ids && !extra_ids->empty() && Vs < V) {
+        for (int t = 0; t < Tl; t++)
+            for (int id : *extra_ids)
+                if (id >= Vs && id < V) s1_cand[t].push_back(id);
+    }
+
+    // Stage 2: sparse 2-bit rescore on the Stage-1 candidates
+    struct S2Task { int t, off, n; };
+    std::vector<S2Task> s2_tasks;
+    std::vector<std::vector<float>> s2_val(Tl);
+    for (int t = 0; t < Tl; t++) {
+        const int m = (int)s1_cand[t].size();
+        s2_val[t].resize(m);
+        for (int off = 0; off < m; off += 128) s2_tasks.push_back({t, off, std::min(128, m - off)});
+    }
+    const float* rscale_ptr = out_scale_f_.empty() ? nullptr : out_scale_f_.data();
+    pool_.run((int)s2_tasks.size(), [&](int ti) {
+        const S2Task& tk = s2_tasks[ti];
+        const ScreenX& sxt = sx[tk.t];
+        head2_rows_avx2(h2_.data(), h2_sm_.data(), s1_cand[tk.t].data() + tk.off, tk.n, H,
+                        sxt.xq.data(), sxt.xg.data(), sxt.xs, h2o_.data(), sxt.xo.data(), K, sxt.xos, rscale_ptr,
+                        s2_val[tk.t].data() + tk.off);
+    });
+
+    if (count_dg) dg_switch(DG_HEAD_EXACT);
+
+    // Stage 2 top-k2 selection (parallel across Tl > 1)
+    std::vector<std::vector<int>> s3_cand(Tl);
+    auto select_k2 = [&](int t) {
+        const int m = (int)s1_cand[t].size();
+        const int kk2 = std::min(k2, m);
+        std::vector<std::pair<float, int>> pairs(m);
+        for (int i = 0; i < m; i++) pairs[i] = {s2_val[t][i], s1_cand[t][i]};
+        if (kk2 < m) {
+            std::nth_element(pairs.begin(), pairs.begin() + kk2, pairs.end(),
+                             [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+        }
+        s3_cand[t].resize(kk2);
+        for (int i = 0; i < kk2; i++) s3_cand[t][i] = pairs[i].second;
+        if (cand && cand[t] >= 0 && cand[t] < V) {
+            if (std::find(s3_cand[t].begin(), s3_cand[t].end(), cand[t]) == s3_cand[t].end()) s3_cand[t].push_back(cand[t]);
+        }
+    };
+    if (Tl == 1) select_k2(0);
+    else pool_.run(Tl, select_k2);
+
+    const int8_t* w8 = (const int8_t*)out_w_->data;
+    auto rscale = [&](int r) { return out_scale_f_.empty() ? 1.f : out_scale_f_[r]; };
+
+    // Stage 3: exact int8 rescore
+    if (argmax_out) {
+        struct S3Task { int t, off, n; };
+        std::vector<S3Task> s3_tasks;
+        std::vector<std::vector<float>> s3_v(Tl);
+        long total_s3 = 0;
+        for (int t = 0; t < Tl; t++) {
+            const int n3 = (int)s3_cand[t].size();
+            s3_v[t].resize(n3);
+            total_s3 += n3;
+            for (int off = 0; off < n3; off += 32) s3_tasks.push_back({t, off, std::min(32, n3 - off)});
+        }
+        pool_.run((int)s3_tasks.size(), [&](int ti) {
+            const S3Task& tk = s3_tasks[ti];
+            const float* hx = hidden + (size_t)tk.t * H;
+            float* vo = s3_v[tk.t].data() + tk.off;
+            const int* ids = s3_cand[tk.t].data() + tk.off;
+            for (int i = 0; i < tk.n; i++) {
+                const int r = ids[i];
+                vo[i] = dot_f32_i8(hx, w8 + (size_t)r * H, H) * rscale(r);
+            }
+        });
+        for (int t = 0; t < Tl; t++) {
+            const int n3 = (int)s3_cand[t].size();
+            float bv = -INFINITY;
+            int bi = 0;
+            for (int i = 0; i < n3; i++) {
+                const float v = s3_v[t][i];
+                const int id = s3_cand[t][i];
+                if (v > bv || (v == bv && id < bi)) { bv = v; bi = id; }
+            }
+            argmax_out[t] = bi;
+        }
+        if (count_dg) {
+            dgs().head_cand += total_s3;
+            if (Tl == 1) {
+                screen_cand_sum += total_s3;
+                screen_cand_max = std::max(screen_cand_max, total_s3);
+                screen_cand_calls++;
+            }
+        }
+    } else if (logits_out) {
+        const size_t total_f = (size_t)Tl * V;
+        const int nt_fill = std::min(std::max(1, pool_.size() * 2), 16);
+        pool_.run(nt_fill, [&](int ci) {
+            const size_t i0 = (ci * total_f) / nt_fill, i1 = ((ci + 1) * total_f) / nt_fill;
+            for (size_t i = i0; i < i1; i++) logits_out[i] = -INFINITY;
+        });
+        struct S3Task { int t, off, n; };
+        std::vector<S3Task> s3_tasks;
+        long total_s3 = 0;
+        for (int t = 0; t < Tl; t++) {
+            const int n3 = (int)s3_cand[t].size();
+            total_s3 += n3;
+            for (int off = 0; off < n3; off += 32) s3_tasks.push_back({t, off, std::min(32, n3 - off)});
+        }
+        pool_.run((int)s3_tasks.size(), [&](int ti) {
+            const S3Task& tk = s3_tasks[ti];
+            const float* hx = hidden + (size_t)tk.t * H;
+            float* lo = logits_out + (size_t)tk.t * V;
+            const int* ids = s3_cand[tk.t].data() + tk.off;
+            for (int i = 0; i < tk.n; i++) {
+                const int r = ids[i];
+                lo[r] = dot_f32_i8(hx, w8 + (size_t)r * H, H) * rscale(r);
+            }
+        });
+        if (count_dg) {
+            dgs().head_cand += total_s3;
+            if (Tl == 1) {
+                screen_cand_sum += total_s3;
+                screen_cand_max = std::max(screen_cand_max, total_s3);
+                screen_cand_calls++;
+            }
+        }
+    } else if (s3_ids && s3_vals) {
+        *s3_ids = std::move(s3_cand[0]);
+        const int n3 = (int)s3_ids->size();
+        s3_vals->resize(n3);
+        const int nt3 = (n3 + 31) / 32;
+        pool_.run(nt3, [&](int ti) {
+            const int i0 = ti * 32, i1 = std::min(n3, i0 + 32);
+            for (int i = i0; i < i1; i++) {
+                const int r = (*s3_ids)[i];
+                (*s3_vals)[i] = dot_f32_i8(hidden, w8 + (size_t)r * H, H) * rscale(r);
+            }
+        });
+    }
+#else
+    (void)hidden; (void)Tl; (void)cand; (void)logits_out; (void)s3_ids; (void)s3_vals; (void)count_dg;
+#endif
+}
+
 // Single-token greedy head with 4-bit screening (see enable_screen_head). Writes -inf to every row that is statistically excluded.
 void Transformer::lm_head_screen(const float* hidden, float* logits) {
 #if defined(__x86_64__) || defined(_M_X64)
+    if (screen1_on_ && !screen_est_out_) {
+        screen_2lvl_run(hidden, 1, nullptr, logits, nullptr, nullptr, true, screen1_k1_, screen1_k2_, 0, nullptr, lm_head_argmax_);
+        return;
+    }
     const int V = cfg_.vocab_size, H = cfg_.hidden_size;
     ScreenX sx;
     screen_prep(hidden, &sx);
@@ -947,6 +1765,8 @@ void Transformer::lm_head_screen(const float* hidden, float* logits) {
     const int8_t* w8 = (const int8_t*)out_w_->data;
     const int chunk = 256, ntask = (V + chunk - 1) / chunk;
     std::vector<float> est((size_t)V), pm(ntask, -INFINITY);
+    dgs().head_scr1++;
+    dg_switch(DG_HEAD_SCR);
     const float sg = screen_sg();
     auto margin = [&](int r) { const float a = xn * h4_eps_[r], b = dxn * h4_wn_[r]; return sg * std::sqrt(a * a + b * b); };
     pool_.run(ntask, [&](int ti) {
@@ -960,6 +1780,7 @@ void Transformer::lm_head_screen(const float* hidden, float* logits) {
     float lb = -INFINITY;
     for (float v : pm) lb = std::max(lb, v);
     std::atomic<long> ncand{0};
+    dg_switch(DG_HEAD_EXACT);
     pool_.run(ntask, [&](int ti) {
         const int r0 = ti * chunk, r1 = std::min(V, r0 + chunk);
         long nc = 0;
@@ -969,7 +1790,7 @@ void Transformer::lm_head_screen(const float* hidden, float* logits) {
         }
         ncand += nc;
     });
-    screen_cand_sum += ncand.load(); screen_cand_max = std::max(screen_cand_max, ncand.load()); screen_cand_calls++;
+    dgs().head_cand += ncand.load(); screen_cand_sum += ncand.load(); screen_cand_max = std::max(screen_cand_max, ncand.load()); screen_cand_calls++;
     if (g_prof_on && lb::env_get("HEAD_STATS")) std::fprintf(stderr, "screen head: %ld candidates\n", ncand.load());
 #else
     (void)hidden; (void)logits;
@@ -983,6 +1804,10 @@ void Transformer::lm_head_screen(const float* hidden, float* logits) {
 // screening margin holds.
 void Transformer::lm_head_screen_multi(const float* hidden, int Tl, const int* cand, float* logits) {
 #if defined(__x86_64__) || defined(_M_X64)
+    if (screen1_on_) {
+        screen_2lvl_run(hidden, Tl, cand, logits, nullptr, nullptr, true, screen1_k1_, screen1_k2_, 0, nullptr, lm_head_argmax_);
+        return;
+    }
     const int V = cfg_.vocab_size, H = cfg_.hidden_size;
     std::vector<ScreenX> sx(Tl);
     std::vector<float> lb(Tl, -INFINITY);
@@ -996,6 +1821,8 @@ void Transformer::lm_head_screen_multi(const float* hidden, int Tl, const int* c
     float* est = scr_est_.data();
     std::vector<float> pm((size_t)ntask * Tl, -INFINITY);
     const float sg = screen_sg();
+    dgs().head_scrN++;
+    dg_switch(DG_HEAD_SCR);
     pool_.run(ntask, [&](int ti) {
         const int r0 = ti * chunk, r1 = std::min(V, r0 + chunk);
         for (int t = 0; t < Tl; t++) {
@@ -1014,19 +1841,24 @@ void Transformer::lm_head_screen_multi(const float* hidden, int Tl, const int* c
         for (int ti = 0; ti < ntask; ti++) m = std::max(m, pm[(size_t)ti * Tl + t]);
         lb[t] = m;
     }
+    dg_switch(DG_HEAD_EXACT);
+    std::atomic<long> dg_nc{0};
     pool_.run(ntask, [&](int ti) {
         const int r0 = ti * chunk, r1 = std::min(V, r0 + chunk);
+        long dg_l = 0;
         for (int t = 0; t < Tl; t++) {
             const float* e = est + (size_t)t * V;
             float* lo = logits + (size_t)t * V;
             const int cr = cand ? cand[t] : -1;
             for (int r = r0; r < r1; r++) {
                 const float a = sx[t].xn * h4_eps_[r], b = sx[t].dxn * h4_wn_[r];
-                if (e[r] + sg * std::sqrt(a * a + b * b) >= lb[t]) lo[r] = r == cr ? cs[t] : dot_f32_i8(hidden + (size_t)t * H, w8 + (size_t)r * H, H) * rscale(r);
+                if (e[r] + sg * std::sqrt(a * a + b * b) >= lb[t]) { lo[r] = r == cr ? cs[t] : dot_f32_i8(hidden + (size_t)t * H, w8 + (size_t)r * H, H) * rscale(r); dg_l++; }
                 else lo[r] = -INFINITY;
             }
         }
+        dg_nc += dg_l;
     });
+    dgs().head_cand += dg_nc.load();
 #else
     (void)hidden; (void)Tl; (void)cand; (void)logits;
 #endif
@@ -1300,7 +2132,9 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
     const int qd = NH * hd, kvd = KVH * hd, half = hd / 2;
     if (hd > 512) fail("head_dim > 512 unsupported");
     moe_uniq_last_ = 0;
+    DgFwd dg_fwd(T, &moe_uniq_last_);
     if (start + T > kv_.max_seq) fail("context length exceeded (" + std::to_string(start + T) + " > " + std::to_string(kv_.max_seq) + ")");
+    pool_.set_wide(T >= 16);   // exp_42: LB_PREFILL_THREADS (prefill-sized forwards only)
     if (hybrid_) hyb_begin(start, T, o);   // DeltaNet state: commit / roll back the pending chain so that it sits at `start`
     x_.resize((size_t)T * H); h_.resize((size_t)T * H);
     q_.resize((size_t)T * qd); k_.resize((size_t)T * kvd); v_.resize((size_t)T * kvd);
@@ -1312,6 +2146,7 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
     { static const int tile_env = lb::env_get("PREFILL_TILE") ? std::atoi(lb::env_get("PREFILL_TILE")) : 1; lscratch_.tile_act = T >= 16 && tile_env; }   // prefill: per-tile activation scales, no second plane
 
     // embeddings
+    dg_switch(DG_EMBED);
     for (int t = 0; t < T; t++) {
         int id = tokens[t];
         if (id < 0 || id >= cfg_.vocab_size) fail("token id out of range");
@@ -1330,8 +2165,11 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
     const bool i8 = kv_.mode == KvMode::Int8;
     for (int l = 0; l < cfg_.num_layers; l++) {
         if (o.draft && o.skip_layers && draft_skip_[l]) continue;
+        dg_switch(DG_OVERIG);
         LayerWeights& w = layers_[l];
-        { ProfScope ps(6); pool_.run(T, [&](int t) { rmsnorm(&x_[(size_t)t * H], w.attn_norm.data(), H, cfg_.rms_norm_eps, &h_[(size_t)t * H]); }); }
+        { PfScope pf(PF_NORM); ProfScope ps(6); DgScope dgsc(DG_NORM);
+          if (T == 1) rmsnorm(x_.data(), w.attn_norm.data(), H, cfg_.rms_norm_eps, h_.data());
+          else pool_.run(T, [&](int t) { rmsnorm(&x_[(size_t)t * H], w.attn_norm.data(), H, cfg_.rms_norm_eps, &h_[(size_t)t * H]); }); }
         if (g_hess_dir && !o.draft) hess_dump(l, 'h', h_.data(), (size_t)T * H);
         if (hybrid_) { ProfScope ps(1); hyb_mixer(l, T, start, use_res); } else {
         { ProfScope ps(0);
@@ -1375,12 +2213,14 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
         }
         if (g_dump_prefix) if (FILE* f = dump_file(1)) std::fwrite(x_.data(), 4, (size_t)T * H, f);
 
-        { ProfScope ps(6); pool_.run(T, [&](int t) { rmsnorm(&x_[(size_t)t * H], w.ffn_norm.data(), H, cfg_.rms_norm_eps, &h_[(size_t)t * H]); }); }
+        { PfScope pf(PF_NORM); ProfScope ps(6); DgScope dgsc(DG_NORM);
+          if (T == 1) rmsnorm(x_.data(), w.ffn_norm.data(), H, cfg_.rms_norm_eps, h_.data());
+          else pool_.run(T, [&](int t) { rmsnorm(&x_[(size_t)t * H], w.ffn_norm.data(), H, cfg_.rms_norm_eps, &h_[(size_t)t * H]); }); }
         if (w.moe) {
             ProfScope ps(3);
             moe_layer_ = l;
             moe_ffn(w, T, use_res);
-            if (w.shared) hyb_shared_expert(w, T, use_res);
+            if (w.shared && !sh_done_in_moe_) hyb_shared_expert(w, T, use_res);   // (timed inside)
         } else {
             { ProfScope ps(3);
               const LbLinear* ws[2] = {&w.gate, &w.up};
@@ -1389,7 +2229,7 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
             { ProfScope ps(7); silu_mul(g_.data(), u_.data(), T * cfg_.intermediate_size, tmp_.data()); }
             { ProfScope ps(4); linear(w.down, tmp_.data(), T, o_.data(), use_res); }
         }
-        for (size_t i = 0; i < (size_t)T * H; i++) x_[i] += o_[i];
+        { PfScope pf(PF_RESID); DgScope dgsc(DG_RESID); for (size_t i = 0; i < (size_t)T * H; i++) x_[i] += o_[i]; }
         if (g_dump_prefix) if (FILE* f = dump_file(0)) std::fwrite(x_.data(), 4, (size_t)T * H, f);
         if (!probe_layers.empty()) probe_capture(l, T);
         if (!aux_layers.empty()) {
@@ -1402,15 +2242,19 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
     }
     if (g_dump_prefix) for (FILE* f : g_dump_f) if (f) std::fflush(f);
 
+    dg_switch(DG_OVERIG);
     const int Tl = T - o.logits_from;
     if (Tl > 0 && logits) {
+        DgScope dg_head(DG_HEAD);
         for (int t = 0; t < Tl; t++)
             rmsnorm(&x_[(size_t)(o.logits_from + t) * H], out_norm_.data(), H, cfg_.rms_norm_eps, &h_[(size_t)t * H]);
         lm_head_draft_ = o.draft && !draft_vocab_.empty() && out_w_->dtype != DT_I8;
         lm_head_exact_ = o.greedy && !o.draft && head_vocab_.empty();
         lm_head_screen_ok_ = o.screen_ok;
         union_head_ = o.union_head; head_cand_ = o.head_cand;
-        { ProfScope ps(5); lm_head(h_.data(), Tl, logits); }
+        lm_head_argmax_ = (o.greedy && o.greedy_argmax) ? o.greedy_argmax : nullptr;
+        { PfScope pf(PF_HEAD); ProfScope ps(5); lm_head(h_.data(), Tl, logits); }
+        lm_head_argmax_ = nullptr;
         union_head_ = false; head_cand_ = nullptr;
         lm_head_draft_ = false;
         lm_head_exact_ = false;
@@ -1526,6 +2370,38 @@ void Transformer::load_mtp() {
 }
 
 int Transformer::mtp_draft_argmax(const float* x) {
+    mtp_alt_id_[0] = mtp_alt_id_[1] = -1;
+    mtp_alt_p_[0] = mtp_alt_p_[1] = 0.f;
+    if (screen1_on_ && out_w_->dtype == DT_I8) {
+        std::vector<int> ids;
+        std::vector<float> vals;
+        screen_2lvl_run(x, 1, nullptr, nullptr, &ids, &vals, false, screen1_mtp_k1_, screen1_mtp_k2_, screen1_mtp_v_, &mtp_extra_);
+        float bv[3] = {-INFINITY, -INFINITY, -INFINITY};
+        int bi[3] = {0, -1, -1};
+        for (size_t i = 0; i < ids.size(); i++) {
+            const float v = vals[i]; const int id = ids[i];
+            if (v > bv[0] || (v == bv[0] && id < bi[0])) {
+                bv[2] = bv[1]; bi[2] = bi[1];
+                bv[1] = bv[0]; bi[1] = bi[0];
+                bv[0] = v; bi[0] = id;
+            } else if (v > bv[1] || (v == bv[1] && id < bi[1])) {
+                bv[2] = bv[1]; bi[2] = bi[1];
+                bv[1] = v; bi[1] = id;
+            } else if (v > bv[2] || (v == bv[2] && id < bi[2])) {
+                bv[2] = v; bi[2] = id;
+            }
+        }
+        double se = 0.0;
+        for (size_t i = 0; i < vals.size(); i++) se += std::exp((double)vals[i] - bv[0]);
+        mtp_p_ = se > 0.0 ? (float)(1.0 / se) : 0.f;
+        mtp_alt_id_[0] = bi[1];
+        mtp_alt_id_[1] = bi[2];
+        if (se > 0.0) {
+            if (bi[1] >= 0) mtp_alt_p_[0] = (float)(std::exp((double)bv[1] - bv[0]) / se);
+            if (bi[2] >= 0) mtp_alt_p_[1] = (float)(std::exp((double)bv[2] - bv[0]) / se);
+        }
+        return bi[0];
+    }
     const int V = cfg_.vocab_size, H = cfg_.hidden_size, N = std::min(V, std::max(1, mtp_vocab));
     const bool i8 = out_w_->dtype == DT_I8;
     const int chunk = 512, nch = (N + chunk - 1) / chunk, ntask = nch + (mtp_extra_.empty() ? 0 : 1);
@@ -1554,6 +2430,7 @@ int Transformer::mtp_draft_argmax(const float* x) {
 }
 
 int Transformer::mtp_step(const float* hid, const int* next, int T, int start, int hnorm, bool draft, float* out_hidden) {
+    DgMtp dg_mtp;
     if (mtp_l_ < 0) fail("MTP block not loaded");
     if (T <= 0) return -1;
     const int H = cfg_.hidden_size, qd = cfg_.num_heads * cfg_.head_dim, kvd = cfg_.num_kv_heads * cfg_.head_dim;
@@ -1588,18 +2465,181 @@ int Transformer::mtp_step(const float* hid, const int* next, int T, int start, i
     { static const int tile_env = lb::env_get("PREFILL_TILE") ? std::atoi(lb::env_get("PREFILL_TILE")) : 1; lscratch_.tile_act = T >= 16 && tile_env; }
     linear(mtp_fc_, mtp_cat_.data(), T, x_.data(), true);
     LayerWeights& w = layers_[mtp_l_];
-    pool_.run(T, [&](int t) { rmsnorm(&x_[(size_t)t * H], w.attn_norm.data(), H, eps, &h_[(size_t)t * H]); });
+    if (T == 1) rmsnorm(x_.data(), w.attn_norm.data(), H, eps, h_.data());
+    else pool_.run(T, [&](int t) { rmsnorm(&x_[(size_t)t * H], w.attn_norm.data(), H, eps, &h_[(size_t)t * H]); });
     hyb_mixer(mtp_l_, T, start, true);   // gated attention over the MTP KV layer, x_ += out
-    pool_.run(T, [&](int t) { rmsnorm(&x_[(size_t)t * H], w.ffn_norm.data(), H, eps, &h_[(size_t)t * H]); });
+    if (!draft && !out_hidden) return -1;
+    const size_t last_off = (size_t)(T - 1) * H;
+    rmsnorm(&x_[last_off], w.ffn_norm.data(), H, eps, h_.data());
     moe_layer_ = mtp_l_;
-    moe_ffn(w, T, true);
-    if (w.shared) hyb_shared_expert(w, T, true);
-    for (size_t i = 0; i < (size_t)T * H; i++) x_[i] += o_[i];
-    const float* xl = &x_[(size_t)(T - 1) * H];
+    const int saved_moe_k = moe_k;
+    static const int mtp_moe_k = lb::env_get("MTP_MOE_K") ? std::max(0, std::atoi(lb::env_get("MTP_MOE_K"))) : 0;
+    if (mtp_moe_k > 0) moe_k = mtp_moe_k;
+    moe_ffn(w, 1, true);
+    moe_k = saved_moe_k;
+    if (w.shared && !sh_done_in_moe_) hyb_shared_expert(w, 1, true);
+    float* xl = &x_[last_off];
+    for (int i = 0; i < H; i++) xl[i] += o_[i];
     if (out_hidden) std::memcpy(out_hidden, xl, (size_t)H * 4);
     if (!draft) return -1;
     rmsnorm(xl, mtp_norm_.data(), H, eps, mtp_tmp_.data());
     return mtp_draft_argmax(mtp_tmp_.data());
+}
+
+int run_screen2lvl_selftest(std::string& report) {
+    int failures = 0, checks = 0;
+#if defined(__x86_64__) || defined(_M_X64)
+    if (!isa_available(Isa::Avx2)) {
+        report += "screen2lvl selftest: skipped (no AVX2)\n";
+        return 0;
+    }
+    constexpr int V = 512, H = 2048, K = 32, NG = H / 128, K1 = 64, kBins = 2048;
+    std::mt19937_64 rng(20261203ULL);
+    std::vector<int8_t> w8((size_t)V * H);
+    std::vector<float> rs(V), alpha(V);
+    for (int r = 0; r < V; r++) {
+        rs[r] = 0.01f + 0.002f * (float)(r % 17);
+        double sa = 0.0;
+        for (int i = 0; i < H; i++) {
+            int8_t v = (int8_t)((int)(rng() % 255) - 127);
+            w8[(size_t)r * H + i] = v;
+            sa += std::abs((int)v);
+        }
+        alpha[r] = (float)(sa / H) * rs[r];
+    }
+    std::vector<int> ch(K);
+    std::vector<uint8_t> isout(H, 0);
+    for (int k = 0; k < K; k++) { ch[k] = k * 63 + 5; isout[ch[k]] = 1; }
+    std::vector<uint32_t> h1_out(V, 0u);
+    AlignedVec<uint8_t> h1_lut(packed_weight_bytes(V, H), 0);
+    const size_t blk_bytes = (size_t)(H / 8) * kRowBlock;
+    std::vector<uint8_t> blk(blk_bytes, 0);
+    for (int r = 0; r < V; r++) {
+        const int8_t* w = &w8[(size_t)r * H];
+        uint32_t ob = 0;
+        for (int k = 0; k < K; k++) if (w[ch[k]] >= 0) ob |= (1u << k);
+        h1_out[r] = ob;
+        const int ri = r & (kRowBlock - 1);
+        if (ri == 0) std::memset(blk.data(), 0, blk_bytes);
+        pack_h1_row_to_blk(w, H, ri, blk.data());
+        if (ri == kRowBlock - 1 || r + 1 == V) std::memcpy(&h1_lut[(size_t)(r / kRowBlock) * blk_bytes], blk.data(), blk_bytes);
+    }
+    // 1) Check Stage-1 1a scores (T = 1..4) against direct scalar oracle
+    constexpr int Tl = 4;
+    std::vector<float> X((size_t)Tl * H);
+    std::vector<int8_t> xq((size_t)Tl * H);
+    std::vector<float> xg((size_t)Tl * NG, 0.f), xs(Tl), xos(Tl);
+    std::vector<int16_t> xo((size_t)Tl * K);
+    AlignedVec<int8_t> luts((size_t)Tl * lut_bytes_per_token(H));
+    alignas(64) float out_lut[Tl][8][16];
+    for (int t = 0; t < Tl; t++) {
+        float mo = 0.f, mx = 0.f;
+        for (int i = 0; i < H; i++) {
+            float v = (float)((int)(rng() % 2001) - 1000) * 0.001f;
+            if (isout[i]) v *= 15.f;
+            X[(size_t)t * H + i] = v;
+            if (isout[i]) mo = std::max(mo, std::fabs(v));
+            else mx = std::max(mx, std::fabs(v));
+        }
+        xos[t] = mo / 32767.f;
+        xs[t] = mx / 127.f;
+        for (int k = 0; k < K; k++) xo[(size_t)t * K + k] = (int16_t)std::lrintf(X[(size_t)t * H + ch[k]] / xos[t]);
+        for (int i = 0; i < H; i++) xq[(size_t)t * H + i] = isout[i] ? (int8_t)0 : (int8_t)std::lrintf(X[(size_t)t * H + i] / xs[t]);
+        for (int g = 0; g < NG; g++) { int32_t s = 0; for (int i = 0; i < 128; i++) s += xq[(size_t)t * H + g * 128 + i]; xg[(size_t)t * NG + g] = (float)s; }
+        build_luts(&xq[(size_t)t * H], H, &luts[(size_t)t * lut_bytes_per_token(H)], false);
+        for (int g = 0; g < 8; g++) for (int m = 0; m < 16; m++) {
+            float s = 0.f;
+            for (int j = 0; j < 4; j++) { const float xv = X[(size_t)t * H + ch[4 * g + j]]; s += ((m >> j) & 1) ? xv : -xv; }
+            out_lut[t][g][m] = s;
+        }
+    }
+    std::vector<int32_t> dot((size_t)Tl * pad_rows(V));
+    BinMatView sv{V, H, h1_lut.data(), nullptr, nullptr};
+    binary_gemv(Isa::Avx2, sv, luts.data(), Tl, dot.data());
+    float max_s1_diff = 0.f, max_s1_avx_ulp = 0.f;
+    std::vector<float> s1_scores((size_t)Tl * V), s1_avx((size_t)Tl * V);
+    for (int t = 0; t < Tl; t++) {
+        for (int r = 0; r < V; r++) {
+            const uint32_t ob = h1_out[r];
+            const float od = ((out_lut[t][0][ob & 15u] + out_lut[t][1][(ob >> 4) & 15u]) +
+                              (out_lut[t][2][(ob >> 8) & 15u] + out_lut[t][3][(ob >> 12) & 15u])) +
+                             ((out_lut[t][4][(ob >> 16) & 15u] + out_lut[t][5][(ob >> 20) & 15u]) +
+                              (out_lut[t][6][(ob >> 24) & 15u] + out_lut[t][7][ob >> 28]));
+            const float got = ((float)dot[(size_t)t * pad_rows(V) + r] * xs[t] + od) * alpha[r];
+            s1_scores[(size_t)t * V + r] = got;
+            double ref_no = 0.0, ref_o = 0.0;
+            for (int i = 0; i < H; i++) {
+                const float sg = w8[(size_t)r * H + i] >= 0 ? 1.f : -1.f;
+                if (isout[i]) ref_o += sg * X[(size_t)t * H + i];
+                else ref_no += sg * xq[(size_t)t * H + i];
+            }
+            const float want = (float)(ref_no * xs[t] + ref_o) * alpha[r];
+            max_s1_diff = std::max(max_s1_diff, std::fabs(got - want));
+        }
+        uint32_t lhist[kBins] = {0};
+        float mn = 1e30f, mx = -1e30f;
+        screen1_score_hist_avx2(&dot[(size_t)t * pad_rows(V)], V, h1_out.data(), alpha.data(),
+                                xs[t], out_lut[t], 8, 50.f, (kBins - 1) / 100.f, kBins,
+                                &s1_avx[(size_t)t * V], lhist, &mn, &mx);
+        for (int r = 0; r < V; r++) max_s1_avx_ulp = std::max(max_s1_avx_ulp, std::fabs(s1_avx[(size_t)t * V + r] - s1_scores[(size_t)t * V + r]));
+    }
+    const bool s1_vec_exact = std::memcmp(s1_avx.data(), s1_scores.data(), s1_scores.size() * 4) == 0;
+    checks += 2;
+    if (!(max_s1_diff < 1e-3f)) {
+        failures++;
+        report += "FAIL screen2lvl stage1 max_diff=" + std::to_string(max_s1_diff) + "\n";
+    }
+    if (!s1_vec_exact) {
+        failures++;
+        report += "FAIL screen2lvl avx score != scalar max_diff=" + std::to_string(max_s1_avx_ulp) + "\n";
+    }
+    // 2) Check histogram selection returns true top-K1 superset (both bins and f32 threshold paths)
+    for (int t = 0; t < Tl; t++) {
+        const float* s = &s1_scores[(size_t)t * V];
+        float mn = 1e30f, mx = -1e30f;
+        for (int r = 0; r < V; r++) { mn = std::min(mn, s[r]); mx = std::max(mx, s[r]); }
+        const float inv = (mx > mn) ? (kBins - 1) / (mx - mn) : 0.f;
+        std::vector<int> bins(V);
+        uint32_t hist[kBins] = {0};
+        screen1_bins_avx2(s, V, mx, inv, bins.data(), hist, kBins);
+        int cut = 0; uint32_t tot = 0;
+        for (; cut < kBins - 1; cut++) { tot += hist[cut]; if ((int)tot >= K1) break; }
+        std::vector<int> cand, cand_f32;
+        screen1_collect_avx2(bins.data(), 0, V, cut, cand);
+        const float thr = mx - ((float)(cut + 1) + 0.05f) / inv;
+        screen1_collect_f32_avx2(s, 0, V, thr, cand_f32);
+        std::vector<int> ord(V);
+        for (int r = 0; r < V; r++) ord[r] = r;
+        std::nth_element(ord.begin(), ord.begin() + K1, ord.end(), [&](int a, int b) { return s[a] > s[b]; });
+        std::vector<uint8_t> mark(V, 0), mark2(V, 0);
+        for (int id : cand) mark[id] = 1;
+        for (int id : cand_f32) mark2[id] = 1;
+        bool ok = (int)cand.size() >= K1 && (int)cand_f32.size() >= K1;
+        for (int i = 0; i < K1; i++) if (!mark[ord[i]] || !mark2[ord[i]]) ok = false;
+        checks++;
+        if (!ok) { failures++; report += "FAIL screen2lvl histogram select\n"; }
+    }
+    // 3) Check head2_rows_avx2 matches head2_dots_avx2 bit-for-bit on random subset
+    std::vector<uint8_t> h2((size_t)V * (H / 4));
+    std::vector<uint16_t> h2_sm((size_t)V * 2 * NG);
+    std::vector<int8_t> h2o((size_t)V * K);
+    for (size_t i = 0; i < h2.size(); i++) h2[i] = (uint8_t)(rng() & 255);
+    for (size_t i = 0; i < h2_sm.size(); i++) h2_sm[i] = f32_to_f16((float)((int)(rng() % 200) - 100) * 0.001f);
+    for (size_t i = 0; i < h2o.size(); i++) h2o[i] = (int8_t)((int)(rng() % 255) - 127);
+    std::vector<float> dense_out(V), sparse_out(K1);
+    head2_dots_avx2(h2.data(), h2_sm.data(), V, H, xq.data(), xg.data(), xs[0], h2o.data(), xo.data(), K, xos[0], rs.data(), dense_out.data());
+    std::vector<int> rows(K1);
+    for (int i = 0; i < K1; i++) rows[i] = i * 7 + 3;
+    head2_rows_avx2(h2.data(), h2_sm.data(), rows.data(), K1, H, xq.data(), xg.data(), xs[0], h2o.data(), xo.data(), K, xos[0], rs.data(), sparse_out.data());
+    float max_h2_diff = 0.f;
+    for (int i = 0; i < K1; i++) max_h2_diff = std::max(max_h2_diff, std::fabs(sparse_out[i] - dense_out[rows[i]]));
+    checks++;
+    if (max_h2_diff != 0.f) { failures++; report += "FAIL screen2lvl head2_rows vs head2_dots diff=" + std::to_string(max_h2_diff) + "\n"; }
+    char buf[192];
+    std::snprintf(buf, sizeof buf, "screen2lvl selftest: %d checks, %d failures (s1_max_diff=%.2e, h2_diff=%.2e)\n", checks, failures, max_s1_diff, max_h2_diff);
+    report += buf;
+#endif
+    return failures;
 }
 
 }  // namespace lb

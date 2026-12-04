@@ -58,7 +58,7 @@ struct SpecOptions {
     int rest_k = 2;            // maximum drafted tokens per REST verify pass
     float rest_min_gain = 1.30f;   // draft only when the calibrated expected speedup of the verify pass is >= this
     bool mtp = false;          // native MTP drafts (Qwen3.6 MTP block; greedy requests only, lossless): replaces the n-gram / neural / REST stages
-    int mtp_k = 2;             // maximum MTP drafts per verify pass (verify T <= 3); the byte accountant picks 0..mtp_k per pass
+    int mtp_k = 2;             // maximum MTP drafts per verify pass (verify T <= 4 when --mtp-k 3); the byte accountant picks 0..mtp_k per pass
 };
 
 inline float ModelConfig::attention_scale() const { return attn_scale > 0.f ? attn_scale : 1.0f / std::sqrt((float)head_dim); }
@@ -92,7 +92,7 @@ struct GenStats {
     double rest_draft_s = 0;                                 // time spent drafting (session + static lookups) while REST is on
     int head_screened = 0, head_full = 0;                   // single-token heads served by the 4-bit screened head (--screen-head) / by the full head while screening was enabled
     int cached_tokens = 0;                                  // prompt tokens served from the prefix KV cache (prefill skipped)
-    int mtp_drafted[2] = {0, 0}, mtp_accepted[2] = {0, 0};  // MTP: drafts verified / accepted per chain position (position 2 counts only after position 1 was accepted)
+    int mtp_drafted[7] = {0, 0, 0, 0, 0, 0, 0}, mtp_accepted[7] = {0, 0, 0, 0, 0, 0, 0};  // MTP: drafts verified / accepted per chain position (position j counts only after j-1 was accepted)
     double mtp_s = 0;                                       // time in MTP steps (prompt + decode)
     std::string finish_reason;                              // "stop" | "length" | "cancelled"
     // test-time search (search_branches == 0: off). generated_tokens / tokens_per_s describe the returned (winning) answer.
@@ -116,7 +116,7 @@ struct EngineOptions {
     int head_vocab = 0;                 // --head-vocab N: only ids < N (+ eos/special ids + --head-vocab-file ids) get logits, others -inf
     std::string head_vocab_file;        // --head-vocab-file PATH: token ids (one per line or comma/space separated)
     bool turbo = false;                 // --mode turbo: MoE expert pruning in decode (default strict = all experts)
-    float moe_alpha = -1.f, moe_mass = -1.f;   // --moe-alpha / --moe-mass (-1 = unset)
+    float moe_alpha = -1.f, moe_mass = -1.f, moe_tau = -1.f;   // --moe-alpha / --moe-mass / --moe-prune (-1 = unset)
     int moe_min_k = -1, moe_kmax = -1, moe_edge = -1, moe_edge_k = -1, moe_prefill_prune = -1;   // --moe-min-k / --moe-kmax / --moe-edge / --moe-edge-k / --moe-prefill-prune
     // CPU accelerators (all off by default; --pareto-max sets the locked preset, see apply_pareto_max)
     int moe_k = 0;                      // --moe-k N: top-N routed experts for every token (0 = all)
@@ -128,6 +128,7 @@ struct EngineOptions {
     bool teal_report = false;
     int enable_thinking = 1;            // --thinking [0|1] / LB_THINKING: chat-template enable_thinking (0 = empty think block in the generation prompt; use for evals)
     int prefix_cache = 1;               // --prefix-cache [0|1]: keep the KV state of the last 2 prompts and reuse the longest common token prefix
+    uint64_t prefix_cache_bytes = 0;    // --prefix-cache-mb N (bytes here): byte budget of the hybrid models' prompt-cache snapshots; 0 = only the entry count limits (default)
     int max_context = 4096;             // --ctx N: positions to allocate (KV cache + RoPE table), never more than the model supports
 };
 // --pareto-max: the locked CPU preset, chosen from the measured sweep in benchmarks/results/pareto_sweep.json. A flag given explicitly wins.

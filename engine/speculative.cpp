@@ -1,4 +1,5 @@
 #include "speculative.h"
+#include "dgprof.h"
 #include "apex_chain.h"
 #include "apex_calib.h"
 #include "apex_dtc.h"
@@ -155,8 +156,10 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
     if (mtp_on) {
         m_.mtp_vocab = mtp_vocab;
         std::vector<int> ex;
-        for (int t : prompt) if (t >= mtp_vocab) ex.push_back(t);
-        for (int t : eos_ids) if (t >= mtp_vocab) ex.push_back(t);
+        for (int t : prompt) if (t >= 16384) ex.push_back(t);
+        for (int t : eos_ids) if (t >= 16384) ex.push_back(t);
+        for (int t = 151643; t < std::min(cfg.vocab_size, 151700); t++) ex.push_back(t);
+        for (int t = 248044; t < std::min(cfg.vocab_size, 248076); t++) ex.push_back(t);
         std::sort(ex.begin(), ex.end());
         ex.erase(std::unique(ex.begin(), ex.end()), ex.end());
         m_.set_mtp_extra(ex);
@@ -259,20 +262,36 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
     double ema = 0.7, ngram_ema = 0.6;
     // REST (--rest): static retrieval index + calibrated cost/benefit gate. Greedy only: it never touches sampling requests.
     const bool rest_on = so.rest && so.enabled && greedy && opt.sampling.top_p >= 1.f && opt.sampling.top_k <= 0 && !mtp_on;
-    // MTP byte accountant: k drafts cost a verify pass of T = k + 1 (relative cost kMtpCost[k], measured on Qwen3.6: 64.1 / 86.4 / 100.0 ms).
+    // MTP byte accountant: k drafts cost a verify pass of T = k + 1 (relative cost kMtpCost[k], measured on Qwen3.6: 64.1 / 86.4 / 100.0 / 114.0 ms).
     // The first draft is always computed (its MTP layer work is needed for the K/V anyway; the draft head is ~3% of a pass). Its softmax
     // confidence p (within the draft vocabulary) picks a bucket whose online acceptance c(p) is calibrated on EVERY step, verified or not
-    // (shadow: the true next token is known after the pass). Then k = argmax over {0, 1, 2} of expected tokens / verify cost, with
-    // expected tokens = 1 + c1 + c1*c2; the second draft is only computed when it could win.
-    static constexpr double kMtpCost[3] = {1.0, 86.4 / 64.1, 100.0 / 64.1};
+    // (shadow: the true next token is known after the pass). Then k = argmax over {0..kcap} of expected tokens / verify cost, with
+    // expected tokens = 1 + c1 + c1*c2 + ...; speculative recursive drafts beyond the 1st are only computed when they could win.
+    static constexpr int kMtpMax = 7;
+    double mcost[kMtpMax + 1] = {1.0, 1.25, 1.45, 1.68, 1.90, 2.15, 2.40, 2.65};
+    if (lb::env_get("MTP_MCOST_HYB") && std::atoi(lb::env_get("MTP_MCOST_HYB")) != 0) {
+        const double hyb[kMtpMax + 1] = {1.0, 1.18, 1.32, 1.45, 1.56, 1.66, 1.75, 1.84};
+        for (int j = 0; j <= kMtpMax; j++) mcost[j] = hyb[j];
+    }
     static constexpr int kMtpB = 6;
     auto mtp_bucket = [](float p) { return p < 0.3f ? 0 : p < 0.5f ? 1 : p < 0.7f ? 2 : p < 0.85f ? 3 : p < 0.95f ? 4 : 5; };
-    double mcal[2][kMtpB], mcaln[2][kMtpB];
-    for (int j = 0; j < 2; j++) for (int b = 0; b < kMtpB; b++) { static constexpr double pr[kMtpB] = {0.2, 0.4, 0.6, 0.77, 0.9, 0.97}; mcal[j][b] = pr[b] * (j ? 0.9 : 1.0); mcaln[j][b] = 4; }
-    auto mtp_cal = [&](int j, int b, bool hit) { mcaln[j][b] = std::min(mcaln[j][b] + 1, 64.0); mcal[j][b] += ((hit ? 1.0 : 0.0) - mcal[j][b]) / mcaln[j][b]; };
-    double mdc = 0.05, mbase = 64.0;
-    int md[2] = {-1, -1}, mb[2] = {0, 0};   // drafts computed this step (verified or not) and their confidence buckets
-    float mp[2] = {0.f, 0.f};
+    double mcal[kMtpMax][kMtpB], mcaln[kMtpMax][kMtpB];
+    for (int j = 0; j < kMtpMax; j++) for (int b = 0; b < kMtpB; b++) {
+        static constexpr double pr[kMtpB] = {0.2, 0.4, 0.6, 0.77, 0.9, 0.97};
+        static constexpr double dec[kMtpMax] = {1.0, 0.94, 0.92, 0.90, 0.88, 0.86, 0.84};
+        mcal[j][b] = pr[b] * dec[j];
+        mcaln[j][b] = 2;
+    }
+    static const bool mtp_fast_cal = lb::env_get("MTP_FAST_CAL") && std::atoi(lb::env_get("MTP_FAST_CAL")) != 0;
+    auto mtp_cal = [&](int j, int b, bool hit) {
+        const double cap = mtp_fast_cal ? 12.0 : 64.0;
+        mcaln[j][b] = std::min(mcaln[j][b] + 1, cap);
+        mcal[j][b] += ((hit ? 1.0 : 0.0) - mcal[j][b]) / mcaln[j][b];
+    };
+    double mdc = 0.05, mbase = 40.0;
+    int md[kMtpMax] = {-1, -1, -1, -1, -1, -1, -1}, mb[kMtpMax] = {};   // drafts computed this step (verified or not) and their confidence buckets
+    float mp[kMtpMax] = {};
+    static const int mtp_ngram_mode = lb::env_get("MTP_NGRAM") ? std::atoi(lb::env_get("MTP_NGRAM")) : 0;
     RestIndex* ridx = rest_on ? rest_index() : nullptr;
     static RestCost cost_model(cfg.num_layers, std::max(1, cfg.num_experts), std::max(1, cfg.num_experts_per_tok));   // one model per process: the calibration persists across requests
     const float* rcost = cost_model.tab;
@@ -282,7 +301,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
     static const int rest_maxk = lb::env_get("REST_MAXK") ? std::clamp(std::atoi(lb::env_get("REST_MAXK")), 1, kRestMaxChain) : 2;
     const int rest_k = std::clamp(so.rest_k, 1, rest_maxk);
     static const bool rest_trace = lb::env_get("REST_TRACE") != nullptr;
-    const int kmax_total = std::max(so.k_max, 1);
+    const int kmax_total = std::max({so.k_max, mtp_on ? std::max(std::min(so.mtp_k, kMtpMax), 6) : 0, 1});
     const ApexChainOpts& aco = apex_chain_opts();
     // H4: only plain greedy prompt-lookup speculation (not REST / MTP / neural drafts, not sampling)
     const bool lookup_greedy = so.enabled && so.ngram && !so.neural && !rest_on && !mtp_on && screen_ok;
@@ -377,6 +396,17 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
     }
 
     const auto t_dec0 = Clock::now();
+    static const bool tree_audit = lb::env_get("TREE_AUDIT") && std::atoi(lb::env_get("TREE_AUDIT")) != 0;
+    static const bool mtp_drift = lb::env_get("MTP_DRIFT") && std::atoi(lb::env_get("MTP_DRIFT")) != 0;
+    long ta_steps = 0, ta_d1_misses = 0, ta_r2_hits = 0, ta_r3_hits = 0;
+    long ta_miss_lo = 0, ta_r2_lo = 0, ta_miss_hi = 0, ta_r2_hi = 0;
+    long ta_alt_gt10 = 0, ta_alt_gt10_hit = 0, ta_alt_gt15 = 0, ta_alt_gt15_hit = 0;
+    long ta_ov_n = 0;
+    long ta_dyn_try = 0, ta_dyn_reach = 0, ta_dyn_hit = 0, ta_dyn15_try = 0, ta_dyn15_hit = 0;
+    double ta_jacc_sum = 0.0, ta_duniq_alt_sum = 0.0, ta_duniq_chain_sum = 0.0, ta_uniq_base_sum = 0.0;
+    long md_passes = 0, md_d1_hit = 0, md_d2_try = 0, md_d2_hit = 0, md_d3_try = 0, md_d3_hit = 0, md_miss_r2 = 0, md_miss_tot = 0;
+    double md_pred_acc = 0.0, md_actual_acc = 0.0, md_k_sum = 0.0;
+    dg_reset();
     bool done = false;
     while (!done && st.generated_tokens < opt.max_new_tokens) {
         const int n = kv.len;
@@ -387,6 +417,10 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
 
         std::vector<int> drafts;
         std::vector<std::vector<float>> qd;  // draft distributions (sampling mode, neural drafts only)
+        int d1_alt1 = -1, d1_alt2 = -1;
+        float p1_alt1 = 0.f;
+        int md_alt[kMtpMax] = {-1,-1,-1,-1,-1,-1,-1};
+        float mp_alt[kMtpMax] = {}, md_reach[kMtpMax] = {};
         int m_ng = 0;
         int src = 0;                // REST: 1 = session match, 2 = static index
         RestDraft rd;
@@ -422,29 +456,67 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
             st.rest_draft_s += secs(t_d0, Clock::now());
         }
         if (mtp_on) {
-            const int kcap = std::max(0, std::min({so.mtp_k, 2, kmax_total, room - 1, opt.max_new_tokens - st.generated_tokens - 1}));
-            md[0] = md[1] = -1;
+            const int kcap_lim = mtp_fixed >= 0 ? std::min(so.mtp_k, mtp_fixed) : so.mtp_k;
+            const int kcap = std::max(0, std::min({kcap_lim, kMtpMax, kmax_total, room - 1, opt.max_new_tokens - st.generated_tokens - 1}));
+            const int kcap_ext = std::max(0, std::min({std::max(so.mtp_k, 5), 6, room - 1, opt.max_new_tokens - st.generated_tokens - 1}));
+            for (int j = 0; j < kMtpMax; j++) md[j] = -1;
             const auto t_m0 = Clock::now();
             if (!mt.empty() && (kcap > 0 || (int)mt.size() >= 16)) {
                 const bool want = kcap > 0;
+                if (mtp_ngram_mode > 0 && want) ngram_.index_upto(ctx, ctx.size() - 1);
                 const int d1 = m_.mtp_step(mh.data(), mt.data(), (int)mt.size(), mstart, mtp_hn, want, want && kcap > 1 ? mhout.data() : nullptr);
                 mh.clear(); mt.clear(); mstart = n;
                 int k = 0;
                 if (want) {
                     md[0] = d1; mp[0] = m_.mtp_last_p(); mb[0] = mtp_bucket(mp[0]);
-                    const double c1 = mcal[0][mb[0]];
-                    double best = 1.0;
-                    if ((1.0 + c1) / kMtpCost[1] > best) { best = (1.0 + c1) / kMtpCost[1]; k = 1; }
-                    if (kcap > 1 && (mtp_fixed >= 2 || (1.0 + 2.0 * c1) / (kMtpCost[2] + mdc) > best)) {   // the 2nd draft could win even if it is always accepted
-                        const auto t_d2 = Clock::now();
-                        md[1] = m_.mtp_step(mhout.data(), &d1, 1, n, mtp_rn ? 2 : 0, true, nullptr);   // recursive step at position n (overwritten by the next real entry)
-                        mp[1] = m_.mtp_last_p(); mb[1] = mtp_bucket(mp[1]);
-                        mdc = 0.9 * mdc + 0.1 * (secs(t_d2, Clock::now()) * 1000.0 / mbase);
-                        const double g2 = (1.0 + c1 + c1 * mcal[1][mb[1]]) / kMtpCost[2];
-                        if (g2 > best) { best = g2; k = 2; }
+                    d1_alt1 = m_.mtp_alt_id(0); p1_alt1 = m_.mtp_alt_p(0);
+                    d1_alt2 = m_.mtp_alt_id(1);
+                    md_alt[0] = d1_alt1; mp_alt[0] = p1_alt1; md_reach[0] = 1.f;
+                    bool ng_fast = false;
+                    if (mtp_ngram_mode >= 2 && mtp_fixed < 0 && kcap_ext >= 2) {
+                        std::vector<int> sd = ngram_.propose(ctx, kcap_ext, false);
+                        if (sd.size() >= 2 && sd[0] == d1) {
+                            const int ntake = std::min((int)sd.size(), kcap_ext);
+                            for (int j = 0; j < ntake; j++) drafts.push_back(sd[j]);
+                            m_ng = ntake;
+                            ng_fast = true;
+                        }
                     }
-                    if (mtp_fixed >= 0) k = std::min(mtp_fixed, md[1] >= 0 ? 2 : 1);
-                    for (int j = 0; j < k; j++) drafts.push_back(md[j]);
+                    if (!ng_fast) {
+                        const double c1 = mcal[0][mb[0]];
+                        double best = 1.0;
+                        if ((1.0 + c1) / mcost[1] > best) { best = (1.0 + c1) / mcost[1]; k = 1; }
+                        double prod = c1, eacc = c1;
+                        for (int j = 1; j < kcap; j++) {
+                            const bool force = mtp_fixed > j;
+                            if (!force && (1.0 + eacc + prod) / (mcost[j + 1] + mdc) <= best) break;   // draft j could win even if it is always accepted
+                            const auto t_dj = Clock::now();
+                            float* next_h = (j + 1 < kcap) ? mhout.data() : nullptr;
+                            md[j] = m_.mtp_step(mhout.data(), &md[j - 1], 1, n + j - 1, mtp_rn ? 2 : 0, true, next_h);   // recursive step (overwritten by next real entry)
+                            mp[j] = m_.mtp_last_p(); mb[j] = mtp_bucket(mp[j]);
+                            md_alt[j] = m_.mtp_alt_id(0); mp_alt[j] = m_.mtp_alt_p(0);
+                            md_reach[j] = (float)prod;
+                            mdc = 0.9 * mdc + 0.1 * (secs(t_dj, Clock::now()) * 1000.0 / mbase);
+                            prod *= mcal[j][mb[j]];
+                            eacc += prod;
+                            const double gj = (1.0 + eacc) / mcost[j + 1];
+                            if (gj > best) { best = gj; k = j + 1; }
+                        }
+                        if (mtp_fixed >= 0) {
+                            int nd = 0;
+                            while (nd < kMtpMax && md[nd] >= 0) nd++;
+                            k = std::min(mtp_fixed, nd);
+                        }
+                        for (int j = 0; j < k; j++) drafts.push_back(md[j]);
+                        if (mtp_ngram_mode >= 1 && mtp_fixed < 0 && !drafts.empty() && (int)drafts.size() < kcap_ext) {
+                            std::vector<int> tmp_ctx = ctx;
+                            tmp_ctx.insert(tmp_ctx.end(), drafts.begin(), drafts.end());
+                            const int avail = std::min(3, kcap_ext - (int)drafts.size());
+                            std::vector<int> ext = ngram_.propose(tmp_ctx, avail, false);
+                            for (int t : ext) drafts.push_back(t);
+                            m_ng = (int)ext.size();
+                        }
+                    }
                 }
             }
             st.mtp_s += secs(t_m0, Clock::now());
@@ -575,9 +647,67 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
         std::vector<int> cand_ids(std::max(Kd + 1, kRestMaxChain + 1), -1);
         for (int i = 0; i < Kd; i++) cand_ids[i] = drafts[i];   // cand[t] = the draft that position t must reproduce (last position: none)
         ForwardOpts vo; vo.draft = false; vo.use_res = true; vo.logits_from = 0; vo.greedy = greedy; vo.screen_ok = screen_ok;
+        std::vector<int> greedy_ids(Kd + 1, -1);
+        if (greedy) vo.greedy_argmax = greedy_ids.data();
         const auto t_f0 = Clock::now();
         if (rest_on || (mtp_on && Kd > 0) || (aco.unionh && lookup_greedy && Kd > 0)) { vo.union_head = true; vo.head_cand = drafts.empty() ? nullptr : cand_ids.data(); }   // union head: one shared screened scan for all T positions (needs --screen-head)
+        std::vector<uint64_t> alt_mask;
+        if (tree_audit && mtp_on && Kd >= 1 && d1_alt1 >= 0 && p1_alt1 >= 0.05f) {
+            int sin2[2] = {last, d1_alt1};
+            ForwardOpts vs = vo;
+            vs.union_head = false; vs.head_cand = nullptr; vs.logits_from = 2;
+            m_.set_tree_capture(true);
+            m_.forward(sin2, 2, n, vs, nullptr);
+            const auto& tm = m_.tree_tok_mask();
+            const size_t lwords = (size_t)cfg.num_layers * 4;
+            if (tm.size() >= 2 * lwords) alt_mask.assign(tm.begin() + lwords, tm.begin() + 2 * lwords);
+        } else if (tree_audit && mtp_on) {
+            m_.set_tree_capture(true);
+        }
+        if (mtp_on && Kd >= 1) {
+            float reach[kMtpMax + 2];
+            reach[0] = 1.0f;
+            for (int i = 0; i < Kd && i < kMtpMax; i++) reach[i + 1] = reach[i] * std::clamp(mp[i], 0.f, 1.f);
+            m_.set_verify_reach(reach, std::min(Kd, kMtpMax) + 1);
+        }
         m_.forward(in.data(), Kd + 1, n, vo, logits.data());
+        if (mtp_on && Kd >= 1) m_.set_verify_reach(nullptr, 0);
+        if (mtp_drift && mtp_on && md_passes > 0) {
+        std::fprintf(stderr, "MTP_DRIFT {\"passes\":%ld,\"avg_k\":%.3f,\"pred_acc_p\":%.3f,\"act_acc_p\":%.3f,\"d1_pct\":%.1f,\"d2_pct\":%.1f,\"d3_pct\":%.1f,\"miss_tot\":%ld,\"miss_r2_pct\":%.1f}\n",
+                     md_passes, md_k_sum / md_passes, md_pred_acc / md_passes, md_actual_acc / md_passes,
+                     100.0 * md_d1_hit / md_passes,
+                     md_d2_try ? 100.0 * md_d2_hit / md_d2_try : 0.0,
+                     md_d3_try ? 100.0 * md_d3_hit / md_d3_try : 0.0,
+                     md_miss_tot, md_miss_tot ? 100.0 * md_miss_r2 / md_miss_tot : 0.0);
+    }
+    if (tree_audit && mtp_on) {
+            if (!alt_mask.empty() && Kd >= 1) {
+                const auto& cm = m_.tree_tok_mask();
+                const int L = cfg.num_layers;
+                const size_t lwords = (size_t)L * 4;
+                if (cm.size() >= (size_t)(Kd + 1) * lwords) {
+                    long inter_d1 = 0, uni_d1 = 0, u_chain = 0, u_chain_plus_alt = 0, u_chain_minus_last = 0;
+                    for (size_t i = 0; i < lwords; i++) {
+                        const uint64_t a = alt_mask[i];
+                        const uint64_t b1 = cm[lwords + i];  // t=1 (d1)
+                        uint64_t uc_prev = 0;
+                        for (int t = 0; t < Kd; t++) uc_prev |= cm[(size_t)t * lwords + i];
+                        const uint64_t uc = uc_prev | cm[(size_t)Kd * lwords + i];
+                        inter_d1 += __builtin_popcountll(a & b1);
+                        uni_d1 += __builtin_popcountll(a | b1);
+                        u_chain_minus_last += __builtin_popcountll(uc_prev);
+                        u_chain += __builtin_popcountll(uc);
+                        u_chain_plus_alt += __builtin_popcountll(uc | a);
+                    }
+                    ta_ov_n++;
+                    ta_jacc_sum += uni_d1 ? (double)inter_d1 / uni_d1 : 0.0;
+                    ta_uniq_base_sum += (double)u_chain;
+                    ta_duniq_alt_sum += (double)(u_chain_plus_alt - u_chain);
+                    ta_duniq_chain_sum += (double)(u_chain - u_chain_minus_last);
+                }
+            }
+            m_.set_tree_capture(false);
+        }
         const double verify_ms = secs(t_f0, Clock::now()) * 1000.0;
         if (rest_on) cost_model.observe(Kd + 1, secs(t_f0, Clock::now()) * 1000.0, (double)m_.unique_experts_last());
         if (calib_on) calib.observe(Kd + 1, verify_ms);   // APEX RC1: online cost update
@@ -593,7 +723,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
             const float* L = &logits[(size_t)i * V];
             const int d = drafts[i];
             if (greedy) {
-                int tgt = argmax(L, V);
+                int tgt = (greedy_ids[i] >= 0) ? greedy_ids[i] : argmax(L, V);
                 if (tgt == d) { accepted++; emit.push_back(d); continue; }
                 emit.push_back(tgt);
                 rejected = true;
@@ -621,7 +751,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
         if (!rejected) {
             const float* L = &logits[(size_t)Kd * V];
             int bonus;
-            if (greedy) bonus = argmax(L, V);
+            if (greedy) bonus = (greedy_ids[Kd] >= 0) ? greedy_ids[Kd] : argmax(L, V);
             else { sampling_probs(L, V, opt.sampling, p); bonus = sample_from(p, rng); }
             emit.push_back(bonus);
         }
@@ -645,22 +775,71 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
         }
         st.accepted += accepted;
         st.ngram_accepted += std::min(accepted, m_ng);
+        if (mtp_drift && mtp_on && Kd >= 1 && !emit.empty()) {
+            md_passes++;
+            md_k_sum += Kd;
+            md_actual_acc += accepted;
+            double pr = 1.0;
+            for (int j = 0; j < Kd && j < kMtpMax; j++) { pr *= mcal[j][mb[j]]; md_pred_acc += pr; }
+            if (accepted >= 1) md_d1_hit++;
+            if (Kd >= 2 && accepted >= 1) { md_d2_try++; if (accepted >= 2) md_d2_hit++; }
+            if (Kd >= 3 && accepted >= 2) { md_d3_try++; if (accepted >= 3) md_d3_hit++; }
+            if (rejected && accepted < Kd && accepted < kMtpMax) {
+                md_miss_tot++;
+                if (emit[accepted] == md_alt[accepted]) md_miss_r2++;
+            }
+        }
+        if (tree_audit && mtp_on && Kd >= 1 && !emit.empty()) {
+            ta_steps++;
+            if (p1_alt1 >= 0.10f) { ta_alt_gt10++; if (accepted == 0 && emit[0] == d1_alt1) ta_alt_gt10_hit++; }
+            if (p1_alt1 >= 0.15f) { ta_alt_gt15++; if (accepted == 0 && emit[0] == d1_alt1) ta_alt_gt15_hit++; }
+            if (accepted == 0) {
+                ta_d1_misses++;
+                if (emit[0] == d1_alt1) ta_r2_hits++;
+                if (emit[0] == d1_alt2) ta_r3_hits++;
+                if (mp[0] < 0.7f) { ta_miss_lo++; if (emit[0] == d1_alt1) ta_r2_lo++; }
+                else { ta_miss_hi++; if (emit[0] == d1_alt1) ta_r2_hi++; }
+            }
+            // Dynamic single-leaf oracle: pick j* = argmax_{j<Kd} reach[j] * mp_alt[j]
+            int bj = -1; float bscore = 0.f;
+            for (int j = 0; j < Kd && j < kMtpMax; j++) {
+                float sc = md_reach[j] * mp_alt[j];
+                if (md_alt[j] >= 0 && sc > bscore) { bscore = sc; bj = j; }
+            }
+            if (bj >= 0) {
+                ta_dyn_try++;
+                if (rejected && accepted == bj) { ta_dyn_reach++; if (emit[0 + accepted] == md_alt[bj]) ta_dyn_hit++; }
+                if (bscore >= 0.12f) {
+                    ta_dyn15_try++;
+                    if (rejected && accepted == bj && emit[accepted] == md_alt[bj]) ta_dyn15_hit++;
+                }
+            }
+        }
         if (chain_on && !emit.empty()) chain.learn(cprop, emit.data(), (int)emit.size());
         if (mtp_on) {   // rows 0..accepted of the verify pass are real positions n..n+accepted: queue them as MTP entries (next token = emit[j])
             if (mstart + (int)mt.size() != n) fail("MTP: pending entries out of sync");
             const float* xr = m_.resid_buf();
             mh.insert(mh.end(), xr, xr + (size_t)(accepted + 1) * H);
             for (int j = 0; j <= accepted; j++) mt.push_back(emit[j]);
-            if (Kd >= 1) { const int a = accepted >= 1; st.mtp_drafted[0]++; st.mtp_accepted[0] += a; }
-            if (Kd >= 2 && accepted >= 1) { const int a = accepted >= 2; st.mtp_drafted[1]++; st.mtp_accepted[1] += a; }
-            // shadow calibration: emit[0] is the true token after `last`; emit[1] (when the first draft was accepted) the one after it
-            if (md[0] >= 0) {
-                const bool h1 = emit[0] == md[0];
-                mtp_cal(0, mb[0], h1);
-                if (md[1] >= 0 && h1 && emit.size() >= 2) mtp_cal(1, mb[1], emit[1] == md[1]);
+            for (int j = 0; j < kMtpMax && Kd > j && (j == 0 || accepted >= j); j++) {
+                st.mtp_drafted[j]++;
+                if (accepted > j) st.mtp_accepted[j]++;
             }
-            mbase = 0.9 * mbase + 0.1 * (verify_ms / kMtpCost[std::min(Kd, 2)]);
-            if (mtp_trace) std::fprintf(stderr, "MTP_TRACE n=%d k=%d acc=%d d=%d,%d p=%.2f,%.2f emit0=%d ms=%.1f c1=%.2f c2=%.2f dc=%.3f\n", n, Kd, accepted, md[0], md[1], mp[0], md[1] >= 0 ? mp[1] : 0.f, emit[0], verify_ms, md[0] >= 0 ? mcal[0][mb[0]] : 0.0, md[1] >= 0 ? mcal[1][mb[1]] : 0.0, mdc);
+            // shadow calibration: emit[j] is the true token after position n + j - 1 when all earlier steps matched
+            for (int j = 0; j < kMtpMax && md[j] >= 0 && j < (int)emit.size(); j++) {
+                const bool hj = emit[j] == md[j];
+                mtp_cal(j, mb[j], hj);
+                if (!hj) break;
+            }
+            if (Kd == 0) {
+                mbase = 0.85 * mbase + 0.15 * verify_ms;
+            } else {
+                const int kd_c = std::min(Kd, kMtpMax);
+                mcost[kd_c] = 0.85 * mcost[kd_c] + 0.15 * std::clamp(verify_ms / mbase, 1.05, 3.5);
+            }
+            if (mtp_trace) std::fprintf(stderr, "MTP_TRACE n=%d k=%d acc=%d d=%d,%d,%d p=%.2f,%.2f,%.2f emit0=%d ms=%.1f c1=%.2f c2=%.2f c3=%.2f dc=%.3f\n",
+                                        n, Kd, accepted, md[0], md[1], md[2], mp[0], md[1] >= 0 ? mp[1] : 0.f, md[2] >= 0 ? mp[2] : 0.f, emit[0], verify_ms,
+                                        md[0] >= 0 ? mcal[0][mb[0]] : 0.0, md[1] >= 0 ? mcal[1][mb[1]] : 0.0, md[2] >= 0 ? mcal[2][mb[2]] : 0.0, mdc);
         }
         if (src == 2) st.rest_accepted += accepted;
         if (src && rest_trace) {   // LB_REST_TRACE=1: one line per executed REST pass (offline calibration of the table probabilities)
@@ -678,6 +857,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
         for (int t : emit) {
             if (st.generated_tokens >= opt.max_new_tokens) { done = true; break; }
             ctx.push_back(t);
+            if (mtp_on) m_.add_mtp_extra(t);
             if (r3_vgate >= 0.f) r3_oov_push(t);
             if (rest_on) { gate_static.shadow_feed(t); gate_sess.shadow_feed(t); }
             st.generated_tokens++;
@@ -714,6 +894,22 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
         std::fprintf(stderr, "[rc3-turbo] T=1 avg experts %.3f over %.0f token-layers\n", n1 > tst0 ? (s1 - tss0) / (n1 - tst0) : 0.0, n1 - tst0);
     }
     if (dtc) dtc->print_stats();
+    if (mtp_drift && mtp_on && md_passes > 0) {
+        std::fprintf(stderr, "MTP_DRIFT {\"passes\":%ld,\"avg_k\":%.3f,\"pred_acc_p\":%.3f,\"act_acc_p\":%.3f,\"d1_pct\":%.1f,\"d2_pct\":%.1f,\"d3_pct\":%.1f,\"miss_tot\":%ld,\"miss_r2_pct\":%.1f}\n",
+                     md_passes, md_k_sum / md_passes, md_pred_acc / md_passes, md_actual_acc / md_passes,
+                     100.0 * md_d1_hit / md_passes,
+                     md_d2_try ? 100.0 * md_d2_hit / md_d2_try : 0.0,
+                     md_d3_try ? 100.0 * md_d3_hit / md_d3_try : 0.0,
+                     md_miss_tot, md_miss_tot ? 100.0 * md_miss_r2 / md_miss_tot : 0.0);
+    }
+    if (tree_audit && mtp_on) {
+        std::fprintf(stderr, "TREE_AUDIT {\"steps\":%ld,\"d1_miss\":%ld,\"r2_hit\":%ld,\"r3_hit\":%ld,\"miss_lo\":%ld,\"r2_lo\":%ld,\"miss_hi\":%ld,\"r2_hi\":%ld,\"alt10\":%ld,\"alt10_hit\":%ld,\"alt15\":%ld,\"alt15_hit\":%ld,\"dyn_try\":%ld,\"dyn_reach\":%ld,\"dyn_hit\":%ld,\"dyn12_try\":%ld,\"dyn12_hit\":%ld,\"ov_n\":%ld,\"jacc_d1_alt1\":%.4f,\"uniq_chain\":%.1f,\"duniq_alt1\":%.1f,\"duniq_chain_last\":%.1f}\n",
+                     ta_steps, ta_d1_misses, ta_r2_hits, ta_r3_hits, ta_miss_lo, ta_r2_lo, ta_miss_hi, ta_r2_hi,
+                     ta_alt_gt10, ta_alt_gt10_hit, ta_alt_gt15, ta_alt_gt15_hit,
+                     ta_dyn_try, ta_dyn_reach, ta_dyn_hit, ta_dyn15_try, ta_dyn15_hit, ta_ov_n,
+                     ta_ov_n ? ta_jacc_sum / ta_ov_n : 0.0, ta_ov_n ? ta_uniq_base_sum / ta_ov_n : 0.0,
+                     ta_ov_n ? ta_duniq_alt_sum / ta_ov_n : 0.0, ta_ov_n ? ta_duniq_chain_sum / ta_ov_n : 0.0);
+    }
     if (eag) {
         if (r3_vgate >= 0.f) std::fprintf(stderr, "[eagle] vocabulary gate %.2f: %ld drafter steps skipped\n", r3_vgate, r3_vskip);
         std::fprintf(stderr, "[eagle] verify_passes=%d draft_passes=%ld used=%ld drafted=%ld accepted=%ld steps=%ld step_ms=%.2f catchup_ms=%.1f d=%.3f base_ms=%.1f lookup_strong=%ld off_periods=%ld\n",
@@ -726,6 +922,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
     // depend on where the drafts of the last pass came from: same greedy request, different reply with and without the drafter.
     committed_.assign(ctx.begin(), ctx.begin() + std::min<size_t>(ctx.size() - 1, (size_t)kv.len));
     st.decode_s = secs(t_dec0, Clock::now());
+    dg_finish(st.decode_s * 1000.0, st.generated_tokens, (int)st.verify_passes);
     st.tokens_per_s = st.decode_s > 0 ? st.generated_tokens / st.decode_s : 0;
     st.head_screened = (int)(m_.head_screened_calls - scr0); st.head_full = (int)(m_.head_full_calls - full0);
     return st;

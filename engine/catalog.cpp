@@ -7,14 +7,12 @@
 #include "catalog.h"
 
 #include "json.h"
+#include "membw.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cctype>
-#include <chrono>
 #include <cstdio>
 #include <cstring>
-#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -68,33 +66,16 @@ std::string lower(std::string s) {
     return s;
 }
 
-// Sequential read speed of this machine's memory with all threads (GB/s). Measured once, ~0.3 s, on first use.
+// Sequential read speed of this machine's memory with half the logical CPUs (GB/s). Measured once, ~0.3 s, on first use, with the
+// shared measurement of engine/membw.cpp (the same one `veltra tune` sweeps over thread counts).
 double memory_bandwidth_gbs(bool engine_busy) {
     static std::mutex mu;
     static double cached = 0.0;
     std::lock_guard<std::mutex> lk(mu);
     if (cached > 0 || engine_busy) return cached;
-    const size_t words = (192u << 20) / 8;
-    std::unique_ptr<uint64_t[]> buf(new uint64_t[words]);
-    for (size_t i = 0; i < words; i++) buf[i] = i;
     const int threads = std::max(1, std::min(16, static_cast<int>(std::thread::hardware_concurrency()) / 2));
-    std::atomic<uint64_t> sink{0};
-    double best = 0;
-    for (int pass = 0; pass < 4; pass++) {
-        const auto t0 = std::chrono::steady_clock::now();
-        std::vector<std::thread> pool;
-        for (int t = 0; t < threads; t++)
-            pool.emplace_back([&, t] {
-                uint64_t a = 0, b = 0, c = 0, d = 0;
-                const size_t lo = words * t / threads, hi = words * (t + 1) / threads;
-                for (size_t i = lo; i + 4 <= hi; i += 4) { a += buf[i]; b += buf[i + 1]; c += buf[i + 2]; d += buf[i + 3]; }
-                sink += a + b + c + d;
-            });
-        for (auto& th : pool) th.join();
-        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        if (s > 0) best = std::max(best, words * 8 / 1e9 / s);
-    }
-    cached = best > 0 && sink.load() != 1 ? best : 10.0;
+    const double best = membw::measure_gbs(threads, 192u << 20, 4);
+    cached = best > 0 ? best : 10.0;
     return cached;
 }
 

@@ -259,12 +259,30 @@ int run_kernel_selftest(std::string& report) {
                         }
                         want[(size_t)e * rows + r] = acc;
                     }
+                std::vector<uint16_t> gsk16((size_t)nrb * nt * 64, (uint16_t)0);
+                std::vector<float> gsk_from_f16((size_t)nrb * nt * 64, 0.f);
+                for (int r = 0; r < rows; r++)
+                    for (int t = 0; t < nt; t++) {
+                        const uint16_t h = f32_to_f16(gs[(size_t)r * nt + t]);
+                        const size_t idx = ((size_t)(r / 64) * nt + t) * 64 + r % 64;
+                        gsk16[idx] = h;
+                        gsk_from_f16[idx] = 0.5f * f16_to_f32(h);
+                    }
                 NibView nv; nv.rows = rows; nv.ntile = nt; nv.w = w.data(); nv.gs = gsk.data();
+                NibView nv16_ref; nv16_ref.rows = rows; nv16_ref.ntile = nt; nv16_ref.w = w.data(); nv16_ref.gs = gsk_from_f16.data();
+                NibView nv16; nv16.rows = rows; nv16.ntile = nt; nv16.w = w.data(); nv16.gs16 = gsk16.data();
                 for (Isa isa : isas) {
                     if (!isa_available(isa) || isa == Isa::Neon) continue;
-                    std::vector<float> got((size_t)E * rp, -777.f);
+                    std::vector<float> got((size_t)E * rp, -777.f), got16((size_t)E * rp, -777.f), got16_ref((size_t)E * rp, -777.f);
                     nibble_gemm(isa, nv, q.data(), (size_t)n, A.data(), E, got.data(), (size_t)rp, 0, nrb, use_ss ? ssv.data() : nullptr);
+                    nibble_gemm(isa, nv16_ref, q.data(), (size_t)n, A.data(), E, got16_ref.data(), (size_t)rp, 0, nrb, use_ss ? ssv.data() : nullptr);
+                    nibble_gemm(isa, nv16, q.data(), (size_t)n, A.data(), E, got16.data(), (size_t)rp, 0, nrb, use_ss ? ssv.data() : nullptr);
                     bool ok = true;
+                    if (std::memcmp(got16.data(), got16_ref.data(), got16.size() * 4) != 0) {
+                        ok = false;
+                        std::snprintf(nb, sizeof nb, "FAIL nibble gs16 bit-exact %s rows=%d nt=%d E=%d ss=%d\n", isa_name(isa), rows, nt, E, use_ss ? 1 : 0);
+                        report += nb;
+                    }
                     for (int e = 0; e < E && ok; e++)
                         for (int r = 0; r < rows; r++) {
                             double tol = 2e-5 * (std::fabs(want[(size_t)e * rows + r]) + 15.0 * 127.0 * 128.0 * nt * 4.0) + 1e-3;
@@ -349,6 +367,40 @@ int run_kernel_selftest(std::string& report) {
                     if (!ok) failures++;
                 }
             }
+    }
+
+    // ---- KV-stationary T-batched attn_gqa_chunk_batch_hd bit-exactness vs bt * attn_gqa_chunk_hd
+    if (cpu_has_f16c_fma()) {
+        for (int HD : {128, 256})
+            for (int G : {1, 2, 4, 8})
+                for (int bt : {2, 4, 7})
+                    for (int n : {17, 128}) {
+                        const int NB = HD / 16;
+                        std::vector<float> q((size_t)bt * G * HD), ks((size_t)n * NB), vs((size_t)n * NB);
+                        std::vector<int8_t> k8((size_t)n * HD), v8((size_t)n * HD);
+                        for (size_t i = 0; i < q.size(); i++) q[i] = ((int)(rng() % 2001) - 1000) * 0.002f;
+                        for (size_t i = 0; i < k8.size(); i++) k8[i] = (int8_t)((int)(rng() % 255) - 127);
+                        for (size_t i = 0; i < v8.size(); i++) v8[i] = (int8_t)((int)(rng() % 255) - 127);
+                        for (size_t i = 0; i < ks.size(); i++) { ks[i] = ((int)(rng() % 100) + 1) * 0.001f; vs[i] = ((int)(rng() % 100) + 1) * 0.001f; }
+                        std::vector<float> mr((size_t)bt * 8, 0.f), lr((size_t)bt * 8, 0.f), ar((size_t)bt * G * HD, 0.f);
+                        std::vector<float> mb((size_t)bt * 8, 0.f), lbv((size_t)bt * 8, 0.f), ab((size_t)bt * G * HD, 0.f);
+                        std::vector<float> scr((size_t)bt * n * 8 + 32 * HD + 64);
+                        for (int t = 0; t < bt; t++) {
+                            const bool ok1 = attn_gqa_chunk_hd(HD, G, &q[(size_t)t * G * HD], k8.data(), ks.data(), v8.data(), vs.data(), n, &mr[t * 8], &lr[t * 8], &ar[(size_t)t * G * HD], scr.data());
+                            checks++;
+                            if (!ok1) { failures++; report += "FAIL attn_gqa_chunk_hd\n"; }
+                        }
+                        const bool okb = attn_gqa_chunk_batch_hd(HD, G, bt, q.data(), k8.data(), ks.data(), v8.data(), vs.data(), n, mb.data(), lbv.data(), ab.data(), scr.data());
+                        checks++;
+                        bool eq = okb && std::memcmp(mr.data(), mb.data(), mr.size() * 4) == 0 &&
+                                  std::memcmp(lr.data(), lbv.data(), lr.size() * 4) == 0 &&
+                                  std::memcmp(ar.data(), ab.data(), ar.size() * 4) == 0;
+                        if (!eq) {
+                            failures++;
+                            std::snprintf(buf, sizeof buf, "FAIL attn_gqa_chunk_batch_hd HD=%d G=%d bt=%d n=%d\n", HD, G, bt, n);
+                            report += buf;
+                        }
+                    }
     }
 
     std::snprintf(buf, sizeof buf, "kernel selftest: %d checks, %d failures; best ISA = %s\n", checks, failures, isa_name(best_isa()));

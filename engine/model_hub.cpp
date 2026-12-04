@@ -33,6 +33,7 @@
 #  include <csignal>
 #  include <fcntl.h>
 #  include <spawn.h>
+#  include <sys/stat.h>
 #  include <sys/wait.h>
 #  include <unistd.h>
 extern char** environ;
@@ -78,6 +79,7 @@ struct CatalogEntry {
     // A ready-made .vlt at `url`, pinned by size and SHA-256: downloaded as is (resumable), nothing to convert.
     uint64_t url_bytes = 0;
     const char* url_sha256 = "";
+    bool gated = false;          // the Hugging Face repository needs a login (accepted terms + read token)
 };
 
 // Sizes of the two MoE files are the real files on the reference server. The dense Qwen3 rows are
@@ -89,7 +91,7 @@ const CatalogEntry kCatalog[] = {
      "Qwen/Qwen3-1.7B", "", "Klein allround model; past op bijna elke pc.", "Qwen/Qwen3-1.7B", 2, 4074988000ull},
     {"qwen3-1.7b-abliterated", "Qwen3-1.7B-abliterated (huihui-ai)", "qwen3-1.7b-abliterated.vlt", "2B dense", "Q4_K + INT8 embeddings", 1.07, 24.9, false,
      "huihui-ai/Qwen3-1.7B-abliterated", "", "Qwen3-1.7B zonder weigeringen (community-versie, abliteration). Vraagt een Hugging Face-login.",
-     "huihui-ai/Qwen3-1.7B-abliterated", 1, 3452619099ull},
+     "huihui-ai/Qwen3-1.7B-abliterated", 1, 3452619099ull, 0, "", true},
     {"qwen3-4b", "Qwen3-4B", "qwen3-4b.vlt", "4B dense", "Q4_K + INT8 embeddings", 2.35, 10.0, false,
      "Qwen/Qwen3-4B", "", "Middenmaat voor een laptop met 8 GB RAM.", "Qwen/Qwen3-4B", 3, 8056428000ull},
     {"qwen3-8b", "Qwen3-8B", "qwen3-8b.vlt", "8,2B dense", "Q4_K + INT8 embeddings", 4.92, 5.0, false,
@@ -484,6 +486,29 @@ bool install_from_hf(const CatalogEntry& e, const std::string& work, const std::
 
 }  // namespace
 
+bool hf_token_present() { return !hf_token().empty(); }
+
+bool save_hf_token(const std::string& token, std::string* err) {
+    std::string t = token;
+    while (!t.empty() && std::isspace((unsigned char)t.back())) t.pop_back();
+    while (!t.empty() && std::isspace((unsigned char)t.front())) t.erase(t.begin());
+    if (t.empty() || t.size() > 400 || !std::all_of(t.begin(), t.end(), [](unsigned char c) { return std::isalnum(c) || c == '_' || c == '-' || c == '.'; })) {
+        if (err) *err = "that is not a Hugging Face token (letters, digits, - _ . only)";
+        return false;
+    }
+    const std::string dir = plat::app_data_dir();
+    if (dir.empty()) { if (err) *err = "no writable data folder"; return false; }
+    const std::string path = dir + "/hf_token.txt";
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) { if (err) *err = "cannot write " + path; return false; }
+#if !defined(_WIN32)
+    ::fchmod(fileno(f), 0600);   // the token is for this user only
+#endif
+    const bool ok = std::fwrite(t.data(), 1, t.size(), f) == t.size() && std::fputc(0x0A, f) != EOF;
+    if (std::fclose(f) != 0 || !ok) { if (err) *err = "cannot write " + path; return false; }
+    return true;
+}
+
 std::vector<LocalModel> scan_models(const std::string& dir) {
     std::vector<LocalModel> out;
     std::error_code ec;
@@ -539,7 +564,7 @@ std::string catalog_json(const HwInfo& hw, const std::string& models_dir, const 
           << ",\"prebuilt\":" << (e.url_bytes ? "true" : "false")
           << ",\"loaded\":" << (loaded ? "true" : "false") << ",\"status\":" << jq(loaded ? "LOADED" : fit.status)
           << ",\"color\":" << jq(loaded ? "green" : fit.color) << ",\"reason\":" << jq(loaded ? std::string("draait nu") : fit.reason)
-          << ",\"runs_on\":" << jq(fit.runs_on) << ",\"notes\":" << jq(e.notes) << ",\"supported\":true"
+          << ",\"runs_on\":" << jq(fit.runs_on) << ",\"notes\":" << jq(e.notes) << ",\"supported\":true" << ",\"gated\":" << (e.gated ? "true" : "false")
           << market::meta_fields(*metas[meta_at], speed, meta_at) << "}";
         meta_at++;
     }

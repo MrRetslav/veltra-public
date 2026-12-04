@@ -214,8 +214,8 @@ int main(int argc, char** argv) {
     for (int i = 1; i + 1 < argc + 1; i++) {
         std::string k = argv[i];
         if (k.rfind("--", 0) != 0) continue;
-        if (k == "--bench-draft" || k == "--bench-batch" || k == "--help" || k == "--apex-tune" || k == "--apex-info") { a[k] = "1"; continue; }
-        if (k == "--int8-head" || k == "--exact-head" || k == "--screen-head" || k == "--apex" || k == "--apex-exact" || k == "--apex-dtc" || k == "--pareto-max") {  // bare flag = on; optional 0/1 value
+        if (k == "--bench-draft" || k == "--bench-batch" || k == "--help" || k == "--apex-tune" || k == "--apex-info" || k == "--seq-logits") { a[k] = "1"; continue; }
+        if (k == "--int8-head" || k == "--exact-head" || k == "--screen-head" || k == "--apex" || k == "--apex-exact" || k == "--apex-turbo" || k == "--apex-dtc" || k == "--pareto-max") {  // bare flag = on; optional 0/1 value
             if (i + 1 < argc && (std::string(argv[i + 1]) == "0" || std::string(argv[i + 1]) == "1" || (k == "--screen-head" && std::string(argv[i + 1]) == "2"))) a[k] = argv[++i]; else a[k] = "1";
             continue;
         }
@@ -240,12 +240,14 @@ int main(int argc, char** argv) {
     if (!a.count("--model") || a.count("--help")) { std::fprintf(stderr, "usage: veltra-gen --model m.vlt --ids 1,2,3 ...  (legacy .lbt files load too; env VELTRA_<NAME> or LB_<NAME>)\n"
         "  --apex         APEX, fastest setting (top-5 experts, EAGLE-3 drafter, copy drafts). Changes answers, like --pareto-max\n"
         "  --apex-exact   APEX, lossless: same greedy tokens as --pareto-max (top-6 experts), faster through EAGLE-3 drafts\n"
+        "  --apex-turbo   APEX + geometric 0.85^t BMASS MoE routing (tau=0.20, min-k=4, edge=4, prot=1, mtp-k=6)\n"
         "  --apex-eagle FILE  EAGLE-3 drafter (.egl, scripts/eagle_convert.py); default: <model name>.egl next to the model\n"
         "  --apex-tune    measure the verify-cost timings of this machine again (cached in the app data folder; also done on first use)\n"
         "  --apex-dtc [0|1]  diff-tracking copy drafts on/off (on in --apex)\n"
         "  --apex-info    print what APEX would use on this machine (CPU features, threads, free RAM, timing cache) and exit\n"
         "  Without --threads APEX uses the physical cores (performance cores on hybrid CPUs). Explicit flags (--moe-k, ...) win.\n"); return a.count("--help") ? 0 : 2; }
-    const ApexMode apex_mode = get("--apex", "0") != "0" ? ApexMode::Fast : get("--apex-exact", "0") != "0" ? ApexMode::Exact : ApexMode::Off;
+    const bool apex_turbo = get("--apex-turbo", "0") != "0";
+    const ApexMode apex_mode = (get("--apex", "0") != "0" || apex_turbo) ? ApexMode::Fast : get("--apex-exact", "0") != "0" ? ApexMode::Exact : ApexMode::Off;
     const bool apex = apex_mode != ApexMode::Off;
     if (a.count("--apex-eagle")) veltra_set_env("VELTRA_APEX_EAGLE", get("--apex-eagle", "0").c_str());
     if (a.count("--apex-dtc")) {   // explicit on / off wins over the preset
@@ -258,6 +260,7 @@ int main(int argc, char** argv) {
     std::string apex_on, apex_drafter;
     if (apex) {   // before the model / thread pool exists
         apex_on = lb::apex_enable_product(apex_mode, veltra_set_env);
+        if (apex_turbo) lb::apex_enable_turbo(veltra_set_env);
         apex_drafter = lb::apex_find_drafter(a["--model"]);
         if (!apex_drafter.empty()) veltra_set_env("VELTRA_APEX_EAGLE", apex_drafter.c_str());
         else std::fprintf(stderr, "[apex] no EAGLE-3 drafter found (--apex-eagle FILE, or <model name>.egl next to the model): APEX runs without it, slower\n");
@@ -319,10 +322,15 @@ int main(int argc, char** argv) {
         }
         Transformer model(f, cfg, max_ctx, kvm, std::atoi(get("--threads", "0").c_str()), isa);
 
+        const float moe_prune_arg = a.count("--moe-prune") ? (float)std::atof(a["--moe-prune"].c_str()) : -1.f;
+        const int moe_mink_arg = a.count("--moe-min-k") ? std::atoi(a["--moe-min-k"].c_str()) : (moe_prune_arg > 0.f ? 3 : -1);
+        const int moe_edge_arg = a.count("--moe-edge") ? std::atoi(a["--moe-edge"].c_str()) : -1;
+        const int moe_edge_k_arg = a.count("--moe-edge-k") ? std::atoi(a["--moe-edge-k"].c_str()) : -1;
+        const int moe_pp_arg = a.count("--moe-prefill-prune") ? std::atoi(a["--moe-prefill-prune"].c_str()) : (moe_prune_arg > 0.f ? 1 : -1);
         model.moe_turbo.apply(get("--mode", "strict") == "turbo", a.count("--moe-alpha") ? (float)std::atof(a["--moe-alpha"].c_str()) : -1.f,
-                              std::atoi(get("--moe-min-k", "-1").c_str()), std::atoi(get("--moe-kmax", "-1").c_str()),
+                              moe_mink_arg, std::atoi(get("--moe-kmax", "-1").c_str()),
                               a.count("--moe-mass") ? (float)std::atof(a["--moe-mass"].c_str()) : -1.f,
-                              std::atoi(get("--moe-edge", "-1").c_str()), std::atoi(get("--moe-edge-k", "-1").c_str()), std::atoi(get("--moe-prefill-prune", "-1").c_str()));
+                              moe_edge_arg, moe_edge_k_arg, moe_pp_arg, moe_prune_arg);
         const bool pareto = apex || get("--pareto-max", "0") != "0";   // --pareto-max 1: the locked preset (also part of the APEX presets); the single flags below win
         const int preset_k = apex ? apex_preset(apex_mode).moe_k : ParetoMaxPreset::moe_k;
         model.moe_k = std::atoi(get("--moe-k", pareto ? std::to_string(preset_k).c_str() : "0").c_str());
@@ -648,7 +656,7 @@ int main(int argc, char** argv) {
         }
         o.spec.adaptive = get("--adaptive", "1") == "1";
         o.spec.mtp = get("--mtp", "0") != "0";   // --mtp 1: native MTP drafts (greedy, models with an MTP block); works with --spec 0 too
-        o.spec.mtp_k = std::atoi(get("--mtp-k", "2").c_str());
+        o.spec.mtp_k = std::atoi(get("--mtp-k", apex_turbo ? "6" : "2").c_str());
         if (o.spec.mtp && !model.mtp_available()) std::fprintf(stderr, "mtp: model has no usable MTP block, plain decoding\n");
         if (get("--rest", "0") != "0") {   // --rest IDX_PATH (or "session" = session lookup + cost gate only) [--rest-k N] [--rest-min-gain X]
             o.spec.rest = true;
@@ -669,6 +677,9 @@ int main(int argc, char** argv) {
         SpecDecoder dec(model);
         struct TealPrint { Transformer& m; ~TealPrint() { if (m.teal_active()) std::fprintf(stderr, "%s\n", m.teal_report().c_str()); } } teal_print{model};
         std::vector<int> out;
+        { const char* dw = std::getenv("DG_WARM"); const int nw = dw ? std::atoi(dw) : 0;   // DG: warm-up runs of the same request in this process (page faults, caches); only the last run is measured
+          for (int wi = 0; wi < nw; wi++) { std::fprintf(stderr, "DGRUN warm %d\n", wi); std::vector<int> o2; dec.run(ids, o, cfg.eos_token_ids, [&](int t) { o2.push_back(t); return true; }); } }
+        std::fprintf(stderr, "DGRUN measured\n");
         GenStats st = dec.run(ids, o, cfg.eos_token_ids, [&](int t) { out.push_back(t); return true; });
         std::printf("{\"tokens\":[");
         for (size_t i = 0; i < out.size(); i++) std::printf("%s%d", i ? "," : "", out[i]);
@@ -677,8 +688,8 @@ int main(int argc, char** argv) {
                     "\"ngram_accepted\":%d,\"finish_reason\":\"%s\"}}\n",
                     isa_name(isa), model.n_threads(), model.kv().bytes(), st.prompt_tokens, st.generated_tokens, st.prefill_s, st.decode_s,
                     st.tokens_per_s, st.drafted, st.accepted, st.verify_passes, st.ngram_drafted, st.ngram_accepted, st.finish_reason.c_str());
-        if (o.spec.mtp) std::fprintf(stderr, "MTP_STATS {\"d1\":%d,\"a1\":%d,\"d2\":%d,\"a2\":%d,\"passes\":%d,\"generated\":%d,\"mtp_s\":%.4f,\"prefill_s\":%.4f,\"tok_s\":%.3f}\n",
-                                     st.mtp_drafted[0], st.mtp_accepted[0], st.mtp_drafted[1], st.mtp_accepted[1], st.verify_passes, st.generated_tokens, st.mtp_s, st.prefill_s, st.tokens_per_s);
+        if (o.spec.mtp) std::fprintf(stderr, "MTP_STATS {\"d1\":%d,\"a1\":%d,\"d2\":%d,\"a2\":%d,\"d3\":%d,\"a3\":%d,\"d4\":%d,\"a4\":%d,\"d5\":%d,\"a5\":%d,\"d6\":%d,\"a6\":%d,\"d7\":%d,\"a7\":%d,\"passes\":%d,\"generated\":%d,\"mtp_s\":%.4f,\"prefill_s\":%.4f,\"tok_s\":%.3f}\n",
+                                     st.mtp_drafted[0], st.mtp_accepted[0], st.mtp_drafted[1], st.mtp_accepted[1], st.mtp_drafted[2], st.mtp_accepted[2], st.mtp_drafted[3], st.mtp_accepted[3], st.mtp_drafted[4], st.mtp_accepted[4], st.mtp_drafted[5], st.mtp_accepted[5], st.mtp_drafted[6], st.mtp_accepted[6], st.verify_passes, st.generated_tokens, st.mtp_s, st.prefill_s, st.tokens_per_s);
         if (o.spec.rest) std::fprintf(stderr, "REST_STATS {\"lookups\":%d,\"hits\":%d,\"static_passes\":%d,\"static_drafted\":%d,\"static_accepted\":%d,\"draft_s\":%.6f,\"passes\":%d,\"generated\":%d}\n",
                                       st.rest_lookups, st.rest_hits, st.rest_passes, st.rest_drafted, st.rest_accepted, st.rest_draft_s, st.verify_passes, st.generated_tokens);
         if (model.moe_turbo.active()) std::fprintf(stderr, "[moe-turbo] avg experts/token-layer %.3f over %ld decode tokens*layers\n", model.moe_avg_experts(), model.moe_stat_tokens());

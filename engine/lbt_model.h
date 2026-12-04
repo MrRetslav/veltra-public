@@ -111,7 +111,8 @@ struct GridLinear {
 struct NibLinear {
     int ntile = 0;
     const uint8_t* w = nullptr;
-    AlignedVec<float> gs;             // expanded lazily on first use (ensure_nib): loading a 30B MoE must not touch every expert's scales
+    AlignedVec<float> gs;             // expanded lazily on first use when gs_dtype != DT_F16
+    AlignedVec<uint16_t> gs16;        // expanded lazily on first use when gs_dtype == DT_F16 (raw f16 scales, 0.5x folded in kernel)
     const uint8_t* gs_src = nullptr;  // the file's `.gs` tensor ([rows][ntile], f16 / f32 / bf16)
     uint32_t gs_dtype = 0;
     int rows = 0;
@@ -149,6 +150,8 @@ struct LbLinear {
     std::vector<float> bias;
 };
 
+// exp_42: biased row-major int8 activation rows of a chunk of tokens (quantised once per token, shared by every expert that token is routed to); iq_gemm_bt reads them.
+struct SharedQ { const int8_t* q = nullptr; const float* ss = nullptr; size_t stride = 0; };
 // One group of linears applied to T consecutive input rows (an MoE expert: gate+up share the input, down has its own).
 struct LinJob {
     const LbLinear* w[2] = {nullptr, nullptr};
@@ -158,8 +161,9 @@ struct LinJob {
     float* y[2] = {nullptr, nullptr};   // [T][m_i]
     const ApexPrep* prep = nullptr;     // APEX_PREP: row i of this job = prepared row ptok[i] of *prep (x is not read)
     const int* ptok = nullptr;
+    const SharedQ* sq = nullptr;        // exp_42 (tiled prefill, IQ linears): slot i of this job = row ptok[i] of *sq (x is not read)
 };
-// Tokens per weight pass of the nibble / K-quant paths (default 32, env LB_SUBTOK, <= kMaxSub): bigger chunks stream every expert's / linear's
+// Tokens per weight pass of the nibble / K-quant paths (default 64 since exp_42, was 32; env LB_SUBTOK, <= kMaxSub): bigger chunks stream every expert's / linear's
 // weights fewer times during prefill (results do not depend on it: every slot is evaluated independently).
 constexpr int kMaxSub = 64;
 int sub_tokens();
@@ -173,6 +177,7 @@ struct NibSub {
     float sscale[2 * kMaxSub];
     size_t qoff, aoff, ssoff, yoff[2];
     const ApexPrep* prep;
+    const SharedQ* sq;
     const int* ptok;
     const int8_t* qp;      // set when the slots are read straight from *prep
     const int16_t* bp;

@@ -31,8 +31,13 @@ More APEX results, all in percent so they carry over to other hardware ([details
 </picture>
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/apex_35b_dark.png">
-  <img alt="APEX with native MTP on Qwen3.6-35B-A3B" src="docs/assets/apex_35b.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/apex_35b_v2_dark.png">
+  <img alt="APEX with native MTP on Qwen3.6-35B-A3B (52.59 tok/s bit-exact avg, 60.11 tok/s --apex-turbo code+JSON)" src="docs/assets/apex_35b_v2.png">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/apex_35b_progression_dark.png">
+  <img alt="Qwen3.6-35B-A3B Optimization Progression from Plain to Release R9 + --apex-turbo" src="docs/assets/apex_35b_progression.png">
 </picture>
 
 ## Status

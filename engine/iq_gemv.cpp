@@ -13,6 +13,7 @@
 #endif
 #include "iq_tables.h"
 #include "lb_common.h"
+#include "dgprof.h"
 
 namespace lb {
 
@@ -21,22 +22,37 @@ inline uint16_t ld16(const uint8_t* p) { uint16_t h; std::memcpy(&h, p, 2); retu
 inline uint32_t ld32(const uint8_t* p) { uint32_t h; std::memcpy(&h, p, 4); return h; }
 inline uint64_t ld64(const uint8_t* p) { uint64_t h; std::memcpy(&h, p, 8); return h; }
 
-// pshufb controls of the IQ2_XS scale vectors: sub-block ib -> lane 0: int16 (lo scale of ib) x8, lane 1: int16 (hi scale of ib) x8, from bytes [lo0 hi0 lo1 hi1 ...]
+// pshufb controls of the IQ2_XS and IQ3_XXS scale vectors:
+//   IQ2_XS (v[ib]): lane 0 = int16 (lo scale of ib) x8, lane 1 = int16 (hi scale of ib) x8, from bytes [lo0 hi0 lo1 hi1 ...]
+//   IQ3_XXS (v3[ib]): both lanes = int16 (scale of ib) x8, from bytes [sc0 sc1 ... sc7 ...]
+//   pack3: packs 4 dword scales per 128-bit lane into bytes 0..3
 struct ScSel {
     alignas(32) uint8_t v[8][32];
-    ScSel() { for (int ib = 0; ib < 8; ib++) for (int b = 0; b < 32; b++) v[ib][b] = (b & 1) ? 0x80 : (uint8_t)(2 * ib + (b >= 16 ? 1 : 0)); }
+    alignas(32) uint8_t v3[8][32];
+    alignas(32) uint8_t pack3[32];
+    ScSel() {
+        for (int ib = 0; ib < 8; ib++) {
+            for (int b = 0; b < 32; b++) {
+                v[ib][b] = (b & 1) ? 0x80 : (uint8_t)(2 * ib + (b >= 16 ? 1 : 0));
+                v3[ib][b] = (b & 1) ? 0x80 : (uint8_t)ib;
+            }
+        }
+        for (int b = 0; b < 32; b++) {
+            const int lb = b & 15;
+            pack3[b] = lb < 4 ? (uint8_t)(4 * lb) : 0x80;
+        }
+    }
 };
-// pshufb controls expanding one sign byte per group into 8 bytes: sub-block ib of IQ2_XS (source lane (ib>>1)&1, byte base 4*(ib&1) + 8*(ib>>2)) and of
-// IQ3_XXS (source lane ib>>2, dword ib&3). Destination lane 0 = groups 0,1 of the sub-block (8 bytes each), lane 1 = groups 2,3.
+// pshufb controls expanding one sign byte per group into 8 bytes: sub-block ib (0..3 within a 128-bit lane) of
+// IQ2_XS (after 0xD8 qword permute) and IQ3_XXS. Destination lane 0 = groups 0,1; lane 1 = groups 2,3.
 struct SgnSel {
-    alignas(32) uint8_t v2[8][32], v3[8][32];
+    alignas(32) uint8_t v3[4][32];
     alignas(32) uint8_t par[32], kmask[32], ones[32];
     SgnSel() {
-        for (int ib = 0; ib < 8; ib++) {
-            const int b2 = 4 * (ib & 1) + 8 * (ib >> 2), b3 = 4 * (ib & 3);
+        for (int ib = 0; ib < 4; ib++) {
+            const int b3 = 4 * ib;
             for (int b = 0; b < 32; b++) {
                 const int lane = b / 16, g = (b % 16) / 8;   // group within the lane
-                v2[ib][b] = (uint8_t)(b2 + 2 * lane + g);
                 v3[ib][b] = (uint8_t)(b3 + 2 * lane + g);
             }
         }
@@ -139,11 +155,38 @@ IQ_AVX2 inline __m256i sign_bytes(__m256i idx) {
     const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(idx, 4), m15);
     return _mm256_or_si256(idx, _mm256_xor_si256(_mm256_shuffle_epi8(lut, _mm256_and_si256(idx, m15)), _mm256_shuffle_epi8(lut, hi)));
 }
-// +-1 bytes of the 4 groups of one sub-block from a lane-duplicated vector of sign bytes
-IQ_AVX2 inline __m256i sign_mask(__m256i src, const uint8_t* ctrl) {
-    const __m256i km = _mm256_load_si256((const __m256i*)g_sgn.kmask);
+// +-1 bytes of the 4 groups of one sub-block from a lane-duplicated vector of sign bytes (register-pinned kmask & ones)
+IQ_AVX2 inline __m256i sign_mask_reg(__m256i src, const uint8_t* ctrl, __m256i km, __m256i ones) {
     const __m256i x = _mm256_shuffle_epi8(src, _mm256_load_si256((const __m256i*)ctrl));
-    return _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_and_si256(x, km), km), _mm256_load_si256((const __m256i*)g_sgn.ones));
+    return _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_and_si256(x, km), km), ones);
+}
+// Grid loaders for IQ2_XS and IQ3_XXS (pure INT grid loader for iq_wst; vmovhpd fast path for decode)
+IQ_AVX2 inline __m256i load_iq2xs_grid_hpd(const uint8_t* q8) {
+    const uint64_t w = ld64(q8);
+    __m128i g0 = _mm_loadl_epi64((const __m128i*)&iq2xs_grid[w & 511]);
+    __m128i g1 = _mm_loadl_epi64((const __m128i*)&iq2xs_grid[(w >> 32) & 511]);
+    g0 = _mm_castpd_si128(_mm_loadh_pd(_mm_castsi128_pd(g0), (const double*)&iq2xs_grid[(w >> 16) & 511]));
+    g1 = _mm_castpd_si128(_mm_loadh_pd(_mm_castsi128_pd(g1), (const double*)&iq2xs_grid[(w >> 48) & 511]));
+    return _mm256_set_m128i(g1, g0);
+}
+IQ_AVX2 inline __m256i load_iq2xs_grid(const uint8_t* q8) {
+    const uint64_t w = ld64(q8);
+    __m128i g0 = _mm_loadl_epi64((const __m128i*)&iq2xs_grid[w & 511]);
+    g0 = _mm_insert_epi64(g0, (long long)iq2xs_grid[(w >> 16) & 511], 1);
+    __m128i g1 = _mm_loadl_epi64((const __m128i*)&iq2xs_grid[(w >> 32) & 511]);
+    g1 = _mm_insert_epi64(g1, (long long)iq2xs_grid[(w >> 48) & 511], 1);
+    return _mm256_set_m128i(g1, g0);
+}
+IQ_AVX2 inline __m128i load4_iq3(uint32_t u) {
+    const __m128i a0 = _mm_cvtsi32_si128((int)iq3xxs_grid[u & 255u]);
+    const __m128i a1 = _mm_cvtsi32_si128((int)iq3xxs_grid[(u >> 8) & 255u]);
+    const __m128i a2 = _mm_cvtsi32_si128((int)iq3xxs_grid[(u >> 16) & 255u]);
+    const __m128i a3 = _mm_cvtsi32_si128((int)iq3xxs_grid[u >> 24]);
+    return _mm_unpacklo_epi64(_mm_unpacklo_epi32(a0, a1), _mm_unpacklo_epi32(a2, a3));
+}
+IQ_AVX2 inline __m256i load_iq3xxs_grid(const uint8_t* q8) {
+    const uint64_t w = ld64(q8);
+    return _mm256_set_m128i(load4_iq3((uint32_t)(w >> 32)), load4_iq3((uint32_t)w));
 }
 
 template <int TYPE, int TG>
@@ -152,6 +195,8 @@ IQ_AVX2 static void iq_group(const uint8_t* wg, int nsb, const int8_t* const* ap
     constexpr float KS = TYPE == QK_IQ2XS ? 0.125f : TYPE == QK_IQ3XXS ? 0.25f : 1.0f;
     const __m256i m15 = _mm256_set1_epi8(15);
     const __m256i lut = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)kvalues_iq4nl));
+    const __m256i km = _mm256_load_si256((const __m256i*)g_sgn.kmask);
+    const __m256i ones = _mm256_load_si256((const __m256i*)g_sgn.ones);
     for (int t = 0; t < nsb; t++) {
         const uint8_t* gp = wg + (size_t)t * 4 * SB;
         for (int r = 0; r < 4; r++) {
@@ -159,50 +204,48 @@ IQ_AVX2 static void iq_group(const uint8_t* wg, int nsb, const int8_t* const* ap
             __m256i is[TG];
             for (int k = 0; k < TG; k++) is[k] = _mm256_setzero_si256();
             if constexpr (TYPE == QK_IQ2XS) {
-                // per-superblock scale vectors for all 8 sub-blocks: byte pairs (2*lo+1, 2*hi+1) -> pshufb into [lo x8 int16 | hi x8 int16]
+                const int8_t* ak[TG];
+                for (int k = 0; k < TG; k++) { ak[k] = ap[k] + (size_t)t * 256; asm volatile("" : "+r"(ak[k])); }
                 const __m128i s8 = _mm_loadl_epi64((const __m128i*)(p + 66));
                 const __m128i lo4 = _mm_and_si128(s8, _mm256_castsi256_si128(m15)), hi4 = _mm_and_si128(_mm_srli_epi16(s8, 4), _mm256_castsi256_si128(m15));
                 const __m128i one = _mm_set1_epi8(1);
                 const __m128i sx = _mm_unpacklo_epi8(_mm_add_epi8(_mm_add_epi8(lo4, lo4), one), _mm_add_epi8(_mm_add_epi8(hi4, hi4), one));
                 const __m256i sxx = _mm256_broadcastsi128_si256(sx);
                 const __m256i qa = _mm256_srli_epi16(_mm256_loadu_si256((const __m256i*)(p + 2)), 9), qb = _mm256_srli_epi16(_mm256_loadu_si256((const __m256i*)(p + 34)), 9);
-                const __m256i sg = sign_bytes(_mm256_packus_epi16(qa, qb));
+                const __m256i sg = _mm256_permute4x64_epi64(sign_bytes(_mm256_packus_epi16(qa, qb)), 0xD8);
                 const __m256i sp0 = _mm256_permute2x128_si256(sg, sg, 0x00), sp1 = _mm256_permute2x128_si256(sg, sg, 0x11);
 #pragma GCC unroll 8
                 for (int ib = 0; ib < 8; ib++) {
-                    const uint64_t w = ld64(p + 2 + 8 * ib);
-                    __m128i g0 = _mm_loadl_epi64((const __m128i*)&iq2xs_grid[w & 511]);
-                    __m128i g1 = _mm_loadl_epi64((const __m128i*)&iq2xs_grid[(w >> 32) & 511]);
-                    g0 = _mm_castpd_si128(_mm_loadh_pd(_mm_castsi128_pd(g0), (const double*)&iq2xs_grid[(w >> 16) & 511]));
-                    g1 = _mm_castpd_si128(_mm_loadh_pd(_mm_castsi128_pd(g1), (const double*)&iq2xs_grid[w >> 48 & 511]));
-                    const __m256i G = _mm256_set_m128i(g1, g0);
-                    const __m256i S = sign_mask((ib >> 1) & 1 ? sp1 : sp0, g_sgn.v2[ib]);
+                    const __m256i G = load_iq2xs_grid_hpd(p + 2 + 8 * ib);
+                    const __m256i S = sign_mask_reg((ib >> 2) ? sp1 : sp0, g_sgn.v3[ib & 3], km, ones);
                     const __m256i sv = _mm256_shuffle_epi8(sxx, _mm256_load_si256((const __m256i*)g_scsel[ib]));
-                    for (int k = 0; k < TG; k++) is[k] = _mm256_add_epi32(is[k], _mm256_madd_epi16(dot_sgn(G, S, ap[k] + t * 256 + 32 * ib), sv));
+                    for (int k = 0; k < TG; k++) {
+                        is[k] = _mm256_add_epi32(is[k], _mm256_madd_epi16(dot_sgn(G, S, ak[k] + 32 * ib), sv));
+                        if (ib & 1) asm volatile("" : "+x"(is[k]));
+                    }
                 }
             } else if constexpr (TYPE == QK_IQ3XXS) {
-                // 7-bit sign indices of all 8 sub-blocks: dword ib = 4 index bytes (idx_l = (aux >> 7l) & 127)
+                const int8_t* ak[TG];
+                for (int k = 0; k < TG; k++) { ak[k] = ap[k] + (size_t)t * 256; asm volatile("" : "+r"(ak[k])); }
+                // 7-bit sign indices and vectorized 4-bit scales of all 8 sub-blocks
                 const __m256i D = _mm256_loadu_si256((const __m256i*)(p + 66));
                 const __m256i X = _mm256_or_si256(_mm256_or_si256(_mm256_and_si256(D, _mm256_set1_epi32(0x7f)), _mm256_and_si256(_mm256_slli_epi32(D, 1), _mm256_set1_epi32(0x7f00))),
                                                   _mm256_or_si256(_mm256_and_si256(_mm256_slli_epi32(D, 2), _mm256_set1_epi32(0x7f0000)), _mm256_and_si256(_mm256_slli_epi32(D, 3), _mm256_set1_epi32(0x7f000000))));
                 const __m256i sg = sign_bytes(X);
-                const __m256i sq0 = _mm256_permute2x128_si256(sg, sg, 0x00), sq1 = _mm256_permute2x128_si256(sg, sg, 0x11);
+                const __m256i sp0 = _mm256_permute2x128_si256(sg, sg, 0x00), sp1 = _mm256_permute2x128_si256(sg, sg, 0x11);
+                const __m256i sc32 = _mm256_or_si256(_mm256_slli_epi32(_mm256_srli_epi32(D, 28), 1), _mm256_set1_epi32(1));
+                const __m256i sc_lo = _mm256_shuffle_epi8(sc32, _mm256_load_si256((const __m256i*)g_scsel_s.pack3));
+                const __m128i sc8 = _mm_unpacklo_epi32(_mm256_castsi256_si128(sc_lo), _mm256_extracti128_si256(sc_lo, 1));
+                const __m256i scxx = _mm256_broadcastsi128_si256(sc8);
 #pragma GCC unroll 8
                 for (int ib = 0; ib < 8; ib++) {
-                    const uint32_t aux = ld32(p + 66 + 4 * ib);
-                    auto g32 = [&](int k) { return (const float*)&iq3xxs_grid[p[2 + 8 * ib + k]]; };   // direct byte loads: fewer ALU uops than shifting one u64
-                    __m128 ga = _mm_load_ss(g32(0));
-                    ga = _mm_insert_ps(ga, _mm_load_ss(g32(1)), 0x10);
-                    ga = _mm_insert_ps(ga, _mm_load_ss(g32(2)), 0x20);
-                    ga = _mm_insert_ps(ga, _mm_load_ss(g32(3)), 0x30);
-                    __m128 gb = _mm_load_ss(g32(4));
-                    gb = _mm_insert_ps(gb, _mm_load_ss(g32(5)), 0x10);
-                    gb = _mm_insert_ps(gb, _mm_load_ss(g32(6)), 0x20);
-                    gb = _mm_insert_ps(gb, _mm_load_ss(g32(7)), 0x30);
-                    const __m256i G = _mm256_castps_si256(_mm256_set_m128(gb, ga));
-                    const __m256i S = sign_mask(ib >> 2 ? sq1 : sq0, g_sgn.v3[ib]);
-                    const __m256i sv = _mm256_set1_epi16((short)(2 * (aux >> 28) + 1));
-                    for (int k = 0; k < TG; k++) is[k] = _mm256_add_epi32(is[k], _mm256_madd_epi16(dot_sgn(G, S, ap[k] + t * 256 + 32 * ib), sv));
+                    const __m256i G = load_iq3xxs_grid(p + 2 + 8 * ib);
+                    const __m256i S = sign_mask_reg((ib >> 2) ? sp1 : sp0, g_sgn.v3[ib & 3], km, ones);
+                    const __m256i sv = _mm256_shuffle_epi8(scxx, _mm256_load_si256((const __m256i*)g_scsel_s.v3[ib]));
+                    for (int k = 0; k < TG; k++) {
+                        is[k] = _mm256_add_epi32(is[k], _mm256_madd_epi16(dot_sgn(G, S, ak[k] + 32 * ib), sv));
+                        if (ib & 1) asm volatile("" : "+x"(is[k]));
+                    }
                 }
             } else {
                 const uint16_t sh = ld16(p + 2);
@@ -214,7 +257,7 @@ IQ_AVX2 static void iq_group(const uint8_t* wg, int nsb, const int8_t* const* ap
                     const __m256i Wa = _mm256_abs_epi8(W);
                     const int ls = ((sl[ib / 2] >> (4 * (ib & 1))) & 15) | (((sh >> (2 * ib)) & 3) << 4);
                     const __m256i sv = _mm256_set1_epi16((short)(ls - 32));
-                    for (int k = 0; k < TG; k++) is[k] = _mm256_add_epi32(is[k], _mm256_madd_epi16(dot_sgn(Wa, W, ap[k] + t * 256 + 32 * ib), sv));
+                    for (int k = 0; k < TG; k++) is[k] = _mm256_add_epi32(is[k], _mm256_madd_epi16(dot_sgn(Wa, W, ap[k] + (size_t)t * 256 + 32 * ib), sv));
                 }
             }
             const float d = f16s(p) * KS;
@@ -244,6 +287,7 @@ template <int TYPE>
 IQ_AVX2 static void iq_type(const QkView& v, const int8_t* q, size_t qs, int E, float* yE, size_t yst, int g0, int g1, const float* ss) {
     for (int e0 = 0; e0 < E;) {
         const int tg = std::min(4, E - e0);
+        if (dgs().on) { __atomic_fetch_add(&dgs().iq_calls[(TYPE >= 3 ? TYPE - 3 : 0)][tg], 1L, __ATOMIC_RELAXED); __atomic_fetch_add(&dgs().iq_rows[(TYPE >= 3 ? TYPE - 3 : 0)][tg], (long)(g1 - g0) * 4, __ATOMIC_RELAXED); }
         switch (tg) {
             case 1: iq_pass<TYPE, 1>(v, q, qs, e0, yE, yst, g0, g1, ss); break;
             case 2: iq_pass<TYPE, 2>(v, q, qs, e0, yE, yst, g0, g1, ss); break;
@@ -252,6 +296,140 @@ IQ_AVX2 static void iq_type(const QkView& v, const int8_t* q, size_t qs, int E, 
         }
         e0 += tg;
     }
+}
+
+// ---------------------------------------------------------------------------------------------------- weight-stationary prefill kernel (exp_42)
+// Activations are stored BIASED (q ^ 0x80 = q + 128 as u8, see iq_bias_i8) so that the sign can be applied to the WEIGHTS once per (row, superblock) instead of to
+// the activations of every token: sum((a + 128) * W) = sum(a * W) + 128 * sum(W). The correction 128 * sum(W) is exact integer arithmetic taken lane by lane (same
+// lanes as the old kernel's int32 accumulator), so the result is bit-identical to iq_gemm: no int16 saturation is possible (IQ2_XS grid <= 43, IQ3_XXS grid <= 62:
+// 2 * 255 * 62 = 31620 < 32767). One decode serves every slot of a panel (up to 32), token blocks of KB slots share each W / scale load.
+constexpr int kIqPanel = 64;
+
+template <int TYPE>
+IQ_AVX2 static inline void iq_wst_decode(const uint8_t* p, __m256i* W, __m256i* SV, __m256i& Csh) {
+    const __m256i ones = _mm256_set1_epi8(1);
+    const __m256i km = _mm256_load_si256((const __m256i*)g_sgn.kmask);
+    const __m256i s1 = _mm256_load_si256((const __m256i*)g_sgn.ones);
+    __m256i C = _mm256_setzero_si256();
+    if constexpr (TYPE == QK_IQ2XS) {
+        const __m256i m15 = _mm256_set1_epi8(15);
+        const __m128i s8 = _mm_loadl_epi64((const __m128i*)(p + 66));
+        const __m128i lo4 = _mm_and_si128(s8, _mm256_castsi256_si128(m15)), hi4 = _mm_and_si128(_mm_srli_epi16(s8, 4), _mm256_castsi256_si128(m15));
+        const __m128i one = _mm_set1_epi8(1);
+        const __m128i sx = _mm_unpacklo_epi8(_mm_add_epi8(_mm_add_epi8(lo4, lo4), one), _mm_add_epi8(_mm_add_epi8(hi4, hi4), one));
+        const __m256i sxx = _mm256_broadcastsi128_si256(sx);
+        const __m256i qa = _mm256_srli_epi16(_mm256_loadu_si256((const __m256i*)(p + 2)), 9), qb = _mm256_srli_epi16(_mm256_loadu_si256((const __m256i*)(p + 34)), 9);
+        const __m256i sg = _mm256_permute4x64_epi64(sign_bytes(_mm256_packus_epi16(qa, qb)), 0xD8);
+        const __m256i sp0 = _mm256_permute2x128_si256(sg, sg, 0x00), sp1 = _mm256_permute2x128_si256(sg, sg, 0x11);
+#pragma GCC unroll 8
+        for (int ib = 0; ib < 8; ib++) {
+            const __m256i G = load_iq2xs_grid(p + 2 + 8 * ib);
+            const __m256i S = sign_mask_reg((ib >> 2) ? sp1 : sp0, g_sgn.v3[ib & 3], km, s1);
+            const __m256i sv = _mm256_shuffle_epi8(sxx, _mm256_load_si256((const __m256i*)g_scsel[ib]));
+            const __m256i Wv = _mm256_sign_epi8(G, S);
+            W[ib] = Wv; SV[ib] = sv;
+            C = _mm256_add_epi32(C, _mm256_madd_epi16(_mm256_maddubs_epi16(ones, Wv), sv));
+        }
+    } else {
+        const __m256i D = _mm256_loadu_si256((const __m256i*)(p + 66));
+        const __m256i X = _mm256_or_si256(_mm256_or_si256(_mm256_and_si256(D, _mm256_set1_epi32(0x7f)), _mm256_and_si256(_mm256_slli_epi32(D, 1), _mm256_set1_epi32(0x7f00))),
+                                          _mm256_or_si256(_mm256_and_si256(_mm256_slli_epi32(D, 2), _mm256_set1_epi32(0x7f0000)), _mm256_and_si256(_mm256_slli_epi32(D, 3), _mm256_set1_epi32(0x7f000000))));
+        const __m256i sg = sign_bytes(X);
+        const __m256i sq0 = _mm256_permute2x128_si256(sg, sg, 0x00), sq1 = _mm256_permute2x128_si256(sg, sg, 0x11);
+        const __m256i sc32 = _mm256_or_si256(_mm256_slli_epi32(_mm256_srli_epi32(D, 28), 1), _mm256_set1_epi32(1));
+        const __m256i sc_lo = _mm256_shuffle_epi8(sc32, _mm256_load_si256((const __m256i*)g_scsel_s.pack3));
+        const __m128i sc8 = _mm_unpacklo_epi32(_mm256_castsi256_si128(sc_lo), _mm256_extracti128_si256(sc_lo, 1));
+        const __m256i scxx = _mm256_broadcastsi128_si256(sc8);
+#pragma GCC unroll 8
+        for (int ib = 0; ib < 8; ib++) {
+            const __m256i G = load_iq3xxs_grid(p + 2 + 8 * ib);
+            const __m256i S = sign_mask_reg((ib >> 2) ? sq1 : sq0, g_sgn.v3[ib & 3], km, s1);
+            const __m256i sv = _mm256_shuffle_epi8(scxx, _mm256_load_si256((const __m256i*)g_scsel_s.v3[ib]));
+            const __m256i Wv = _mm256_sign_epi8(G, S);
+            W[ib] = Wv; SV[ib] = sv;
+            C = _mm256_add_epi32(C, _mm256_madd_epi16(_mm256_maddubs_epi16(ones, Wv), sv));
+        }
+    }
+    Csh = _mm256_slli_epi32(C, 7);
+}
+
+template <int KB>
+IQ_AVX2 static inline void iq_wst_tokens(const __m256i* W, const __m256i* SV, const __m256i Csh, const int8_t* const* ap, const float* const* sp, int t, __m256* acc, float d) {
+    __m256i is[KB];
+    for (int k = 0; k < KB; k++) is[k] = _mm256_setzero_si256();
+#pragma GCC unroll 8
+    for (int ib = 0; ib < 8; ib++) {
+        const __m256i w = W[ib], sv = SV[ib];
+        for (int k = 0; k < KB; k++) {
+            is[k] = _mm256_add_epi32(is[k], _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_loadu_si256((const __m256i*)(ap[k] + 32 * ib)), w), sv));
+            asm volatile("" : "+x"(is[k]));   // keep the accumulators in registers (without this GCC re-associates the sums and spills 64 partial products per block)
+        }
+    }
+    for (int k = 0; k < KB; k++) {
+        const __m256 dv = _mm256_set1_ps(d * sp[k][t]);
+        acc[k] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(is[k], Csh)), dv, acc[k]);
+    }
+}
+
+// Slot e (0 <= e < E) reads activation row r = tok ? tok[e] : e: superblock t of that row sits at q + r * row_stride + t * sb_stride, its scale at ss[r * nsb + t].
+// Panel layout (iq_pack_panel): row_stride 256, sb_stride E * 256, tok null.  Token-shared layout (iq_gemm_bt): row_stride >= n (+ padding against L1 set conflicts), sb_stride 256.
+template <int TYPE>
+IQ_AVX2 static void iq_wst_type(const QkView& v, const int8_t* q, size_t row_stride, size_t sb_stride, const int* tok, int E, float* yE, size_t yst, int g0, int g1, const float* ss) {
+    constexpr int SB = kQkSbBytes[TYPE];
+    constexpr float KS = TYPE == QK_IQ2XS ? 0.125f : 0.25f;
+    alignas(32) __m256i W[8], SV[8];
+    alignas(32) __m256 accf[kIqPanel][4];
+    for (int e0 = 0; e0 < E; e0 += kIqPanel) {
+        const int ne = std::min(kIqPanel, E - e0);
+        const float* sp[kIqPanel];
+        for (int k = 0; k < ne; k++) sp[k] = ss + (size_t)(tok ? tok[e0 + k] : e0 + k) * v.nsb;
+        for (int g = g0; g < g1; g++) {
+            for (int k = 0; k < ne; k++) for (int r = 0; r < 4; r++) accf[k][r] = _mm256_setzero_ps();
+            for (int t = 0; t < v.nsb; t++) {
+                const uint8_t* gp = v.w + ((size_t)g * v.nsb + t) * 4 * SB;
+                for (int r = 0; r < 4; r++) {
+                    const uint8_t* p = gp + r * SB;
+                    __m256i Csh;
+                    iq_wst_decode<TYPE>(p, W, SV, Csh);
+                    const float d = f16s(p) * KS;
+                    int k0 = 0;
+                    const int8_t* ap[8];
+                    const int8_t* qt = q + (size_t)t * sb_stride;
+                    for (; k0 + 8 <= ne; k0 += 8) {
+                        for (int k = 0; k < 8; k++) ap[k] = qt + (size_t)(tok ? tok[e0 + k0 + k] : e0 + k0 + k) * row_stride;
+                        __m256 a8[8];
+                        for (int k = 0; k < 8; k++) a8[k] = accf[k0 + k][r];
+                        iq_wst_tokens<8>(W, SV, Csh, ap, sp + k0, t, a8, d);
+                        for (int k = 0; k < 8; k++) accf[k0 + k][r] = a8[k];
+                    }
+                    const int rem = ne - k0;
+                    if (rem > 0) {
+                        for (int k = 0; k < rem; k++) ap[k] = qt + (size_t)(tok ? tok[e0 + k0 + k] : e0 + k0 + k) * row_stride;
+                        __m256 a8[8];
+                        for (int k = 0; k < rem; k++) a8[k] = accf[k0 + k][r];
+                        switch (rem) {
+                            case 1: iq_wst_tokens<1>(W, SV, Csh, ap, sp + k0, t, a8, d); break;
+                            case 2: iq_wst_tokens<2>(W, SV, Csh, ap, sp + k0, t, a8, d); break;
+                            case 3: iq_wst_tokens<3>(W, SV, Csh, ap, sp + k0, t, a8, d); break;
+                            case 4: iq_wst_tokens<4>(W, SV, Csh, ap, sp + k0, t, a8, d); break;
+                            case 5: iq_wst_tokens<5>(W, SV, Csh, ap, sp + k0, t, a8, d); break;
+                            case 6: iq_wst_tokens<6>(W, SV, Csh, ap, sp + k0, t, a8, d); break;
+                            default: iq_wst_tokens<7>(W, SV, Csh, ap, sp + k0, t, a8, d); break;
+                        }
+                        for (int k = 0; k < rem; k++) accf[k0 + k][r] = a8[k];
+                    }
+                }
+            }
+            for (int k = 0; k < ne; k++) for (int r = 0; r < 4; r++) yE[(size_t)(e0 + k) * yst + (size_t)g * 4 + r] = hsum8(accf[k][r]);
+        }
+    }
+}
+
+IQ_AVX2 static void iq_bias_avx2(int8_t* q, size_t n) {
+    const __m256i x = _mm256_set1_epi8((char)0x80);
+    size_t i = 0;
+    for (; i + 32 <= n; i += 32) _mm256_storeu_si256((__m256i*)(q + i), _mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(q + i)), x));
+    for (; i < n; i++) q[i] = (int8_t)(q[i] ^ 0x80);
 }
 #endif
 }  // namespace
@@ -267,6 +445,54 @@ void iq_gemm(Isa isa, const QkView& v, const int8_t* q, size_t qs, int E, float*
     }
 #endif
     iq_scalar(v, q, qs, E, yE, yst, g0, g1, ss);
+}
+
+bool iq_bias_ok(int type) { return type == QK_IQ2XS || type == QK_IQ3XXS; }
+
+void iq_pack_panel(const int8_t* q, size_t qs, int E, int nsb, int8_t* out) {
+    for (int e = 0; e < E; e++) for (int t = 0; t < nsb; t++) for (int i = 0; i < 256; i++) out[((size_t)t * E + e) * 256 + i] = (int8_t)(q[(size_t)e * qs + (size_t)t * 256 + i] ^ 0x80);
+}
+
+void iq_bias_i8(int8_t* q, size_t n) {
+#if defined(__x86_64__) || defined(_M_X64)
+    iq_bias_avx2(q, n);
+#else
+    for (size_t i = 0; i < n; i++) q[i] = (int8_t)(q[i] ^ 0x80);
+#endif
+}
+
+void iq_gemm_bt(Isa isa, const QkView& v, const int8_t* q, size_t row_stride, const int* tok, int E, float* yE, size_t yst, int g0, int g1, const float* ss) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if ((isa == Isa::Avx2 || isa == Isa::Avx512) && ss && tok && iq_bias_ok(v.type)) {
+        if (v.type == QK_IQ2XS) iq_wst_type<QK_IQ2XS>(v, q, row_stride, 256, tok, E, yE, yst, g0, g1, ss);
+        else iq_wst_type<QK_IQ3XXS>(v, q, row_stride, 256, tok, E, yE, yst, g0, g1, ss);
+        return;
+    }
+#endif
+    // portable fallback: gather + unbias the referenced rows into a slot-major copy, run the reference path
+    const size_t n = (size_t)v.nsb * 256;
+    std::vector<int8_t> tmp((size_t)E * n);
+    std::vector<float> sst((size_t)E * v.nsb);
+    for (int e = 0; e < E; e++) {
+        for (size_t i = 0; i < n; i++) tmp[(size_t)e * n + i] = (int8_t)(q[(size_t)tok[e] * row_stride + i] ^ 0x80);
+        for (int t = 0; t < v.nsb; t++) sst[(size_t)e * v.nsb + t] = ss[(size_t)tok[e] * v.nsb + t];
+    }
+    iq_gemm(isa, v, tmp.data(), n, E, yE, yst, g0, g1, sst.data());
+}
+
+void iq_gemm_b(Isa isa, const QkView& v, const int8_t* qb, size_t qs, int E, float* yE, size_t yst, int g0, int g1, const float* ss) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if ((isa == Isa::Avx2 || isa == Isa::Avx512) && ss && iq_bias_ok(v.type)) {
+        if (v.type == QK_IQ2XS) iq_wst_type<QK_IQ2XS>(v, qb, 256, (size_t)E * 256, nullptr, E, yE, yst, g0, g1, ss);
+        else iq_wst_type<QK_IQ3XXS>(v, qb, 256, (size_t)E * 256, nullptr, E, yE, yst, g0, g1, ss);
+        return;
+    }
+#endif
+    // portable fallback: undo the bias / panel layout into a temporary slot-major copy and run the reference path
+    const size_t n = (size_t)v.nsb * 256;
+    std::vector<int8_t> tmp((size_t)E * n);
+    for (int e = 0; e < E; e++) for (int t = 0; t < v.nsb; t++) for (int i = 0; i < 256; i++) tmp[(size_t)e * n + (size_t)t * 256 + i] = (int8_t)(qb[((size_t)t * E + e) * 256 + i] ^ 0x80);
+    iq_gemm(isa, v, tmp.data(), n, E, yE, yst, g0, g1, ss);
 }
 
 void iq_dequant_row_sb(int type, const uint8_t* p, float* y) {
@@ -315,7 +541,8 @@ int run_iq_selftest(std::string& report) {
     int checks = 0, failures = 0;
     char buf[256];
     const Isa isas[] = {Isa::Scalar, Isa::Avx2};
-    const int shapes[][3] = {{16, 3, 7}, {8, 8, 1}, {32, 2, 2}, {12, 4, 9}, {64, 1, 5}};   // rows, superblocks, slots
+    const int shapes[][3] = {{16, 3, 7}, {8, 8, 1}, {32, 2, 2}, {12, 4, 9}, {64, 1, 5}, {16, 2, 40}, {8, 8, 33}};   // rows, superblocks, slots
+    double max_abs_diff = 0.0, max_rmse = 0.0;
     for (int type : {QK_IQ2XS, QK_IQ3XXS, QK_IQ4XS}) for (const auto& shp : shapes) {
         const int SB = kQkSbBytes[type], rows = shp[0], nsb = shp[1], n = nsb * 256, ng = rows / 4;
         std::vector<uint8_t> w((size_t)rows * nsb * SB);
@@ -350,8 +577,17 @@ int run_iq_selftest(std::string& report) {
                 iq_gemm(isa, v, q.data(), (size_t)n, E, y.data(), (size_t)rows, 0, ng, use_ss ? ss.data() : nullptr);
                 const auto& rr = use_ss ? refs : ref;
                 bool ok = true;
-                double nr = 0; for (double x : rr) nr += x * x;
+                double nr = 0, se = 0, ma = 0;
+                for (size_t i = 0; i < rr.size(); i++) {
+                    nr += rr[i] * rr[i];
+                    const double df = std::fabs((double)y[i] - rr[i]);
+                    se += df * df;
+                    if (df > ma) ma = df;
+                }
                 nr = std::sqrt(nr / rr.size());
+                const double rmse = std::sqrt(se / rr.size());
+                if (ma > max_abs_diff) max_abs_diff = ma;
+                if (rmse > max_rmse) max_rmse = rmse;
                 for (size_t i = 0; i < y.size() && ok; i++) ok = std::fabs(y[i] - rr[i]) <= 2e-4 * nr + 1e-3;
                 // slot independence: every slot alone == the batched result bit for bit
                 bool same = true;
@@ -361,12 +597,36 @@ int run_iq_selftest(std::string& report) {
                     same = std::memcmp(ye.data(), &y[(size_t)e * rows], (size_t)rows * 4) == 0;
                 }
                 checks += 2;
+                if (use_ss && iq_bias_ok(type)) {   // biased-activation weight-stationary prefill kernel: bit-identical to iq_gemm
+                    std::vector<int8_t> qbv((size_t)E * n);
+                    iq_pack_panel(q.data(), (size_t)n, E, nsb, qbv.data());
+                    std::vector<float> yb((size_t)E * rows, -3.f);
+                    iq_gemm_b(isa, v, qbv.data(), (size_t)n, E, yb.data(), (size_t)rows, 0, ng, ss.data());
+                    checks++;
+                    if (std::memcmp(yb.data(), y.data(), y.size() * 4) != 0) { failures++; std::snprintf(buf, sizeof buf, "FAIL iq type %d %s biased wst kernel != iq_gemm\n", type, isa_name(isa)); report += buf; }
+                }
+                if (use_ss && iq_bias_ok(type)) {   // token-shared layout (padded rows, arbitrary slot -> row map): bit-identical to iq_gemm
+                    const int R = E + 3;
+                    const size_t rstride = (size_t)n + 64;
+                    std::vector<int8_t> trow((size_t)R * rstride, 0);
+                    std::vector<float> tss((size_t)R * nsb, 0.f);
+                    std::vector<int> tk(E);
+                    for (int e = 0; e < E; e++) {
+                        tk[e] = E + 2 - e;
+                        for (size_t i = 0; i < (size_t)n; i++) trow[(size_t)tk[e] * rstride + i] = (int8_t)(q[(size_t)e * n + i] ^ 0x80);
+                        for (int t = 0; t < nsb; t++) tss[(size_t)tk[e] * nsb + t] = ss[(size_t)e * nsb + t];
+                    }
+                    std::vector<float> yt((size_t)E * rows, -4.f);
+                    iq_gemm_bt(isa, v, trow.data(), rstride, tk.data(), E, yt.data(), (size_t)rows, 0, ng, tss.data());
+                    checks++;
+                    if (std::memcmp(yt.data(), y.data(), y.size() * 4) != 0) { failures++; std::snprintf(buf, sizeof buf, "FAIL iq type %d %s token-shared wst kernel != iq_gemm\n", type, isa_name(isa)); report += buf; }
+                }
                 if (!ok) { failures++; std::snprintf(buf, sizeof buf, "FAIL iq type %d %s ss=%d vs double reference\n", type, isa_name(isa), use_ss); report += buf; }
                 if (!same) { failures++; std::snprintf(buf, sizeof buf, "FAIL iq type %d %s ss=%d slot independence\n", type, isa_name(isa), use_ss); report += buf; }
             }
         }
     }
-    std::snprintf(buf, sizeof buf, "iq selftest (IQ2_XS/IQ3_XXS/IQ4_XS, scalar+avx2): %d checks, %d failures\n", checks, failures);
+    std::snprintf(buf, sizeof buf, "iq selftest (IQ2_XS/IQ3_XXS/IQ4_XS, scalar+avx2): %d checks, %d failures (max_abs_diff=%.3e, rmse=%.3e vs double ref)\n", checks, failures, max_abs_diff, max_rmse);
     report += buf;
     return failures;
 }
