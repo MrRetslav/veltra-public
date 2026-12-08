@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.0: APEX (Hybrid DeltaNet + MoE — Qwen3.6-35B & Qwen4-35B)
+
+**Headline verified results (AMD Ryzen 9 3900, 12c/24t, DDR4-2666, CPU-only, 3-rep median):**
+- **`Qwen3.6-35B-A3B` (`--apex` Top-5 + MTP-k=6):** **52.16 tok/s avg / 58.38 tok/s peak** (`59.28 tok/s` live HTTP burst; **4.19×** vs `llama.cpp` `12.44 tok/s`), `pp512 = 188.07 tok/s` (**1.91×**), Peak RSS `7.47 GB` (**-38%**), REAL chat `39.55 tok/s`, `wiki.test.raw` 16×512 PPL `9.5453` (`6/6` bit-exact parity vs `--apex --mtp 0`).
+- **`Qwen3.6-35B-A3B` (`--apex --moe-k 6` + MTP-k=6):** **48.08 tok/s avg / 54.32 tok/s peak** (**3.86×**), `pp512 = 176.57 tok/s`, Peak RSS `7.96 GB`, REAL chat `40.52 tok/s`, PPL `9.5338`.
+- **`Qwen3.6-35B-A3B` (Native Top-8 `--apex-exact --moe-k 8` + MTP-k=6):** **44.74 tok/s avg / 49.68 tok/s peak** (**3.60×**), `pp512 = 155.69 tok/s` (**1.58×**), Peak RSS `8.66 GB`, REAL chat `35.74 tok/s`, PPL `8.7787` (**6/6** bit-exact parity vs `--mtp 0`).
+- **`Qwen4-35B-A3B` Heavy Class (`37.54 GB`):** **32.88 tok/s** single-stream (`T=1`, 9 pinned cores) and **67.7 tok/s live / 74.9 tok/s offline** 16-stream batched decode (`68.86 tok/s` at 8 streams).
+
+**Engine & Kernels:**
+- Native Multi-Token Prediction (`--mtp 1 --mtp-k 6`) with L3-resident draft screening (`MTP_SCREEN_V=32768`), `QPAD`, parallel plane-2 prep, `NIB_MULTI=16` fused nibble MoE, and `IQ3_IDX=2` AVX2 kernels.
+- Batched `f16` DeltaNet state (`VELTRA_DN_F16=1`) with batch-aware non-temporal stores (`VELTRA_DN_NT`) and `OUTL=5` sparse outlier residuals for `Qwen4-35B-A3B`.
+
+**Transparency:**
+- `--apex` (top-5 experts with `rc3_nrm=6` top-6 renormalization) and `--apex --moe-k 6` (top-6 experts) reduce active experts below native top-8 and **are not lossless** relative to native top-8 (`wiki.test.raw` PPL `9.5453` / `9.5338` vs `8.7787` native top-8 and `8.0049` `llama.cpp`).
+
 ## 0.2.0: APEX (release candidate)
 
 **New: APEX presets for Qwen3-30B-A3B** ([docs/APEX.md](docs/APEX.md)).
