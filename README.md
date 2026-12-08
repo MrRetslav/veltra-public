@@ -1,5 +1,9 @@
 # Veltra
 
+### Built by [Valtres](https://valtres.net) × [Retslav](https://retslav.net)
+
+**Two companies, one mission: big AI models, fast, on your own CPU. No GPU, no cloud, your data stays with you.**
+
 C++20 CPU inference engine for Hybrid DeltaNet + Mixture-of-Experts language models (`Qwen3.6-35B-A3B`, `Qwen4-35B-A3B`, `Qwen3-30B-A3B`). Memory-mapped `.vlt` / `.lbt` weights, hand-written AVX2 / AVX-512 / NEON kernels (only x86 is benchmarked), native Multi-Token Prediction (MTP) & speculative decoding, an OpenAI-compatible HTTP server, and a Windows desktop app (Dutch interface).
 
 Apache-2.0 · no model weights included ([model card](MODEL_CARD.md)) · [third-party notices](THIRD_PARTY_NOTICES.md)
