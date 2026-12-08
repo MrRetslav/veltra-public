@@ -4,6 +4,11 @@ C++20 CPU inference engine for Hybrid DeltaNet + Mixture-of-Experts language mod
 
 Apache-2.0 · no model weights included ([model card](MODEL_CARD.md)) · [third-party notices](THIRD_PARTY_NOTICES.md)
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/apex_v03/hero_vs_llama_dark.png">
+  <img alt="Qwen3.6-35B-A3B decode on CPU: Veltra top-5 + MTP 52.16 tok/s vs llama.cpp 12.44 tok/s (4.2x, changes answers; not a like-for-like test)" src="docs/assets/apex_v03/hero_vs_llama.png">
+</picture>
+
 ## Fastest vs. `llama.cpp` (CPU-Only)
 
 > **Up to `4.19×` faster average decode (`+319%`) — `52.16 tok/s` avg / `58.38 tok/s` peak (`4.69×`, `59.28 tok/s` live burst = `4.77×`) vs. `llama.cpp` `12.44 tok/s`**  
