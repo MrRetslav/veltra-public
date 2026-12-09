@@ -87,6 +87,18 @@ Tuning derive_tuning(const TuneInputs& in);
 // model and 1 GiB for the OS (floor 32 MiB). A profile of 0 (unlimited) or an unknown RAM figure leave the value as it is.
 uint64_t fit_prompt_cache_bytes(uint64_t profile_bytes, uint64_t available_ram, uint64_t model_bytes);
 
+// ---- the model file, model-aware defaults, RAM fit, convert routing (all pure)
+// What `veltra serve|run` knows about the model it is about to load, read from the .vlt header (engine/veltra_cli.cpp fills it).
+struct ModelFacts {
+    bool valid = false;        // false: the file could not be read as a Veltra model; no model-aware defaults are added then
+    std::string arch, name;    // meta "arch" / "model_name"
+    bool moe = false;          // num_experts > 0
+    bool hybrid = false;       // Gated DeltaNet + full attention layers (meta "layer_types")
+    bool has_mtp = false;      // the file carries a native MTP block (tensors "mtp.*")
+};
+// "hybrid-moe-mtp" (Qwen3.6-35B-A3B), "hybrid-moe", "moe", "dense" or "unknown" (invalid facts).
+std::string model_family(const ModelFacts& f);
+
 // ---- config -> server command line (pure)
 // What `veltra serve|run`, the Windows window and the setup smoke test pass to the server. Flags the user gave explicitly (and variables
 // they set in the environment) are never overridden: the config only fills in what was left open.
@@ -101,6 +113,7 @@ struct LaunchInputs {
     int max_pin_cpu = 1 << 20;           // highest logical CPU that can be pinned (Windows: 63, one processor group)
     uint64_t avail_ram = 0, model_bytes = 0;
     std::string model_path;              // resolved choices.model ("" = none)
+    ModelFacts model;                    // what the model file says about itself (valid = false when it could not be read)
     std::string models_dir;              // resolved models folder
     bool no_pin = false;                 // --no-pin
     std::function<bool(const char*)> env_set;   // is VELTRA_<name> (or LB_<name>) set? name without prefix
@@ -111,5 +124,24 @@ struct Launch {
     std::vector<std::string> notes;                           // one line per decision that is not obvious
 };
 Launch build_launch(const LaunchInputs& in);
+
+enum class Fit { Unknown, Fits, Tight, Pages };
+struct FitReport {
+    Fit fit = Fit::Unknown;
+    std::string message;   // "" when everything is fine; otherwise one short paragraph for the user
+};
+// Compares the model file with the RAM that is available (MemAvailable counts page cache that can be dropped). Weights are memory-mapped:
+// a model that does not fit still starts, but the engine then reads weights from the disk during generation.
+// Pages: model + 1 GiB for the system does not fit. Tight: it fits but with less than 3 GiB left for the KV cache and the prompt cache.
+FitReport check_model_fit(uint64_t model_bytes, uint64_t avail_ram, uint64_t total_ram);
+
+// What `veltra serve|run` adds for a model family on top of the config: only flags the user left out, never an environment variable the user set.
+// Today: hybrid-moe-mtp models get `--mtp 1 --mtp-k 6` (native MTP drafts: the same tokens as without, measured faster, docs/BENCHMARKS.md).
+void add_model_defaults(const ModelFacts& f, const std::vector<std::string>& user_args, Launch* out);
+
+// `veltra convert`: which converter a Hugging Face checkpoint needs, from config.json "model_type".
+enum class ConvertKind { Dense, Moe, HybridMoe, Unsupported };
+ConvertKind convert_kind(const std::string& model_type);
+
 
 }  // namespace veltra::cfg

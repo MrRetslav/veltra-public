@@ -311,7 +311,63 @@ Launch build_launch(const LaunchInputs& in) {
             }
         }
     }
+    std::vector<std::string> seen = u;   // the model defaults must not repeat a flag the user or the config already set
+    seen.insert(seen.end(), out.args.begin(), out.args.end());
+    Launch fam;
+    add_model_defaults(in.model, seen, &fam);
+    for (const std::string& a : fam.args) out.args.push_back(a);
+    for (const std::string& n : fam.notes) out.notes.push_back(n);
     return out;
+}
+
+std::string model_family(const ModelFacts& f) {
+    if (!f.valid) return "unknown";
+    if (f.hybrid && f.moe) return f.has_mtp ? "hybrid-moe-mtp" : "hybrid-moe";
+    return f.moe ? "moe" : "dense";
+}
+
+FitReport check_model_fit(uint64_t model_bytes, uint64_t avail_ram, uint64_t total_ram) {
+    constexpr uint64_t kGiB = 1ull << 30;
+    FitReport r;
+    if (model_bytes == 0 || avail_ram == 0) return r;
+    auto g = [](uint64_t b) { char s[32]; std::snprintf(s, sizeof s, "%.1f GiB", b / 1073741824.0); return std::string(s); };
+    if (model_bytes + kGiB > avail_ram) {
+        r.fit = Fit::Pages;
+        r.message = "The model file is " + g(model_bytes) + " but only " + g(avail_ram) + " of RAM is available (" + (total_ram ? g(total_ram) + " installed, " : std::string()) +
+                    "and the system needs about 1 GiB). The model is memory-mapped, so it still starts, but whatever does not fit in RAM is read from the disk while "
+                    "generating, which is far slower than RAM. Close other programs, or use a smaller model or quantization.";
+    } else if (model_bytes + 3 * kGiB > avail_ram) {
+        r.fit = Fit::Tight;
+        r.message = "The model file is " + g(model_bytes) + " and " + g(avail_ram) + " of RAM is available: it fits, but with less than 3 GiB left for the KV cache and "
+                    "the prompt cache. Long prompts may slow down; close other programs if generation stalls.";
+    } else {
+        r.fit = Fit::Fits;
+    }
+    return r;
+}
+
+void add_model_defaults(const ModelFacts& f, const std::vector<std::string>& user_args, Launch* out) {
+    if (model_family(f) != "hybrid-moe-mtp" || f.arch != "qwen3") return;   // only the architecture this release runs (Qwen3.6); Qwen4 is not in this tree
+    const std::string label = f.name.empty() ? f.arch : f.name;
+    // --apex-exact alone keeps the top-6 experts of --pareto-max; the measured lossless setting of this model is native top-8 routing
+    if (has_flag(user_args, "--apex-exact") && !has_flag(user_args, "--moe-k")) {
+        out->args.push_back("--moe-k");
+        out->args.push_back("8");
+        out->notes.push_back("model " + label + ": --apex-exact runs native top-8 routing (--moe-k 8); pass --moe-k 6 for the faster top-6 setting");
+    }
+    for (size_t i = 0; i + 1 < user_args.size(); i++)
+        if (user_args[i] == "--mtp" && user_args[i + 1] == "0") return;      // the user switched MTP off: leave it alone
+    std::string added;
+    if (!has_flag(user_args, "--mtp")) { out->args.push_back("--mtp"); out->args.push_back("1"); added += " --mtp 1"; }
+    if (!has_flag(user_args, "--mtp-k") && !has_flag(user_args, "--apex-turbo")) { out->args.push_back("--mtp-k"); out->args.push_back("6"); added += " --mtp-k 6"; }
+    if (!added.empty()) out->notes.push_back("model " + label + " has a native MTP block:" + added + " (same tokens as without MTP; --mtp 0 turns it off)");
+}
+
+ConvertKind convert_kind(const std::string& model_type) {
+    if (model_type == "qwen3") return ConvertKind::Dense;
+    if (model_type == "qwen3_moe") return ConvertKind::Moe;
+    if (model_type == "qwen3_5_moe") return ConvertKind::HybridMoe;
+    return ConvertKind::Unsupported;
 }
 
 }  // namespace veltra::cfg

@@ -1,0 +1,31 @@
+llama_top8: n=162 pass=153 err=0 trunc=0 noANSWER=0 outtok=51047 wall=4739s  tok/s total=10.77 median/task=11.42
+veltra_top8: n=162 pass=154 err=0 trunc=1 noANSWER=1 outtok=53598 wall=1664s  tok/s total=32.21 median/task=35.33
+veltra_top5: n=162 pass=153 err=0 trunc=2 noANSWER=1 outtok=55329 wall=1522s  tok/s total=36.36 median/task=39.02
+code      n= 30  29 ( 11.8 t/s)   30 ( 38.8 t/s)   28 ( 42.7 t/s)
+math      n= 40  37 ( 12.0 t/s)   36 ( 39.9 t/s)   37 ( 44.4 t/s)
+knowledge n= 30  29 ( 11.6 t/s)   30 ( 37.6 t/s)   30 ( 42.7 t/s)
+dutch     n= 20  18 ( 10.8 t/s)   18 ( 30.4 t/s)   17 ( 34.5 t/s)
+format    n= 15  13 (  9.7 t/s)   13 ( 23.1 t/s)   15 ( 28.2 t/s)
+sql       n= 12  12 (  8.7 t/s)   12 ( 23.5 t/s)   11 ( 28.9 t/s)
+longctx   n= 15  15 (  7.2 t/s)   15 ( 17.4 t/s)   15 ( 20.2 t/s)
+llama_top8 only=1  veltra_top8 only=2  p=1.000
+llama_top8 only=4  veltra_top5 only=4  p=1.000
+veltra_top8 only=4  veltra_top5 only=3  p=1.000
+same prompt tokens: 162 / 162
+identical text llama vs v8: 23
+prefill-heavy longctx wall s: {'llama_top8': 68.8, 'veltra_top8': 32.4, 'veltra_top5': 28.3} pt 2358
+
+code-calc X . . | stop:AssertionError: evaluate('(2+3)*(4-1)')==15
+code-rle . . X | stop:no output
+code-trap . . X | stop:IndexError: list index out of range
+math-21 X X X | stop:8162.42 || length:no ANSWER line || stop:7962.42
+math-22 X X X | stop:3665.31 || stop:3865.31 || stop:3665.31
+math-23 X X X | stop:8374.59 || stop:8374.59 || length:no ANSWER line
+math-24 . X . | stop:2463.56
+knowledge-19 X . . | stop:Tuesday
+dutch-2 . . X | length:<short answer>'
+dutch-13 X X X | stop:de || stop:de || stop:de
+dutch-19 X X X | stop:zondag || stop:zondag || stop:zondag
+format-2 X X . | stop:The vast blue sea stretches endlessly toward  || stop:The vast blue sea stretches endlessly toward 
+format-7 X X . | stop:[0, 1, 4, 9, 16, 25] || stop:[0, 1, 4, 9, 16, 25]
+sql-11 . . X | stop:got [('Fay',), ('Ada',), ('Cas',), ('Bo',)]

@@ -1,8 +1,80 @@
 # Benchmarks
 
-Qwen3-30B-A3B on one AMD Ryzen 9 3900 server, CPU only. The numbers in the README come from this page; the measurement files are in `benchmarks/results/`.
+All numbers come from one machine, an AMD Ryzen 9 3900 (Zen 2, 12 cores / 24 threads, 64 MiB L3, AVX2), 128 GB DDR4-2666, CPU only. The measurement files are in
+`benchmarks/results/`. Percentages and ratios are relative to a baseline on the same machine; absolute tokens per second depend on the CPU and the memory bandwidth.
 
-## Measured results
+## How to read the numbers
+
+| label | meaning |
+|---|---|
+| **Stable** | the flags used exist in this source tree (`veltra`, `veltra-server`); the file is a `.vlt` built by `veltra convert` or by the scripts in `python/` |
+| **R&D** | measured on a development build whose code is not in this repository. Listed in [TODO_PORT_TO_PUBLIC.md](../TODO_PORT_TO_PUBLIC.md), never mixed into the tables below |
+| **lossless** | always *relative to something*: "same tokens as the same configuration without MTP/drafting" is what the parity checks test. It does **not** mean "same answers as the original model" and it does not hold between different expert counts (`--apex` top-5 and `--moe-k 6` change answers compared with native top-8) |
+| **real tasks** | prompts with an automatic pass/fail check (below), as opposed to throughput prompts |
+
+## Qwen3.6-35B-A3B (stable)
+
+Throughput, from the README table (3 repetitions, median; `llama.cpp` `c212d25`, UD-Q2_K_XL GGUF 11.44 GiB; Veltra `.vlt` 11.90 GiB). llama.cpp ran **without** speculative drafting.
+
+| engine / config | `pp512` tok/s | decode tok/s (mean / peak) | speed-up | `wiki.test.raw` PPL (16x512) | peak RSS | parity of the Veltra row |
+|---|---:|---:|---:|---:|---:|---|
+| llama.cpp, top-8 | 98.24 | 12.44 (`tg128`) | 1.00x | 8.0049 | 12.09 GB | baseline |
+| Veltra native top-8 (`--apex-exact --moe-k 8 --mtp 1 --mtp-k 6`) | 155.69 | 44.74 / 49.68 | 3.60x | 8.7787 | 8.66 GB | 6/6 identical to the same config with `--mtp 0` |
+| Veltra `--apex --moe-k 6` + MTP | 176.57 | 48.08 / 54.32 | 3.86x | 9.5338 | 7.96 GB | 6/6 identical to `--moe-k 6 --mtp 0`; **changes answers vs top-8** |
+| Veltra `--apex` (top-5) + MTP | 188.07 | 52.16 / 58.38 | 4.19x | 9.5453 | 7.47 GB | 6/6 identical to `--apex --mtp 0`; **changes answers vs top-8** |
+
+These rows were measured for the 0.3.0 release and have not been re-measured on the current tree (the engine and kernels are unchanged since that release; the `veltra` command, one missing converter module and the documentation changed).
+The perplexity gap of the native top-8 row to llama.cpp (+0.77) comes from converting the non-expert tensors (attention, DeltaNet, shared expert) to 4-bit; the routed experts are copied from the GGUF
+unchanged ([CONVERSION.md](CONVERSION.md)).
+
+### 162 real tasks (8 December 2026)
+
+Why this exists: the throughput table compares a `tg128` run of llama.cpp with Veltra on different prompts, which flatters the ratio. The real-task test sends the **same 162 prompts** to each server
+(temperature 0, thinking off, same chat template, same prompt token counts) and checks every answer automatically: 30 code (run against asserts in a sandbox), 40 math, 30 knowledge, 20 Dutch, 15
+format, 12 SQL (result compared with a reference query) and 15 long-context tasks. Harness and the saved summary: [benchmarks/tasktest/](../benchmarks/tasktest/).
+
+| config | tasks passed | output tok/s (all tasks) | speed-up | median tok/s per task |
+|---|---:|---:|---:|---:|
+| llama.cpp top-8, no drafting | 153 / 162 | 10.77 | 1.00x | 11.42 |
+| Veltra top-8 + MTP (`--apex-exact --moe-k 8`) | 154 / 162 | 32.21 | **2.99x** | 35.33 |
+| Veltra top-5 + MTP (`--apex`) | 153 / 162 | 36.36 | **3.38x** | 39.02 |
+
+"Output tok/s" is generated tokens divided by wall time of the request, so it includes prefill; it is lower than the decode-only numbers above. Passed tasks per category (llama.cpp / top-8 / top-5):
+
+| category | tasks | llama.cpp | Veltra top-8 | Veltra top-5 |
+|---|---:|---:|---:|---:|
+| code | 30 | 29 | 30 | 28 |
+| math | 40 | 37 | 36 | 37 |
+| knowledge | 30 | 29 | 30 | 30 |
+| Dutch | 20 | 18 | 18 | 17 |
+| format | 15 | 13 | 13 | 15 |
+| SQL | 12 | 12 | 12 | 11 |
+| long context | 15 | 15 | 15 | 15 |
+
+What this does and does not show:
+
+- Quality is equal within what 162 tasks can resolve. The paired differences (llama.cpp only / Veltra only: 1 / 2, 4 / 4, 4 / 3 tasks) give an exact sign-test p of 1.0 in every comparison. The pass rate
+  is about 94%, which is close to the ceiling of this task set, so small quality differences would not be visible; harder tasks would be needed to see them. 5 tasks fail in all three
+  configurations; they were not investigated (task or checker problems are possible).
+- The fair real-task speed-up is about **3.0x** for the native top-8 setting and about 3.4x for top-5, not the 4.2x of the throughput table.
+- One run per configuration, one machine, a synthetic task set written for this test. Only 23 of the 162 answers are identical between llama.cpp and Veltra top-8 (different numerics make
+  different greedy paths), so "same pass rate" is a statement about task success, not about identical text.
+- Setup: one server at a time, cores 0-11, context 16384. Veltra: `VELTRA_PIN=0-11 VELTRA_DN_F16=1 VELTRA_DN_NT=0 veltra-server --threads 12 --thinking 0 --mtp 1 --mtp-k 6` plus `--apex-exact --moe-k 8`
+  or `--apex`. llama.cpp: `llama-server -t 12 -ngl 0 --jinja --parallel 1 --reasoning-budget 0` on the GGUF, no speculative decoding. All of these flags exist in this tree, but the Veltra
+  binary of this run came from the development checkout (`exp_night_open`), **not from a build of this repository**; it has not been re-run on one.
+- The run is reproducible: `python3 benchmarks/tasktest/run.py --selftest` checks the task set against reference solutions; `run.py NAME PORT` runs it against a server on `PORT`;
+  `report.py` prints the table above. Linux and root are needed for the code sandbox (`unshare`, `setpriv`).
+
+## R&D results (not in this tree)
+
+Qwen3.6 `--adaptive-draft` v2, Qwen4-35B-A3B, outlier residuals, 3-bit weights and other experiments are tracked in [TODO_PORT_TO_PUBLIC.md](../TODO_PORT_TO_PUBLIC.md) with their numbers, labelled as R&D.
+They are not part of any table on this page.
+
+## Qwen3-30B-A3B (APEX v0.2)
+
+Qwen3-30B-A3B on one AMD Ryzen 9 3900 server, CPU only. The numbers in the README come from this page.
+
+### Measured results
 Qwen3-30B-A3B on an AMD Ryzen 9 3900 (Zen 2), CPU only, 8 threads, Ubuntu 24.04, 27 November 2026. llama.cpp is commit `c212d25`,
 ik_llama.cpp `ff9b96b0`, both built natively with GCC 13.3 and run on Unsloth's `UD-Q2_K_XL` GGUF; Veltra runs its own `.vlt` file. Speeds
 are medians; every prompt length was measured in two rounds of three repetitions per engine. Speeds are in tokens per second at prompts of

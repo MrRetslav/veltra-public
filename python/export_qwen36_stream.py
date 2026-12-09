@@ -21,7 +21,6 @@ import concurrent.futures as cf
 import json
 import os
 import random
-import resource
 import sys
 import time
 
@@ -35,6 +34,17 @@ try:    # glibc: big buffers via mmap (returned to the OS on free) and few arena
     _libc.mallopt(-1, 1 << 20)      # M_TRIM_THRESHOLD
 except Exception:
     pass
+
+
+try:    # POSIX only; used for logging the peak RSS and nothing else
+    import resource
+except ImportError:   # native Windows
+    resource = None
+
+
+def peak_rss_gib() -> float:
+    """Peak resident set size in GiB (Linux: ru_maxrss is in KiB); nan where the resource module does not exist."""
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20 if resource else float("nan")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -362,7 +372,7 @@ def export(args):
     add_rows("tok_embeddings", LM + "embed_tokens.weight", True)
     w.add_tensor("output_norm", one_plus(src, LM + "norm.weight"), lbt.F32)
     add_rows("output", "lm_head.weight", args.head == "i8")
-    log(f"embeddings + head done (peak rss {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20:.2f} GiB)")
+    log(f"embeddings + head done (peak rss {peak_rss_gib():.2f} GiB)")
 
     # --- layers: plan(i+1) is queued while layer i is drained
     ahead = {}
@@ -373,7 +383,7 @@ def export(args):
     for i in range(min(2, nL)):
         queue(i)
     ex_fill()
-    log(f"start rss {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20:.2f} GiB")
+    log(f"start rss {peak_rss_gib():.2f} GiB")
     for i in range(nL):
         t0 = time.time()
         items, exf = ahead.pop(i), True
@@ -385,7 +395,7 @@ def export(args):
             queue(i + 2)           # n4 jobs of the layer after next (experts: bounded global window, ex_fill)
         log(f"layer {i + 1}/{nL} done ({time.time() - t0:.1f}s, file {w.pos / 2**30:.2f} GiB, "
             f"{'attn' if lt[i] == 'full_attention' else 'deltanet'}, {types[f'{i}.gate']}/{types[f'{i}.down']}, "
-            f"rss {resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20:.2f} GiB)")
+            f"rss {peak_rss_gib():.2f} GiB)")
 
     # --- MTP block (optional group `mtp.*`), experts from HF bf16 as n4
     if with_mtp:
@@ -449,7 +459,7 @@ def export(args):
     pool.shutdown()
     os.replace(out_tmp, args.out)
     dt = time.time() - t_start
-    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
+    rss = peak_rss_gib()
     log(f"DONE {args.out}: {info['bytes'] / 2**30:.2f} GiB, {info['tensors']} tensors, {dt / 60:.1f} min, peak RSS {rss:.2f} GiB, "
         f"counts {counts}, rel_mse {rel}")
     return {"bytes": info["bytes"], "tensors": info["tensors"], "seconds": dt, "rss_gib": rss}

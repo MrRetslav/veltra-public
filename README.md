@@ -4,7 +4,7 @@
 
 **Two companies, one mission: big AI models, fast, on your own CPU. No GPU, no cloud, your data stays with you.**
 
-C++20 CPU inference engine for Hybrid DeltaNet + Mixture-of-Experts language models (`Qwen3.6-35B-A3B`, `Qwen4-35B-A3B`, `Qwen3-30B-A3B`). Memory-mapped `.vlt` / `.lbt` weights, hand-written AVX2 / AVX-512 / NEON kernels (only x86 is benchmarked), native Multi-Token Prediction (MTP) & speculative decoding, an OpenAI-compatible HTTP server, and a Windows desktop app (Dutch interface).
+C++20 CPU inference engine for Hybrid DeltaNet + Mixture-of-Experts language models. Runs `Qwen3.6-35B-A3B`, `Qwen3-30B-A3B` and dense `Qwen3` (0.6B-8B) today; `Qwen4-35B-A3B` is still in development and not in this repository ([details](#qwen4-35b-a3b)). Memory-mapped `.vlt` / `.lbt` weights, hand-written AVX2 / AVX-512 / NEON kernels (only x86 is benchmarked), native Multi-Token Prediction (MTP) & speculative decoding, an OpenAI-compatible HTTP server, and a Windows desktop app (Dutch interface).
 
 Apache-2.0 · no model weights included ([model card](MODEL_CARD.md)) · [third-party notices](THIRD_PARTY_NOTICES.md)
 
@@ -13,43 +13,133 @@ Apache-2.0 · no model weights included ([model card](MODEL_CARD.md)) · [third-
   <img alt="Qwen3.6-35B-A3B decode on CPU: Veltra top-5 + MTP 52.16 tok/s vs llama.cpp 12.44 tok/s (4.2x, changes answers; not a like-for-like test)" src="docs/assets/apex_v03/hero_vs_llama.png">
 </picture>
 
-## Fastest vs. `llama.cpp` (CPU-Only)
+## Quickstart (30 seconds)
+
+```sh
+git clone https://github.com/MrRetslav/veltra-public && cd veltra-public
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j --target veltra veltra-server veltra-selftest
+
+build/veltra setup      # scans the CPU, tunes threads / pinning / cache, picks a model, runs a smoke test
+build/veltra run        # starts the server and opens the chat page (http://127.0.0.1:8080/chat)
+```
+
+`veltra setup` downloads and converts a small Qwen3 model if you have none. For the big models see [How to run Qwen3.6-35B-A3B and Qwen4-35B-A3B](#how-to-run-qwen36-35b-a3b-and-qwen4-35b-a3b).
+Needs a C++20 compiler and CMake; the CPU must support AVX2 + FMA. Windows: [docs/WINDOWS_BUILD.md](docs/WINDOWS_BUILD.md).
+
+| command | |
+|---|---|
+| `veltra setup` | hardware scan + auto-tune, mode, model, smoke test ([docs/SETUP.md](docs/SETUP.md)) |
+| `veltra tune` | measure this machine again; `--json` prints the profile ([docs/CPU_TUNING.md](docs/CPU_TUNING.md)) |
+| `veltra convert <hf_dir> -o model.vlt` | Hugging Face checkpoint to `.vlt` ([docs/CONVERSION.md](docs/CONVERSION.md)) |
+| `veltra run [model.vlt] [--verbose]` | start the server and open the chat; `--verbose` shows what was decided and the full command |
+| `veltra serve [model.vlt]` | the same, in this console |
+
+Your command-line flags always win over the stored settings ([docs/CONFIG.md](docs/CONFIG.md)). The plain server is still there:
+
+```sh
+build/veltra-server --model model.vlt --port 8099 --threads 8
+curl http://127.0.0.1:8099/v1/chat/completions -H 'Content-Type: application/json' -d '{"messages":[{"role":"user","content":"Hello"}]}'
+```
+
+## How to run Qwen3.6-35B-A3B and Qwen4-35B-A3B
+
+*(This answers [issue #5](https://github.com/MrRetslav/veltra-public/issues/5).)*
+
+### Qwen3.6-35B-A3B
+
+There is no ready-made `.vlt` to download; you convert the official checkpoint once. You need about 67 GiB (checkpoint) + 11.4 GiB (GGUF) of downloads, 12 GiB for the result, and Linux for the converter (tested there only; Windows and macOS are untested, WSL works as Linux; the converted file also runs on Windows).
+
+```sh
+pip install numpy torch gguf huggingface_hub
+hf download Qwen/Qwen3.6-35B-A3B --local-dir hf/qwen3.6-35b-a3b
+hf download unsloth/Qwen3.6-35B-A3B-GGUF Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf --local-dir gguf
+build/veltra convert hf/qwen3.6-35b-a3b --gguf gguf/Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf -o models/qwen3.6-35b-a3b.vlt --threads 8
+build/veltra run models/qwen3.6-35b-a3b.vlt --verbose
+```
+
+`veltra run` detects the model (hybrid DeltaNet + MoE with an MTP block) and turns on MTP drafting (`--mtp 1 --mtp-k 6`) by itself. Choose the trade-off with the mode of `veltra setup`
+or with flags:
+
+| goal | command | measured on the reference machine |
+|---|---|---|
+| native top-8 routing (`exact` mode) | `veltra run MODEL --apex-exact` (adds `--moe-k 8`) | 44.74 tok/s average, 3.60x llama.cpp; same tokens as the same config without MTP |
+| fastest (`apex`): top-5 experts, **changes answers** vs top-8 | `veltra run MODEL --apex` | 52.16 tok/s average, 4.19x llama.cpp (throughput prompts; about 3.4x on 162 real tasks) |
+
+The numbers above used `VELTRA_DN_F16=1 VELTRA_DN_NT=0` (fp16 DeltaNet state); `veltra run` does not set them for you. Details, flags and the exact measurement setup: [docs/CONVERSION.md](docs/CONVERSION.md),
+[Benchmarks](#benchmarks) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+### Qwen4-35B-A3B
+
+**Not yet possible with this repository.** The Qwen4 results below come from a development build; its `qwen4` architecture, the sparse outlier residuals and the adaptive drafting are not
+in this source tree, and `veltra convert` rejects the checkpoint with a clear message. What has to be ported, with the R&D numbers labelled as such, is listed in
+[TODO_PORT_TO_PUBLIC.md](TODO_PORT_TO_PUBLIC.md). Everything else on this page runs.
+
+## Hardware requirements
+
+| model | `.vlt` size | RAM the start-up check wants free | measured here (reference machine, decode) |
+|---|---:|---:|---|
+| Qwen3-0.6B / 1.7B | 0.40 / 1.07 GiB | file + 3 GiB: 3.4 / 4.1 GiB | not measured in this release |
+| Qwen3-4B | 2.35 GiB | 5.4 GiB | not measured in this release |
+| Qwen3-8B | 4.92 GiB | 7.9 GiB | not measured in this release |
+| Qwen3-30B-A3B (Instruct-2507, `q30b_qk`) | 11.14 GiB | 14.1 GiB | 19.5 tok/s default, 34.5 `--apex` ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)) |
+| Qwen3.6-35B-A3B | 11.90 GiB | 14.9 GiB | 18.74 plain, 44.74 top-8 + MTP, 52.16 `--apex` + MTP |
+| Qwen4-35B-A3B | not in this release | | |
+
+- **RAM:** the model is memory-mapped. If the file plus 1 GiB does not fit in the free RAM, `veltra` warns that it will page from disk (far slower); with less than 3 GiB to spare it warns that it is tight.
+  In practice: 16 GB of total RAM is usually not enough for the 30B/35B models, 24 GB is workable and 32 GB comfortable. This is derived from the check, not measured on those machines; all benchmarks ran with 128 GB.
+- **CPU:** x86-64 with AVX2 + FMA (a CPU without it stops with exit code 3). ARM NEON kernels are compile-checked only. Decode speed is limited by memory bandwidth, so dual-channel (or more) RAM matters more than the
+  core count; the reference machine reads 37.23 GB/s (DDR4-2666). `veltra tune` measures yours.
+- **OS:** Linux (primary, all benchmarks), Windows 10/11 (desktop app and `veltra.exe`, Dutch interface; the Qwen3.6 converter is untested on Windows, use WSL), macOS untested.
+- **Disk for conversion:** see [docs/CONVERSION.md](docs/CONVERSION.md); Python 3 with `numpy`, `torch` (and `gguf` for Qwen3.6) for the MoE converters, nothing for dense Qwen3.
+
+## What is new in 0.3.0
+
+**Veltra APEX v0.3** brings native Multi-Token Prediction (MTP), batched `f16` DeltaNet kernels and L3-resident speculative screening to hybrid DeltaNet + MoE models on consumer DDR4 CPUs:
+
+- **Native top-8 routing + MTP (`--apex-exact --moe-k 8 --mtp 1 --mtp-k 6`):** 44.74 tok/s average / 49.68 peak (3.60x llama.cpp, 35.74 tok/s mixed real-world chat). Output is token-identical to the same configuration with `--mtp 0`
+  (6/6 checks); that is parity of MTP drafting, not parity with the original model.
+- **Engine pieces in this tree:** `--mtp-k` up to 7 with L3-resident draft screening (`MTP_SCREEN_V`), batched `f16` DeltaNet state (`VELTRA_DN_F16=1`) with batch-aware non-temporal stores (`VELTRA_DN_NT`), zero-copy rollback of the DeltaNet state and
+  hybrid prompt caching. The 0.3.0 notes also named `NIB_MULTI`, `IQ3_IDX`, `QPAD` and `OUTL`; there is no source for those names in this tree, see [TODO_PORT_TO_PUBLIC.md](TODO_PORT_TO_PUBLIC.md) and the [CHANGELOG](CHANGELOG.md).
+- **Qwen4-35B-A3B** results (32.88 tok/s single-stream, 74.9 tok/s 16-stream) are R&D numbers from a development build, see below.
+
+![Veltra APEX v0.3 Benchmark Overview](docs/assets/apex_v03/00_veltra_reddit_hero_card.png)
+
+*The picture above also shows Qwen4 numbers; those are R&D results (not in this repository).*
+
+## Benchmarks
+
+### Fastest vs. `llama.cpp` (CPU-only)
 
 > **Up to `4.19×` faster average decode (`+319%`) — `52.16 tok/s` avg / `58.38 tok/s` peak (`4.69×`, `59.28 tok/s` live burst = `4.77×`) vs. `llama.cpp` `12.44 tok/s`**  
 > **`1.91×` faster prefill (`188.07` vs `98.24 tok/s`) · `-38%` Peak RAM (`7.47 GB` vs `12.09 GB`)**
 
 | Metric | `llama.cpp` (`c212d25`) | Veltra APEX v0.3 (`--apex` Top-5 + MTP) | Difference |
 |---|---:|---:|---|
-| **Decode (mean)** | `12.44 tok/s` (`tg128`) | **`52.16 tok/s`** *(Native Top-8 lossless: `44.74 tok/s` = **3.60×**)* | **`4.19×` faster (`+319%`)** |
+| **Decode (mean)** | `12.44 tok/s` (`tg128`) | **`52.16 tok/s`** *(Native Top-8 routing + MTP: `44.74 tok/s` = **3.60×**)* | **`4.19×` faster (`+319%`)** |
 | **Decode (peak / live burst)** | `12.44 tok/s` | **`58.38 tok/s`** *(live HTTP: `59.28 tok/s`)* | **`4.69×` – `4.77×` faster** |
 | **Prefill (`pp512`)** | `98.24 tok/s` | **`188.07 tok/s`** | **`1.91×` faster (`+91%`)** |
 | **Peak RAM (RSS)** | `12.09 GB` | **`7.47 GB`** | **`-38%` (`-4.62 GB`)** |
 
-*Qwen3.6-35B-A3B on AMD Ryzen 9 3900 (12c/24t, DDR4-2666, CPU-only, 3-rep median). `--apex` (top-5 experts) changes answers vs native top-8 (`wiki.test.raw` PPL `9.55` vs `8.78` Native Top-8 / `8.00` `llama.cpp`); lossless Native Top-8 routing (`--apex-exact --moe-k 8 + MTP`) achieves `3.60×` (`44.74 tok/s`). Full details below.*
+*Qwen3.6-35B-A3B on AMD Ryzen 9 3900 (12c/24t, DDR4-2666, CPU-only, 3-rep median). `--apex` (top-5 experts) changes answers vs native top-8 (`wiki.test.raw` PPL `9.55` vs `8.78` Native Top-8 / `8.00` `llama.cpp`); native top-8 routing (`--apex-exact --moe-k 8 + MTP`) achieves `3.60×` (`44.74 tok/s`). Full details below.*
 
-## Announcing Veltra APEX v0.3
+> **Read this with the real-task result:** the table above compares a `tg128` run of llama.cpp (no speculative drafting) with Veltra on different prompts. On **162 real tasks with automatic checks**
+> (same prompts, temperature 0), Veltra native top-8 + MTP was **2.99x** and top-5 + MTP **3.38x** faster than llama.cpp, with equal pass rates (154 / 153 vs 153 of 162). The fair real-task figure is about 3x;
+> see [docs/BENCHMARKS.md](docs/BENCHMARKS.md#162-real-tasks-8-december-2026).
 
-**Veltra APEX v0.3** brings native Multi-Token Prediction (MTP), batched `f16` DeltaNet kernels, and L3-resident speculative screening to hybrid DeltaNet + MoE models on consumer DDR4 CPUs:
-
-- **Lossless Native Top-8 routing (`--apex-exact --moe-k 8 --mtp 1 --mtp-k 6`):** **44.74 tok/s avg / 49.68 tok/s peak** (**3.60×** vs `llama.cpp`, `35.74 tok/s` mixed real-world chat), verified **6/6 bit-exact token parity** against plain `--mtp 0`.
-- **`Qwen4-35B-A3B` Heavy Class (`37.54 GB`):** **32.88 tok/s** single-stream (`T=1`, 9 pinned cores) and **67.7 tok/s live / 74.9 tok/s offline** 16-stream batched decode (`OUTL=5` sparse outlier residuals + batched `f16` DeltaNet state + batch-aware non-temporal stores).
-- **Key engine upgrades:** native `MTP-k=6` with L3-resident `MTP_SCREEN_V=32768`, `QPAD` + parallel plane-2 prep, `NIB_MULTI=16` fused nibble MoE, `IQ3_IDX=2` AVX2 kernels, batched `f16` DeltaNet state with zero-copy speculative rollback, and hybrid DeltaNet prompt caching.
-
-![Veltra APEX v0.3 Benchmark Overview — Qwen3.6-35B-A3B & Qwen4-35B-A3B](docs/assets/apex_v03/00_veltra_reddit_hero_card.png)
-
-## Measured Results (APEX v0.3)
+### Measured results (APEX v0.3)
 
 *Hardware & methodology: AMD Ryzen 9 3900 (Zen 2, 12c/24t, 64 MiB L3, AVX2) · 128 GB DDR4-2666 (~34.5 GB/s sustained read) · CPU-only · 12 physical cores pinned · 3-rep median · identical 16×512 `wiki.test.raw` half-window PPL (4,096 scored tokens).*
 
-### Qwen3.6-35B-A3B (`11.44 GiB` GGUF vs. `11.90 GiB` `.lbt` / `.vlt`)
+#### Qwen3.6-35B-A3B (`11.44 GiB` GGUF vs. `11.90 GiB` `.vlt`) - stable
 
-| Engine / Config | `pp512` (tok/s) | Decode AGY Mean / Peak | Speedup | REAL Chat Mean (`code / nl / en / edit`) | `wiki.test.raw` PPL (16×512) | Peak RSS | Parity vs Plain `--mtp 0` |
+| Engine / Config | `pp512` (tok/s) | Decode AGY Mean / Peak | Speedup | REAL Chat Mean (`code / nl / en / edit`) | `wiki.test.raw` PPL (16×512) | Peak RSS | Token parity (same config, MTP on vs off) |
 |---|---:|---:|---:|---|---:|---:|---|
-| **`llama.cpp` (`c212d25`, top-8)** | 98.24 | 12.44 (`tg128`) | 1.00× | — | **8.0049 ± 0.325** | 12.09 GB | Baseline |
+| **`llama.cpp` (`c212d25`, top-8, no drafting)** | 98.24 | 12.44 (`tg128`) | 1.00× | — | **8.0049 ± 0.325** | 12.09 GB | Baseline |
 | **Veltra Native Top-8 (`--mtp 0`)** | — | 18.74 | 1.51× | — | 8.7787 | — | Plain baseline |
-| **Veltra Native Top-8 (`+MTP`)** | 155.69 | **44.74** / 49.68 | **3.60×** | **35.74** (`38.51 / 29.94 / 35.20 / 39.31`) | 8.7787 | 8.66 GB | **6/6 exact** vs `--mtp 0` |
-| **Veltra `--apex --moe-k 6 (+MTP)`** | 176.57 | **48.08** / 54.32 | **3.86×** | **40.52** (`42.44 / 31.40 / 42.09 / 46.17`) | 9.5338 | 7.96 GB | **6/6 exact** vs `--moe-k 6 --mtp 0` |
-| **Veltra `--apex` Top-5 (`+MTP`)** | **188.07** | **52.16** / **58.38** *(live 59.28)* | **4.19×** | **39.55** (`40.28 / 31.90 / 37.65 / 48.38`) | 9.5453 | **7.47 GB** (`-38%`) | **6/6 exact** vs `--apex --mtp 0` |
+| **Veltra Native Top-8 (`--apex-exact --moe-k 8` + MTP)** | 155.69 | **44.74** / 49.68 | **3.60×** | **35.74** (`38.51 / 29.94 / 35.20 / 39.31`) | 8.7787 | 8.66 GB | **6/6 identical** to the same config with `--mtp 0` |
+| **Veltra `--apex --moe-k 6 (+MTP)`** | 176.57 | **48.08** / 54.32 | **3.86×** | **40.52** (`42.44 / 31.40 / 42.09 / 46.17`) | 9.5338 | 7.96 GB | **6/6 identical** to `--moe-k 6 --mtp 0` |
+| **Veltra `--apex` Top-5 (`+MTP`)** | **188.07** | **52.16** / **58.38** *(live 59.28)* | **4.19×** | **39.55** (`40.28 / 31.90 / 37.65 / 48.38`) | 9.5453 | **7.47 GB** (`-38%`) | **6/6 identical** to `--apex --mtp 0` |
 
 <sub>*Experimental R&D note: `FWHT-64 + WH-3B` dense compression reaches `41.03 tok/s` REAL (`39.72 tok/s` NL chat, `49.41` AGY, PPL `9.7583`).*</sub>
 
@@ -59,16 +149,21 @@ Apache-2.0 · no model weights included ([model card](MODEL_CARD.md)) · [third-
 > - **Why Native Top-8 PPL is `8.7787` vs `llama.cpp` `8.0049`:** Verified 4×512 ablation confirms `VELTRA_DN_F16=1`, `int8` KV cache, and CREST add zero PPL penalty; the `+0.77` delta comes from converting non-expert dense projections (`attn` / `deltanet` / `shexp`) from `Q5_K`/`Q6_K`/`Q8_0` to 4-bit `.n4`.
 > - **Why `--apex` Top-5 (`9.5453`) nearly matches `--moe-k 6` (`9.5338`, `+0.0115`):** `--apex` applies `rc3_nrm=6` (router weight renormalization over the top-6 probability mass), preserving output quality at top-5 expert bandwidth while saving ~500 MB RSS and gaining +8.5% AGY decode speed.
 
-### Qwen4-35B-A3B Heavy Class (`37.54 GB`)
+#### Qwen4-35B-A3B Heavy Class (`37.54 GB`) - R&D, not in this repository
+
+These numbers were measured on a development build whose `qwen4` architecture and `OUTL=5` sparse outlier residuals are not in this source tree; they cannot be reproduced with it
+([TODO_PORT_TO_PUBLIC.md](TODO_PORT_TO_PUBLIC.md)).
 
 | Mode (`OUTL=5 + batched f16 DeltaNet + batch-aware NT`) | Throughput (tok/s) | Notes |
 |---|---:|---|
-| **T=1 Single-Stream (`9T` pinned)** | **32.88** | `code 29.54 / nl 30.92 / en 29.48 / edit 41.57` |
-| **16-Stream Live HTTP Server** | **67.7** | Concurrent server aggregate |
-| **8-Stream Batch (offline)** | **68.86** | `116.18 ms` / 8-token batch |
-| **16-Stream Batch (offline)** | **74.9** | Saturated DDR4 memory bandwidth |
+| T=1 single-stream (9 pinned threads) | 32.88 | `code 29.54 / nl 30.92 / en 29.48 / edit 41.57` |
+| 16-stream live HTTP server | 67.7 | concurrent server aggregate |
+| 8-stream batch (offline) | 68.86 | `116.18 ms` / 8-token batch |
+| 16-stream batch (offline) | 74.9 | saturated DDR4 memory bandwidth |
 
-### Detailed Charts
+Later R&D runs (Qwen3.6 `--adaptive-draft` v2, Qwen4 with adaptive n-gram drafting) are listed in [TODO_PORT_TO_PUBLIC.md](TODO_PORT_TO_PUBLIC.md), also labelled R&D.
+
+#### Detailed charts (the bottom right chart shows R&D Qwen4 numbers)
 
 <table>
   <tr>
@@ -114,44 +209,25 @@ Prompts of 63 / 524 / 2088 tokens. Qwen3-30B-A3B, AMD Ryzen 9 3900, CPU only, 8 
 
 | part | status |
 |---|---|
+| `veltra` command (`setup`, `tune`, `convert`, `run`, `serve`) | new, unit-tested (`veltra-selftest`), smoke-tested on one Linux machine |
 | Standard mode, x86 kernels, speculative decoding, OpenAI-compatible server | working, measured |
-| ARM (NEON) kernels | compile-checked only |
+| Qwen3.6-35B-A3B (`--apex`, `--apex-exact`, native MTP, f16 DeltaNet) | working, measured on the 0.3.0 release |
+| Qwen3-30B-A3B (`--apex`, `--apex-exact`) | working, measured (v0.2); `--apex` needs the EAGLE-3 drafter file |
+| Qwen4-35B-A3B | **not in this repository**; R&D numbers only ([TODO_PORT_TO_PUBLIC.md](TODO_PORT_TO_PUBLIC.md)) |
+| `--apex` | changes answers (top-5 experts); off by default |
 | `--pareto-max` | beta, off by default, changes answers |
-| `--apex`, `--apex-exact` | v0.3 (`Qwen3-30B`, `Qwen3.6-35B`, `Qwen4-35B`; native MTP & batched `f16` DeltaNet); off by default; `--apex` changes answers |
+| ARM (NEON) kernels | compile-checked only |
 | GPU offload | experimental, not part of this release |
-
-## Quickstart
-
-```sh
-cmake -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j --target veltra-server veltra-gen veltra-selftest
-build/veltra-server --model model.vlt --port 8099 --threads 8
-curl http://127.0.0.1:8099/v1/chat/completions -H 'Content-Type: application/json' -d '{"messages":[{"role":"user","content":"Hello"}]}'
-```
-
-Chat page: `http://127.0.0.1:8099/chat`.
-
-**Qwen3.6-35B-A3B (APEX v0.3 with native MTP & `f16` DeltaNet):**
-
-```sh
-# Lossless Native Top-8 routing + MTP
-VELTRA_DN_F16=1 VELTRA_DN_NT=0 build/veltra-server --model models/qwen3.6-35b-a3b.vlt --threads 12 --apex-exact --moe-k 8 --mtp 1 --mtp-k 6
-
-# Fast Pareto (--apex Top-5 + rc3_nrm=6 + MTP; changes answers vs Top-8)
-VELTRA_DN_F16=1 VELTRA_DN_NT=0 build/veltra-server --model models/qwen3.6-35b-a3b.vlt --threads 12 --apex --mtp 1 --mtp-k 6
-```
-
-**Qwen3-30B-A3B (requires converted `.egl` EAGLE-3 drafter next to the model):**
-
-```sh
-build/veltra-server --model models/qwen3-30b-a3b.vlt --apex          # fastest, changes answers
-build/veltra-server --model models/qwen3-30b-a3b.vlt --apex-exact    # same tokens as --pareto-max
-```
 
 ## Documentation
 
 | | |
 |---|---|
+| [docs/SETUP.md](docs/SETUP.md) | `veltra setup`, `run`, `serve`, modes, exit codes, troubleshooting |
+| [docs/CPU_TUNING.md](docs/CPU_TUNING.md) | what `veltra tune` detects and measures, thread/pinning/cache rules, overrides |
+| [docs/CONFIG.md](docs/CONFIG.md) | `config.json`: location, every field, precedence |
+| [docs/CONVERSION.md](docs/CONVERSION.md) | converting checkpoints: Qwen3, Qwen3-30B-A3B, Qwen3.6-35B-A3B |
+| [TODO_PORT_TO_PUBLIC.md](TODO_PORT_TO_PUBLIC.md) | R&D results and features that are not in this repository yet |
 | [docs/APEX.md](docs/APEX.md) | APEX presets, drafter set-up, flags, requirements |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | measurements, quality, memory, methodology, how to reproduce |
 | [docs/ENGINE.md](docs/ENGINE.md) | techniques in the source tree, speed flags, model files, environment variables |
