@@ -51,7 +51,7 @@ Not in this tree: the `--adaptive-draft` flag. Needed before this can be claimed
 | item | detail |
 |---|---|
 | ready-made `.vlt` downloads | the catalog has no published URL for Qwen3-30B-A3B or Qwen3.6-35B-A3B; users convert (about 67 GiB download for Qwen3.6) |
-| `veltra convert` on native Windows for Qwen3.6 | the converter imports the POSIX `resource` module |
+| `veltra convert` on native Windows for Qwen3.6 | the POSIX-only `resource` import is now optional (logging only); the converter itself has not been run on Windows |
 | `docs/qwen36_lbt_contract.md`, `docs/qwen3_moe_export.md` | referenced from the converter docstrings, not in this repository |
 | terminal chat | `veltra run` opens the browser chat; there is no terminal REPL |
 | full-conversion timings | only a 1-layer Qwen3.6 conversion was run for the documentation (33 s, 1.2 GiB peak RSS); the full run and the 30B conversion were not re-timed |

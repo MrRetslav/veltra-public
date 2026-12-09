@@ -12,7 +12,7 @@ veltra convert <hf_dir> -o models/<name>.vlt [--gguf FILE] [--gguf-py DIR] [--th
 |---|---|---|---|---|---|
 | `qwen3` | Qwen3-0.6B, 1.7B, 4B, 8B (dense) | built into `veltra`, no Python | nothing else | Linux, Windows | yes: used by `veltra setup` for the catalog models |
 | `qwen3_moe` | Qwen3-30B-A3B-Instruct-2507 | `python/export_qwen3_moe_stream.py` (nibble INT4 experts, `n4`) | Python with `numpy`, `torch` | Linux, macOS (Windows untested) | routing and the shared code path are tested; **a full 30B conversion was not run for this document** |
-| `qwen3_5_moe` | Qwen3.6-35B-A3B | `python/export_qwen36_stream.py` | Python with `numpy`, `torch`, `gguf`; the unsloth `UD-Q2_K_XL` GGUF; the `resource` module | Linux, macOS (not native Windows; use WSL) | plumbing run end-to-end on 1 layer (below); a full conversion was not re-run for this document |
+| `qwen3_5_moe` | Qwen3.6-35B-A3B | `python/export_qwen36_stream.py` | Python with `numpy`, `torch`, `gguf`; the unsloth `UD-Q2_K_XL` GGUF | Linux (tested); macOS and Windows untested | plumbing run end-to-end on 1 layer (below); a full conversion was not re-run for this document |
 | `qwen4` | Qwen4-35B-A3B | not in this release | | | `veltra convert` stops with exit code 5 and a message; see [TODO_PORT_TO_PUBLIC.md](../TODO_PORT_TO_PUBLIC.md) |
 
 Anything else ends with exit code 5 and the list of supported types. Exit codes: 0 ok, 1 error, 2 usage, 5 model problem (unsupported type, missing files, not enough disk).
@@ -99,7 +99,7 @@ What is missing is listed in [TODO_PORT_TO_PUBLIC.md](../TODO_PORT_TO_PUBLIC.md)
 | `no *.safetensors files in ...` | the download is incomplete or `<hf_dir>` is the wrong folder |
 | `only X GiB free in ..., up to Y GiB needed` | free space or use another output folder; `--force` skips the check if you know better |
 | `the Python converters were not found` | run from a source checkout, or set `VELTRA_PYTHON_DIR` to the `python/` folder |
-| `the Qwen3.6 converter ... does not run on native Windows` | the converter uses the POSIX `resource` module; run it on Linux or in WSL, the resulting `.vlt` runs on Windows |
+| errors on Windows | the converter only used the POSIX `resource` module for logging peak memory (now optional, shown as `nan`); the rest has not been run on Windows. If it fails there, use WSL; the `.vlt` runs on Windows either way |
 | `model_type '...' is not supported by this release` | see the table at the top |
 
 After converting, `veltra run models/<name>.vlt --verbose` prints the model family the engine detected and the full server command, so you can check that the defaults for the model

@@ -13,7 +13,7 @@
 
 **Fixed**
 - `python/grid_lbt.py` was missing, so `nibble_lbt.py` and with it the Qwen3-30B-A3B and Qwen3.6 converters stopped with `ModuleNotFoundError`.
-- The converter dependency list: the MoE converters need `numpy` and `torch` (not the `safetensors` package); the Qwen3.6 converter does not run on native Windows (`resource` module).
+- The converter dependency list: the MoE converters need `numpy` and `torch` (not the `safetensors` package); the Qwen3.6 converter no longer needs the POSIX-only `resource` module (it only logged peak memory), so native Windows is no longer blocked by it; not yet run on Windows.
 
 **Docs**
 - New: [docs/SETUP.md](docs/SETUP.md), [docs/CONFIG.md](docs/CONFIG.md), [docs/CPU_TUNING.md](docs/CPU_TUNING.md), [docs/CONVERSION.md](docs/CONVERSION.md), [TODO_PORT_TO_PUBLIC.md](TODO_PORT_TO_PUBLIC.md).

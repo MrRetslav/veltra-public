@@ -983,7 +983,7 @@ const char* kConvertHelp =
     "  The converter is chosen from config.json \"model_type\":\n"
     "    qwen3        dense Qwen3 (0.6B..8B): converted here, no Python needed\n"
     "    qwen3_moe    Qwen3-30B-A3B family: python/export_qwen3_moe_stream.py (nibble INT4 experts)\n"
-    "    qwen3_5_moe  Qwen3.6-35B-A3B: python/export_qwen36_stream.py; needs --gguf (the unsloth UD-Q2_K_XL GGUF supplies the routed experts); Linux/macOS only\n"
+    "    qwen3_5_moe  Qwen3.6-35B-A3B: python/export_qwen36_stream.py; needs --gguf (the unsloth UD-Q2_K_XL GGUF supplies the routed experts); tested on Linux only\n"
     "  The MoE converters need python3 with numpy and torch (and the gguf package for Qwen3.6, or --gguf-py DIR with the gguf-py folder of llama.cpp).\n"
     "  Install: pip install numpy torch gguf. VELTRA_PYTHON picks the interpreter.\n"
     "  .vlt is the current file name; .lbt is the old name of the same format (the engine reads both). --force skips the free-disk check.\n"
@@ -1087,12 +1087,6 @@ int cmd_convert(const std::vector<std::string>& args) {
         const std::string py = std::getenv("VELTRA_PYTHON") ? std::getenv("VELTRA_PYTHON") : "python";
 #else
         const std::string py = std::getenv("VELTRA_PYTHON") ? std::getenv("VELTRA_PYTHON") : "python3";
-#endif
-#if defined(_WIN32)
-        if (kind == cfg::ConvertKind::HybridMoe) {
-            fail("the Qwen3.6 converter uses the POSIX resource module and does not run on native Windows. Run it on Linux or in WSL, or download a ready .vlt (see docs/CONVERSION.md).");
-            return kModelProblem;
-        }
 #endif
         std::string mods = "numpy, torch";
         if (kind == cfg::ConvertKind::HybridMoe && gguf_py.empty()) mods += ", gguf";   // --gguf-py: the converter takes the gguf package from that folder

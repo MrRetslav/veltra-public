@@ -48,8 +48,7 @@ curl http://127.0.0.1:8099/v1/chat/completions -H 'Content-Type: application/jso
 
 ### Qwen3.6-35B-A3B
 
-There is no ready-made `.vlt` to download; you convert the official checkpoint once. You need about 67 GiB (checkpoint) + 11.4 GiB (GGUF) of downloads, 12 GiB for the result, and Linux, macOS or
-WSL for the converter (the converted file also runs on Windows).
+There is no ready-made `.vlt` to download; you convert the official checkpoint once. You need about 67 GiB (checkpoint) + 11.4 GiB (GGUF) of downloads, 12 GiB for the result, and Linux for the converter (tested there only; Windows and macOS are untested, WSL works as Linux; the converted file also runs on Windows).
 
 ```sh
 pip install numpy torch gguf huggingface_hub
@@ -91,7 +90,7 @@ in this source tree, and `veltra convert` rejects the checkpoint with a clear me
   In practice: 16 GB of total RAM is usually not enough for the 30B/35B models, 24 GB is workable and 32 GB comfortable. This is derived from the check, not measured on those machines; all benchmarks ran with 128 GB.
 - **CPU:** x86-64 with AVX2 + FMA (a CPU without it stops with exit code 3). ARM NEON kernels are compile-checked only. Decode speed is limited by memory bandwidth, so dual-channel (or more) RAM matters more than the
   core count; the reference machine reads 37.23 GB/s (DDR4-2666). `veltra tune` measures yours.
-- **OS:** Linux (primary, all benchmarks), Windows 10/11 (desktop app and `veltra.exe`, Dutch interface; the Qwen3.6 converter needs WSL), macOS untested.
+- **OS:** Linux (primary, all benchmarks), Windows 10/11 (desktop app and `veltra.exe`, Dutch interface; the Qwen3.6 converter is untested on Windows, use WSL), macOS untested.
 - **Disk for conversion:** see [docs/CONVERSION.md](docs/CONVERSION.md); Python 3 with `numpy`, `torch` (and `gguf` for Qwen3.6) for the MoE converters, nothing for dense Qwen3.
 
 ## What is new in 0.3.0
