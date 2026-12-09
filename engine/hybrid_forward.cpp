@@ -1059,7 +1059,6 @@ void Transformer::hyb_deltanet_batch(int l, int T, DnLayerState* const* st, bool
     LayerWeights& w = layers_[l];
     const int H = c.hidden_size, KH = c.lin_k_heads, VH = c.lin_v_heads, dk = c.lin_k_dim, dv = c.lin_v_dim, Kc = c.lin_conv;
     const int kd = KH * dk, vd = VH * dv, Cc = 2 * kd + vd;
-    if (dn_f16_) fail("hyb_deltanet_batch: f32 DeltaNet state required (VELTRA_DN_F16 is lossy)");
     hy_qkv_.resize((size_t)T * Cc); hy_z_.resize((size_t)T * vd); hy_ab_.resize((size_t)T * VH); hy_a_.resize((size_t)T * VH);
     hy_qn_.resize((size_t)T * kd); hy_kn_.resize((size_t)T * kd); hy_delta_.resize((size_t)T * vd); hy_y_.resize((size_t)T * vd);
     dg_switch(DG_DN_PROJ);
@@ -1114,16 +1113,37 @@ void Transformer::hyb_deltanet_batch(int l, int T, DnLayerState* const* st, bool
     // gated delta rule + gated RMSNorm, one task per (row, value head)
     dg_switch(DG_DN_RULE);
     const int grp = VH / KH;
-    const bool nt_state = dn_nt_;
+    // Batched decode: the state that streams through the caches per pass is T streams' worth, not one stream's (compute_dn_nt sizes it for one stream only,
+    // which switched the non-temporal stores OFF for the 2-byte state: write-allocate re-read of the new state = +50 % traffic on 16 streams).
+    bool nt_state = dn_nt_;
+    if (!nt_state && !lb::env_get("DN_NT")) {
+        size_t n_dn = 0;
+        for (int l = 0; l < cfg_.num_layers; l++) if (!layers_[l].full) n_dn++;
+        static const uint64_t l3_bytes = veltra::detect_topology().l3_total_bytes;
+        const uint64_t per_stream = (uint64_t)n_dn * (uint64_t)VH * (uint64_t)dk * (uint64_t)dv * (dn_f16_ ? sizeof(uint16_t) : sizeof(float));
+        nt_state = (l3_bytes == 0) || ((uint64_t)T * per_stream * 4ULL > l3_bytes * 3ULL);
+    }
     pool_.run(T * VH, [&](int ti) {
         const int t = ti / VH, h = ti % VH;
         DnLayerState& s = *st[t];
         const size_t sz = (size_t)dk * dv;
-        const float* Sc = s.S[s.cur].data() + (size_t)h * sz;
-        float* Sn = s.S[s.cur ^ 1].data() + (size_t)h * sz;
         static thread_local std::vector<float> ob;
         ob.resize(dv);
         const int kh = h / grp;
+        if (dn_f16_) {   // fp16 recurrent state (VELTRA_DN_F16=1): same kernel as the single-stream path, one row = one chain step
+            const uint16_t* Sc = s.S16[s.cur].data() + (size_t)h * sz;
+            uint16_t* Sn = s.S16[s.cur ^ 1].data() + (size_t)h * sz;
+            dn_head_chain_cols16(dk, dv, 0, dv, 1, Sc, Sn,
+                                 &hy_qn_[(size_t)t * kd + (size_t)kh * dk], (size_t)kd,
+                                 &hy_kn_[(size_t)t * kd + (size_t)kh * dk], (size_t)kd,
+                                 &hy_qkv_[(size_t)t * Cc + 2 * kd + (size_t)h * dv], (size_t)Cc,
+                                 &hy_a_[(size_t)t * VH + h], (size_t)VH,
+                                 &hy_ab_[(size_t)t * VH + h], (size_t)VH,
+                                 &hy_delta_[(size_t)t * vd + (size_t)h * dv], (size_t)vd,
+                                 ob.data(), (size_t)dv, nt_state);
+        } else {
+        const float* Sc = s.S[s.cur].data() + (size_t)h * sz;
+        float* Sn = s.S[s.cur ^ 1].data() + (size_t)h * sz;
         dn_head_chain_cols(dk, dv, 0, dv, 1, Sc, Sn,
                            &hy_qn_[(size_t)t * kd + (size_t)kh * dk], (size_t)kd,
                            &hy_kn_[(size_t)t * kd + (size_t)kh * dk], (size_t)kd,
@@ -1132,6 +1152,7 @@ void Transformer::hyb_deltanet_batch(int l, int T, DnLayerState* const* st, bool
                            &hy_ab_[(size_t)t * VH + h], (size_t)VH,
                            &hy_delta_[(size_t)t * vd + (size_t)h * dv], (size_t)vd,
                            ob.data(), (size_t)dv, nt_state);
+        }
         float ss = 0.f;
         for (int j = 0; j < dv; j++) ss += ob[j] * ob[j];
         const float inv = 1.f / std::sqrt(ss / (float)dv + c.rms_norm_eps);
