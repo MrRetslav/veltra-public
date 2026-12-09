@@ -376,6 +376,13 @@ void ensure_isa(const LbLinear& w, Isa isa) {
     ensure_path(w.res);
 }
 
+// Scratch buffers are reused by every linear of every layer.  std::vector::resize() value-initialises
+// (zero-fills) the newly exposed tail, so the shrink/grow pattern between differently shaped linears
+// re-zeroed hundreds of KB on every call (measured: 50 us per hc.up).  These buffers are always fully
+// written before they are read, so growing without ever shrinking is safe and removes the zeroing.
+template <typename V>
+static inline void grow_only(V& v, size_t n) { if (v.size() < n) v.resize(n); }
+
 // Crest-factor threshold (amax/rms) above which a token's activations are quantised with TWO int8
 // planes (x ~= s1*q1 + (s1/254)*q2, ~15 bit effective). LLM activations carry massive outlier channels
 // that otherwise dominate the per-token int8 step; the second plane costs one extra multiply-free LUT pass.
@@ -392,8 +399,8 @@ static void binary_matvec_f32(const BinMatView& B, Isa isa, const float* x, int 
     int E = 0;
     PROF2_BEGIN(tp0);
     s.q.assign((size_t)2 * T * kp, 0);
-    s.luts.resize((size_t)2 * T * lutTok);
-    s.xs.resize((size_t)T * B.cols);
+    grow_only(s.luts, (size_t)2 * T * lutTok);
+    grow_only(s.xs, (size_t)T * B.cols);
     // pass A (cheap, serial): decide per token whether it needs the second int8 plane and assign plane slots
     int slot1[2 * kMaxBatch], slot2[2 * kMaxBatch];
     for (int t = 0; t < T; t++) {
@@ -431,7 +438,7 @@ static void binary_matvec_f32(const BinMatView& B, Isa isa, const float* x, int 
     int ksplit = 1;
     if (isa == Isa::Avx512 && nthr > 1 && nrb < par_min_rb) ksplit = std::min(num_k_chunks(B.cols), (2 * nthr + nrb - 1) / nrb);
     const int nkc = num_k_chunks(B.cols);
-    s.acc.resize((size_t)E * rp * ksplit);
+    grow_only(s.acc, (size_t)E * rp * ksplit);
     for (int e0 = 0; e0 < E; e0 += kMaxBatch) {
         int c = std::min(kMaxBatch, E - e0);
         const int8_t* L = &s.luts[(size_t)e0 * lutTok];
@@ -532,8 +539,8 @@ static void grid_forward_multi(const LbLinear* const* ws, int nw, Isa isa, const
     float slot_scale[2 * kMaxBatch];
     int slot1[kMaxBatch], slot2[kMaxBatch], E = 0;
     PROF2_BEGIN(tp0);
-    s.q.resize((size_t)2 * T * n);
-    s.xs.resize((size_t)T * n);
+    grow_only(s.q, (size_t)2 * T * n);
+    grow_only(s.xs, (size_t)T * n);
     for (int t = 0; t < T; t++) {
         float amax, ss;
         absmax_sumsq(x + (size_t)t * n, n, &amax, &ss);
@@ -545,8 +552,8 @@ static void grid_forward_multi(const LbLinear* const* ws, int nw, Isa isa, const
     size_t yoff[8];
     size_t ytot = 0;
     for (int i = 0; i < nw; i++) { yoff[i] = ytot; ytot += (size_t)E * pad_rows(ws[i]->m); }
-    s.luts.resize((size_t)E * ntile * kTileLutBytes);
-    s.yE.resize(ytot);
+    grow_only(s.luts, (size_t)E * ntile * kTileLutBytes);
+    grow_only(s.yE, ytot);
     // LUT slot layout: chunk c0 (first activation plane e0, size cs): [tile][e - e0][1024 B]
     auto build_slot = [&](int e, const int8_t* q) {
         const int e0 = e - e % kMaxBatch, cs = std::min(kMaxBatch, E - e0);
@@ -639,8 +646,8 @@ static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, con
     float slot_scale[2 * kMaxSub];
     int slot1[kMaxSub], slot2[kMaxSub], E = 0;
     PROF2_BEGIN(tp0);
-    s.q.resize((size_t)2 * T * n);
-    s.xs.resize((size_t)T * n);
+    grow_only(s.q, (size_t)2 * T * n);
+    grow_only(s.xs, (size_t)T * n);
     if (tile_act) {
         for (int t = 0; t < T; t++) { slot1[t] = E++; slot2[t] = -1; }
     } else {
@@ -656,9 +663,9 @@ static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, con
     size_t yoff[8];
     size_t ytot = 0;
     for (int i = 0; i < nw; i++) { yoff[i] = ytot; ytot += (size_t)E * pad_rows(ws[i]->m); }
-    s.yE.resize(ytot);
-    s.acc.resize((size_t)E * ntile);
-    if (tile_act) s.z.resize((size_t)E * ntile);
+    grow_only(s.yE, ytot);
+    grow_only(s.acc, (size_t)E * ntile);
+    if (tile_act) grow_only(s.z, (size_t)E * ntile);
     int32_t* A = s.acc.data();
     auto tile_sums = [&](int e) {
         const int8_t* qe = &s.q[(size_t)e * n];
@@ -717,7 +724,7 @@ static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, con
         const int ksplit = std::min({(kSplitWidth + totrb - 1) / totrb, 4, ntile / 4});
         if (ksplit >= 2) {
             const int m = ws[0]->m;
-            s.split_y.resize((size_t)totrb * ksplit * E * kRowBlock);
+            grow_only(s.split_y, (size_t)totrb * ksplit * E * kRowBlock);
             auto ktask = [&](int ti) {
                 const int rb = ti / ksplit, ks = ti % ksplit;
                 const int t0 = (ks * ntile) / ksplit, t1 = ((ks + 1) * ntile) / ksplit, ntl = t1 - t0;
@@ -934,10 +941,10 @@ static void qk_forward_jobs(const LinJob* jobs, int nj, Isa isa, LinearScratch& 
         }
         fbase += (size_t)jb.T;
     }
-    s.q.resize(qtot);
+    grow_only(s.q, qtot);
     s.b16.resize(btot);
     if (tile) s.ss.resize(sstot);
-    s.yE.resize(ytot);
+    grow_only(s.yE, ytot);
     int8_t* Q = s.q.data();
     int16_t* B = s.b16.data();
     if (g_pf_on) { g_pf[PF_LIN_LAYOUT] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pfl0).count(); g_pf[PF_LIN_TASKS] += 1; }
@@ -1092,9 +1099,9 @@ void linear_forward_jobs(const LinJob* jobs, int nj, Isa isa, LinearScratch& s, 
         }
         fbase += (size_t)jb.T;
     }
-    s.q.resize(qtot);
-    s.acc.resize(atot);
-    s.yE.resize(ytot);
+    grow_only(s.q, qtot);
+    grow_only(s.acc, atot);
+    grow_only(s.yE, ytot);
     int8_t* Q = s.q.data();
     int32_t* A = s.acc.data();
     const int nsub = (int)s.nsub.size();

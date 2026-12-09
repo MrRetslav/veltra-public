@@ -157,6 +157,15 @@ inline EngineOptions& engine_default_options() { static EngineOptions o; return 
 
 struct BatchPoint { int batch = 0, steps = 0; double step_ms_median = 0, agg_tok_s = 0; };   // one batch size of Engine::batch_probe
 
+// One request in a batched generation (Engine::generate_batch). prompt/opt must outlive the call.
+struct BatchGenItem {
+    const std::vector<int>* prompt = nullptr;
+    const GenOptions* opt = nullptr;
+    TokenCallback cb;
+    std::function<void(const GenStats&)> on_done;   // called when this item finished (stats are final); may be empty
+    GenStats stats;
+};
+
 class Engine {
 public:
     virtual ~Engine() = default;
@@ -188,6 +197,14 @@ public:
         (void)prompts; (void)batches; (void)steps; (void)keep_going; (void)out;
         if (why) *why = "batched decode is niet beschikbaar in deze engine";
         return false;
+    }
+    // Runs several requests, decoding the eligible ones together (weight-stationary batched decode).
+    // Default: sequential generate() per item. Fills item.stats; never throws for one item's error.
+    // Mid-batch admission: pull up to (cap - active) further items into the running batch. Items appended to
+    // `items` must stay valid until generate_batch returns; their stats/on_done are used like the initial ones.
+    using BatchAdmitFn = std::function<int(std::vector<BatchGenItem>& items, int active)>;
+    virtual void generate_batch(std::vector<BatchGenItem>& items, const BatchAdmitFn& admit = nullptr) {
+        for (auto& it : items) it.stats = generate(*it.prompt, *it.opt, it.cb);
     }
 };
 

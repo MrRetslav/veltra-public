@@ -333,7 +333,7 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
             static const int bmass_mink = bmass_env("BMASS_MINK", "MOE_BMASS_MINK") ? std::max(1, std::atoi(bmass_env("BMASS_MINK", "MOE_BMASS_MINK"))) : 4;
             static const int bmass_edge = bmass_env("BMASS_EDGE", "MOE_BMASS_EDGE") ? std::max(0, std::atoi(bmass_env("BMASS_EDGE", "MOE_BMASS_EDGE"))) : 4;
             static const int bmass_prot = bmass_env("BMASS_PROT", "MOE_BMASS_PROT") ? std::max(0, std::atoi(bmass_env("BMASS_PROT", "MOE_BMASS_PROT"))) : 1;
-            if (bmass_on && Tc >= 2 && T < 16 && !lscratch_.fast_prefill && E <= 256 &&
+            if (bmass_on && Tc >= 2 && T <= 16 && !lscratch_.fast_prefill && E <= 256 &&
                 moe_layer_ >= bmass_edge && moe_layer_ < cfg_.num_layers - bmass_edge) {
                 const bool use_conf = bmass_conf && (int)verify_reach_.size() >= Tc;
                 int cnt[256] = {};
@@ -409,7 +409,7 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
           if ((int)moe_mask_last_.size() < 2 * cfg_.num_layers) moe_mask_last_.assign(2 * (size_t)cfg_.num_layers, 0);
           if (moe_layer_ >= 0 && moe_layer_ < cfg_.num_layers) { moe_mask_last_[2 * moe_layer_] = m0; moe_mask_last_[2 * moe_layer_ + 1] = m1; }
           moe_uniq_last_ += uq;
-          if (dgs().audit_on && !lscratch_.fast_prefill && T < 16 && moe_layer_ >= 0 && moe_layer_ < cfg_.num_layers) {
+          if (dgs().audit_on && !lscratch_.fast_prefill && T <= 16 && moe_layer_ >= 0 && moe_layer_ < cfg_.num_layers) {
               DgState& ds = dgs();
               const int nw64 = (E + 63) / 64;
               if ((int)ds.ex_hits.size() != cfg_.num_layers * E) {
@@ -437,7 +437,7 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
         moe_g_.resize((size_t)tot * I); moe_u_.resize((size_t)tot * I); moe_t_.resize((size_t)tot * I);
         // APEX (LB_APEX_PREP / LB_APEX_FLOW): decode and verify sized forwards only (prefill keeps the reference path and its wst kernel)
         const ApexOpts& ao = apex_opts();
-        bool apx = (ao.prep || ao.flow) && !lscratch_.fast_prefill && T < 16 && !gpu_be_ && !teal_mode_ && !(shadow_full > 0 && !shadow_mask.empty()) && tot > 0;
+        bool apx = (ao.prep || ao.flow) && !lscratch_.fast_prefill && T <= 16 && !gpu_be_ && !teal_mode_ && !(shadow_full > 0 && !shadow_mask.empty()) && tot > 0;
         for (int e = 0; apx && e < E; e++) apx = moe_list_[e].empty() || apex_experts_supported(w.egate[e], w.eup[e], w.edown[e], H, I);
         if (apx) {
             apex_tok_.resize(tot);

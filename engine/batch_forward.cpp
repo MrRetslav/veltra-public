@@ -60,8 +60,10 @@ int Transformer::fork_kv_slice(int prefix_len, int capacity) {
 // chunk order), so a token's output does not depend on which other tokens are in the batch.
 void Transformer::attention_gqa_batch(int layer, const float* q, int T, const int* pos, KvCache* const* kv, float* out) {
     const int H = cfg_.num_heads, KVH = cfg_.num_kv_heads, G = H / KVH;
-    constexpr int kCS = 128, kPart = 16 + 8 * 128;
-    const float scale = cfg_.attention_scale();   // head_dim == 128 here
+    const int HD = cfg_.head_dim, NBK = kv_.nb;   // 128/8 or 256/16
+    constexpr int kCS = 128;
+    const int kPart = 16 + 8 * HD;
+    const float scale = cfg_.attention_scale();
     int maxn = 1;
     for (int t = 0; t < T; t++) maxn = std::max(maxn, pos[t] / kCS + 1);
     const bool split = (long)T * KVH < 4L * pool_.size() && maxn > 1;
@@ -69,14 +71,14 @@ void Transformer::attention_gqa_batch(int layer, const float* q, int T, const in
     auto chunk = [&](int t, int g, int c, float* part) {
         const int n = std::min(kCS, pos[t] + 1 - c * kCS);
         static thread_local std::vector<float> scr, qs;
-        scr.resize((size_t)kCS * 8 + 32 * 128 + 64);
-        qs.resize((size_t)G * 128);
+        scr.resize((size_t)kCS * 8 + 32 * HD + 64);
+        qs.resize((size_t)G * HD);
         const KvCache& own = *kv[t];
         const KvCache& K = c * kCS < own.base ? *own.shared : own;   // base is a multiple of kCS: a whole chunk is either shared or own
-        const float* qh = q + ((size_t)t * H + (size_t)g * G) * 128;
-        for (int i = 0; i < G * 128; i++) qs[i] = qh[i] * scale;
+        const float* qh = q + ((size_t)t * H + (size_t)g * G) * HD;
+        for (int i = 0; i < G * HD; i++) qs[i] = qh[i] * scale;
         const size_t base = ((size_t)layer * KVH + g) * K.max_seq + (size_t)(c * kCS - K.base);
-        attn_gqa_chunk(G, qs.data(), &K.k8[base * 128], &K.ks[base * 8], &K.v8[base * 128], &K.vs[base * 8], n, part, part + 8, part + 16, scr.data());
+        attn_gqa_chunk_hd(HD, G, qs.data(), &K.k8[base * HD], &K.ks[base * NBK], &K.v8[base * HD], &K.vs[base * NBK], n, part, part + 8, part + 16, scr.data());
     };
     auto merge = [&](float* run, const float* p) {
         for (int h = 0; h < G; h++) {
@@ -84,16 +86,16 @@ void Transformer::attention_gqa_batch(int layer, const float* q, int T, const in
             const float a1 = std::exp(run[h] - mn), a2 = std::exp(p[h] - mn);
             run[8 + h] = run[8 + h] * a1 + p[8 + h] * a2;
             run[h] = mn;
-            float* ra = run + 16 + h * 128;
-            const float* pa = p + 16 + h * 128;
-            for (int d = 0; d < 128; d++) ra[d] = ra[d] * a1 + pa[d] * a2;
+            float* ra = run + 16 + h * HD;
+            const float* pa = p + 16 + h * HD;
+            for (int d = 0; d < HD; d++) ra[d] = ra[d] * a1 + pa[d] * a2;
         }
     };
     auto finish = [&](int t, int g, const float* run) {
         for (int h = 0; h < G; h++) {
             const float inv = 1.f / run[8 + h];
-            float* o = out + ((size_t)t * H + (size_t)g * G + h) * 128;
-            for (int d = 0; d < 128; d++) o[d] = run[16 + h * 128 + d] * inv;
+            float* o = out + ((size_t)t * H + (size_t)g * G + h) * HD;
+            for (int d = 0; d < HD; d++) o[d] = run[16 + h * HD + d] * inv;
         }
     };
     if (split) {

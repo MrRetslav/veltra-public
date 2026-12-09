@@ -22,7 +22,7 @@ bool apex_quant_row(const float* x, int n, int8_t* q, int16_t* b, float* s) {
 }
 
 namespace {
-constexpr int kApexT = 16;   // flow path: forwards of fewer than 16 tokens (decode and verify)
+constexpr int kApexT = 32;   // flow path: forwards of fewer than 16 tokens (decode and verify)
 
 struct ApexSlots {           // the E activation slots an expert's matrix is multiplied with
     const int8_t* q = nullptr;
