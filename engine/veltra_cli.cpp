@@ -100,6 +100,11 @@ void set_env(const char* k, const std::string& v) {
 #endif
 }
 bool env_is_set(const char* name) { return lb::env_get(name) != nullptr; }
+// A model default may only set VELTRA_X when neither VELTRA_X nor its older alias LB_X is set.
+bool env_user_set(const std::string& full) {
+    if (std::getenv(full.c_str())) return true;
+    return full.compare(0, 7, "VELTRA_") == 0 && std::getenv(("LB_" + full.substr(7)).c_str()) != nullptr;
+}
 
 bool is_tty() {
 #if defined(_WIN32)
@@ -528,7 +533,7 @@ Smoke run_smoke(const Config& c, const Machine& m, const std::string& model_path
     li.env_set = env_is_set;
     const cfg::Launch l = cfg::build_launch(li);
     for (const auto& kv : l.env)
-        if (!std::getenv(kv.first.c_str())) set_env(kv.first.c_str(), kv.second);
+        if (!env_user_set(kv.first)) set_env(kv.first.c_str(), kv.second);
 
     std::random_device rd;
     std::string token;
@@ -870,7 +875,7 @@ Prepared prepare_launch(cfg::LaunchKind kind, const std::vector<std::string>& us
     p.launch = cfg::build_launch(li);
     p.fit = cfg::check_model_fit(li.model_bytes, li.avail_ram, static_cast<uint64_t>(m.hw.ram_total_gib * 1073741824.0));
     for (const auto& kv : p.launch.env)
-        if (!std::getenv(kv.first.c_str())) set_env(kv.first.c_str(), kv.second);
+        if (!env_user_set(kv.first)) set_env(kv.first.c_str(), kv.second);
     return p;
 }
 
@@ -984,7 +989,10 @@ const char* kConvertHelp =
     "    qwen3        dense Qwen3 (0.6B..8B): converted here, no Python needed\n"
     "    qwen3_moe    Qwen3-30B-A3B family: python/export_qwen3_moe_stream.py (nibble INT4 experts)\n"
     "    qwen3_5_moe  Qwen3.6-35B-A3B: python/export_qwen36_stream.py; needs --gguf (the unsloth UD-Q2_K_XL GGUF supplies the routed experts); tested on Linux only\n"
-    "  The MoE converters need python3 with numpy and torch (and the gguf package for Qwen3.6, or --gguf-py DIR with the gguf-py folder of llama.cpp).\n"
+    "    qwen4_moe    Qwen4-35B-A3B: python/export_qwen4_stream.py; <hf_dir> only needs config.json, model.safetensors.index.json and the tokenizer files; --gguf is the FIRST part\n"
+    "                 of the unsloth UD-Q2_K_XL GGUF (the second part next to it); the dense and PLE shards are downloaded from Hugging Face (VELTRA_QWEN4_BASE_URL\n"
+    "                 picks a mirror) into <output folder>/qwen4_tmp; needs a C++ compiler for the Q4_K helper; Linux only; the output is about 35 GiB\n"
+    "  The MoE converters need python3 with numpy and torch (and the gguf package for Qwen3.6/Qwen4, or --gguf-py DIR with the gguf-py folder of llama.cpp).\n"
     "  Install: pip install numpy torch gguf. VELTRA_PYTHON picks the interpreter.\n"
     "  .vlt is the current file name; .lbt is the old name of the same format (the engine reads both). --force skips the free-disk check.\n"
     "  Details and file sizes: docs/CONVERSION.md. Exit codes: 0 ok, 1 error, 2 usage, 5 model problem (unsupported, missing files, disk).\n";
@@ -1028,8 +1036,7 @@ int cmd_convert(const std::vector<std::string>& args) {
     if (kind == cfg::ConvertKind::Unsupported) {
         std::string arch;
         if (cj["architectures"].is_array() && !cj["architectures"].as_array().empty()) arch = cj["architectures"].as_array()[0].as_string("");
-        fail("model_type '" + model_type + "'" + (arch.empty() ? "" : " (" + arch + ")") + " is not supported by this release. Supported: qwen3, qwen3_moe, qwen3_5_moe (Qwen3.6). "
-             "Qwen4 is still on the development branch (TODO_PORT_TO_PUBLIC.md).");
+        fail("model_type '" + model_type + "'" + (arch.empty() ? "" : " (" + arch + ")") + " is not supported by this release. Supported: qwen3, qwen3_moe, qwen3_5_moe (Qwen3.6), qwen4_moe (Qwen4).");
         return kModelProblem;
     }
 
@@ -1037,7 +1044,16 @@ int cmd_convert(const std::vector<std::string>& args) {
     unsigned shards = 0;
     for (const auto& e : fs::directory_iterator(src, ec))
         if (e.path().extension() == ".safetensors") { in_bytes += static_cast<uint64_t>(e.file_size(ec)); shards++; }
-    if (shards == 0) { fail("no *.safetensors files in " + src + " (the download is incomplete?)"); return kModelProblem; }
+    if (kind == cfg::ConvertKind::Qwen4) {   // the converter fetches the shards it needs itself: the folder only has to describe the checkpoint
+        if (!fs::is_regular_file(fs::path(src) / "model.safetensors.index.json", ec) || !fs::is_regular_file(fs::path(src) / "tokenizer.json", ec)) {
+            fail("'" + src + "' needs model.safetensors.index.json and tokenizer.json (hf download Qwen/Qwen4-35B-A3B --include \"*.json\" \"*.jinja\" --local-dir <dir>)");
+            return kModelProblem;
+        }
+        if (gguf.empty()) {
+            fail("Qwen4 needs --gguf <Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf> (from unsloth/Qwen4-35B-A3B-GGUF; the second part next to it): its routed experts are copied from that file. See docs/CONVERSION.md.");
+            return kUsage;
+        }
+    } else if (shards == 0) { fail("no *.safetensors files in " + src + " (the download is incomplete?)"); return kModelProblem; }
     if (!fs::path(outfile).has_extension()) outfile += ".vlt";
     if (fs::path(outfile).extension() == ".lbt") note("Note: .lbt is the old name of the format; the file is the same as a .vlt. Use .vlt for new files.");
     if (name.empty()) name = json_str_field(cj, "_name_or_path");
@@ -1048,14 +1064,18 @@ int cmd_convert(const std::vector<std::string>& args) {
     if (outdir.empty()) outdir = ".";
     fs::create_directories(outdir, ec);
     uint64_t need = static_cast<uint64_t>(in_bytes * 0.30) + (1ull << 30);
+    if (kind == cfg::ConvertKind::Qwen4) need = 36ull << 30;   // measured output 34.96 GiB; the scratch shards (<output folder>/qwen4_tmp) come on top
     if (kind == cfg::ConvertKind::HybridMoe && !gguf.empty()) {   // the routed experts come from the GGUF as they are: the output is about the size of the GGUF
         const uint64_t gb = static_cast<uint64_t>(fs::file_size(gguf, ec));
         if (!ec && gb > 0) need = static_cast<uint64_t>(gb * 1.10) + (1ull << 30);
         ec.clear();
     }
     const fs::space_info sp = fs::space(outdir, ec);
-    note(fmt("Checkpoint %s: model_type %s, %u shard(s), %.1f GiB; output written to %s (needs up to ~%.1f GiB free)", src.c_str(), model_type.c_str(), shards,
-             in_bytes / 1073741824.0, outfile.c_str(), need / 1073741824.0));
+    if (kind == cfg::ConvertKind::Qwen4)
+        note(fmt("Checkpoint %s: model_type %s; output written to %s (about %.0f GiB, plus scratch space for the downloaded shards)", src.c_str(), model_type.c_str(), outfile.c_str(), need / 1073741824.0));
+    else
+        note(fmt("Checkpoint %s: model_type %s, %u shard(s), %.1f GiB; output written to %s (needs up to ~%.1f GiB free)", src.c_str(), model_type.c_str(), shards,
+                 in_bytes / 1073741824.0, outfile.c_str(), need / 1073741824.0));
     if (!ec && sp.available < need && !force) {
         fail(fmt("only %.1f GiB free in %s, up to %.1f GiB needed (--force skips this check)", sp.available / 1073741824.0, outdir.string().c_str(), need / 1073741824.0));
         return kModelProblem;
@@ -1089,7 +1109,7 @@ int cmd_convert(const std::vector<std::string>& args) {
         const std::string py = std::getenv("VELTRA_PYTHON") ? std::getenv("VELTRA_PYTHON") : "python3";
 #endif
         std::string mods = "numpy, torch";
-        if (kind == cfg::ConvertKind::HybridMoe && gguf_py.empty()) mods += ", gguf";   // --gguf-py: the converter takes the gguf package from that folder
+        if ((kind == cfg::ConvertKind::HybridMoe || kind == cfg::ConvertKind::Qwen4) && gguf_py.empty()) mods += ", gguf";   // --gguf-py: the converter takes the gguf package from that folder
 #if defined(_WIN32)
         const char* quiet = " >NUL 2>&1";
 #else
@@ -1099,10 +1119,17 @@ int cmd_convert(const std::vector<std::string>& args) {
             fail("the converter needs " + py + " with these packages: " + mods + ". Install them with: " + py + " -m pip install numpy torch gguf");
             return kModelProblem;
         }
-        std::string cmd = shq(py) + " " + shq(pydir + (kind == cfg::ConvertKind::Moe ? "/export_qwen3_moe_stream.py" : "/export_qwen36_stream.py")) +
-                          " --model " + shq(src) + " --out " + shq(outfile) + " --threads " + std::to_string(threads > 0 ? threads : 8);
-        if (!name.empty()) cmd += " --model-name " + shq(name);
-        if (kind == cfg::ConvertKind::HybridMoe) {
+        const char* script = kind == cfg::ConvertKind::Moe ? "/export_qwen3_moe_stream.py" : kind == cfg::ConvertKind::Qwen4 ? "/export_qwen4_stream.py" : "/export_qwen36_stream.py";
+        std::string cmd = shq(py) + " " + shq(pydir + script) + (kind == cfg::ConvertKind::Qwen4 ? " --meta-dir " : " --model ") + shq(src) + " --out " + shq(outfile) +
+                          " --threads " + std::to_string(threads > 0 ? threads : 8);
+        if (!name.empty() && kind != cfg::ConvertKind::Qwen4) cmd += " --model-name " + shq(name);
+        if (kind == cfg::ConvertKind::Qwen4) {
+#if defined(_WIN32)
+            note("Note: the Qwen4 converter has only been run on Linux (it builds a small C++ helper and uses libc).");
+#endif
+            cmd += " --gguf " + shq(gguf);
+            if (!gguf_py.empty()) cmd += " --gguf-py " + shq(gguf_py);
+        } else if (kind == cfg::ConvertKind::HybridMoe) {
             if (gguf.empty()) {
                 fail("Qwen3.6 needs --gguf <Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf> (from unsloth/Qwen3.6-35B-A3B-GGUF): its routed experts are copied bit-exact from that file. See docs/CONVERSION.md.");
                 return kUsage;
