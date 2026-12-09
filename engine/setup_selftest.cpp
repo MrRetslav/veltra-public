@@ -330,6 +330,68 @@ void test_launch(Check& check) {
     check(env_of(cfg::build_launch(in), "VELTRA_PIN") == "<unset>", "launch: --no-pin");
 }
 
+void test_model_awareness(Check& check) {
+    cfg::ModelFacts q36;   // Qwen3.6-35B-A3B: hybrid DeltaNet + MoE with a native MTP block
+    q36.valid = true; q36.arch = "qwen3"; q36.name = "Qwen/Qwen3.6-35B-A3B"; q36.moe = true; q36.hybrid = true; q36.has_mtp = true;
+    cfg::ModelFacts moe = q36; moe.hybrid = false; moe.has_mtp = false;
+    cfg::ModelFacts dense = moe; dense.moe = false;
+    cfg::ModelFacts nomtp = q36; nomtp.has_mtp = false;
+    check(cfg::model_family(q36) == "hybrid-moe-mtp" && cfg::model_family(nomtp) == "hybrid-moe" && cfg::model_family(moe) == "moe" &&
+          cfg::model_family(dense) == "dense" && cfg::model_family(cfg::ModelFacts()) == "unknown", "model family from the file facts");
+
+    cfg::Launch l;
+    cfg::add_model_defaults(q36, {}, &l);
+    check(l.args == std::vector<std::string>({"--mtp", "1", "--mtp-k", "6"}) && l.notes.size() == 1, "defaults: hybrid MoE with MTP gets --mtp 1 --mtp-k 6");
+    cfg::Launch l2;
+    cfg::add_model_defaults(q36, {"--mtp", "0"}, &l2);
+    check(l2.args.empty() && l2.notes.empty(), "defaults: a user --mtp 0 switches the model defaults off");
+    cfg::Launch l3;
+    cfg::add_model_defaults(q36, {"--mtp", "1", "--mtp-k", "3"}, &l3);
+    check(l3.args.empty() && l3.notes.empty(), "defaults: a user --mtp-k is never overridden");
+    cfg::Launch l4;
+    cfg::add_model_defaults(q36, {"--apex-turbo"}, &l4);
+    check(l4.args == std::vector<std::string>({"--mtp", "1"}), "defaults: --apex-turbo keeps its own mtp-k");
+    cfg::Launch l7;
+    cfg::add_model_defaults(q36, {"--apex-exact"}, &l7);
+    check(l7.args == std::vector<std::string>({"--moe-k", "8", "--mtp", "1", "--mtp-k", "6"}), "defaults: --apex-exact on Qwen3.6 means native top-8 routing");
+    cfg::Launch l8;
+    cfg::add_model_defaults(q36, {"--apex-exact", "--moe-k", "6", "--mtp", "0"}, &l8);
+    check(l8.args.empty(), "defaults: an explicit --moe-k wins over the exact-mode default");
+    cfg::Launch l9;
+    cfg::add_model_defaults(q36, {"--apex"}, &l9);
+    check(!has(l9.args, "--moe-k"), "defaults: --apex keeps its own expert count");
+    cfg::ModelFacts q4 = q36; q4.arch = "qwen4";   // the development-branch architecture: this release does not run it, so no defaults
+    cfg::Launch l6;
+    cfg::add_model_defaults(q4, {}, &l6);
+    check(l6.args.empty(), "defaults: an architecture this release does not run gets none");
+    cfg::Launch l5;
+    cfg::add_model_defaults(moe, {}, &l5);
+    cfg::add_model_defaults(dense, {}, &l5);
+    cfg::add_model_defaults(nomtp, {}, &l5);
+    cfg::add_model_defaults(cfg::ModelFacts(), {}, &l5);
+    check(l5.args.empty(), "defaults: nothing added for other families or an unreadable model");
+
+    cfg::LaunchInputs in;
+    in.config_found = false;
+    in.kind = cfg::LaunchKind::Serve;
+    in.model = q36;
+    check(has(cfg::build_launch(in).args, "--mtp") && after(cfg::build_launch(in).args, "--mtp-k") == "6", "launch: model defaults apply without a config.json");
+    in.cfg.tuning.threads = 8;
+    in.cfg.tuning.mtp = 0;
+    in.tuning_applies = true;
+    check(after(cfg::build_launch(in).args, "--mtp") == "0", "launch: an mtp setting of the config beats the model default");
+
+    check(cfg::check_model_fit(0, 8ull << 30, 16ull << 30).fit == cfg::Fit::Unknown && cfg::check_model_fit(8ull << 30, 0, 0).fit == cfg::Fit::Unknown, "fit: unknown sizes give no verdict");
+    check(cfg::check_model_fit(12ull << 30, 12ull << 30, 16ull << 30).fit == cfg::Fit::Pages, "fit: model as big as the free RAM will page");
+    check(cfg::check_model_fit(10ull << 30, 12ull << 30, 16ull << 30).fit == cfg::Fit::Tight, "fit: less than 3 GiB to spare is tight");
+    check(cfg::check_model_fit(10ull << 30, 14ull << 30, 16ull << 30).fit == cfg::Fit::Fits && cfg::check_model_fit(10ull << 30, 14ull << 30, 16ull << 30).message.empty(), "fit: enough room says nothing");
+    check(cfg::check_model_fit(12ull << 30, 8ull << 30, 16ull << 30).message.find("far slower") != std::string::npos, "fit: the paging warning explains the consequence");
+
+    check(cfg::convert_kind("qwen3") == cfg::ConvertKind::Dense && cfg::convert_kind("qwen3_moe") == cfg::ConvertKind::Moe && cfg::convert_kind("qwen3_5_moe") == cfg::ConvertKind::HybridMoe &&
+          cfg::convert_kind("qwen4") == cfg::ConvertKind::Unsupported && cfg::convert_kind("") == cfg::ConvertKind::Unsupported && cfg::convert_kind("llama") == cfg::ConvertKind::Unsupported,
+          "convert: model_type picks the converter, anything else is unsupported");
+}
+
 void test_evict(Check& check) {
     using lb::PcEntryInfo;
     using lb::pc_evict_plan;
@@ -352,6 +414,7 @@ int run_setup_selftest(std::string& report) {
     test_tuning(check);
     test_config(check, tmp);
     test_launch(check);
+    test_model_awareness(check);
     test_evict(check);
     fs::remove_all(tmp, ec);
     return check.failures;

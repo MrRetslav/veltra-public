@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 # Veltra (formerly LittleBit-Turbo): bare-metal MoE inference engine.
-project(Veltra VERSION 0.2.0 LANGUAGES C CXX)
+project(Veltra VERSION 0.3.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -162,7 +162,7 @@ if(LB_BUILD_SERVER)
     # (VELTRA_DESKTOP), engine/veltra_main.cpp supplies main(). veltra-server stays as it is and ignores config.json.
     veltra_server_target(veltra)
     target_sources(veltra PRIVATE ${VELTRA_CLI_SRC} engine/veltra_main.cpp)
-    target_compile_definitions(veltra PRIVATE VELTRA_DESKTOP=1 VELTRA_VERSION="${PROJECT_VERSION}")
+    target_compile_definitions(veltra PRIVATE VELTRA_DESKTOP=1 VELTRA_VERSION="${PROJECT_VERSION}" VELTRA_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
   endif()
   if(WIN32)
     # veltra.exe: native desktop app (engine/win_app.cpp: Win32 window + WebView2, server in-process on an ephemeral

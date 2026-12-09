@@ -3,10 +3,13 @@
 #include "veltra_cli.h"
 
 #include "binary_gemv.h"
+#include "hf_convert.h"
 #include "cpu_topology.h"
 #include "hub.h"
 #include "json.h"
 #include "lb_common.h"
+#include "lbt_model.h"
+#include "model_config.h"
 #include "membw.h"
 #include "platform.h"
 #include "server_main.h"
@@ -51,7 +54,7 @@
 #endif
 
 #ifndef VELTRA_VERSION
-#  define VELTRA_VERSION "0.2.0"
+#  define VELTRA_VERSION "0.3.0"
 #endif
 
 namespace fs = std::filesystem;
@@ -83,6 +86,7 @@ void out(const std::string& s) {
     std::fflush(g_out);
 }
 void note(const std::string& s) { out(s + "\n"); }
+void out_progress(int pct) { out(fmt("\r  converting... %3d%%", pct)); }
 void fail(const std::string& s) {
     std::fflush(stdout);
     std::fprintf(stderr, "veltra: %s\n", s.c_str());
@@ -183,6 +187,38 @@ void print_unsupported(const Machine& m) {
          (m.hw.cpu_brand.empty() ? std::string("an unknown CPU") : m.hw.cpu_brand) + ". The scalar fallback only exists for tests.");
 }
 
+// What the model file says about itself, for the model-aware defaults. Opening it maps the file and reads the header and the tensor
+// table only (no weights are touched), except with LB_ANON_HUGE set, where opening copies the whole file: then nothing is read.
+cfg::ModelFacts read_model_facts(const std::string& path) {
+    cfg::ModelFacts f;
+    if (path.empty() || lb::env_get("ANON_HUGE")) return f;
+    lb::LbtFile file;
+    lb::ModelConfig mc;
+    std::string err;
+    if (!file.open(path, &err) || !lb::parse_model_config(file, &mc, &err)) return f;
+    f.valid = true;
+    f.arch = mc.arch;
+    f.name = mc.model_name;
+    f.moe = mc.num_experts > 0;
+    f.hybrid = mc.hybrid();
+    for (const auto& kv : file.tensors())
+        if (kv.first.compare(0, 4, "mtp.") == 0) { f.has_mtp = true; break; }
+    return f;
+}
+
+// Linux transparent huge pages: the kernel's mode ("always", "madvise", "never") or "" when it cannot be read (other systems).
+std::string thp_mode() {
+#if defined(_WIN32)
+    return "";
+#else
+    std::ifstream f("/sys/kernel/mm/transparent_hugepage/enabled");
+    std::string line;
+    if (!f || !std::getline(f, line)) return "";
+    const size_t a = line.find('['), b = line.find(']');
+    return a != std::string::npos && b != std::string::npos && b > a ? line.substr(a + 1, b - a - 1) : "";
+#endif
+}
+
 void print_machine(const Machine& m) {
     const CpuTopology& t = m.topo;
     note("  CPU       " + (m.hw.cpu_brand.empty() ? std::string("unknown") : m.hw.cpu_brand));
@@ -195,6 +231,10 @@ void print_machine(const Machine& m) {
     note(std::string("  ISA       ") + (m.hw.avx2 ? "AVX2 " : "") + (m.hw.fma ? "FMA " : "") + (m.hw.avx512f ? "AVX-512 " : "") + (m.hw.avx512_vnni ? "VNNI " : "") +
          (m.hw.avx_vnni ? "AVX-VNNI " : "") + (m.hw.neon ? "NEON " : "") + "-> " + isa);
     note("  RAM       " + gib(m.hw.ram_total_gib) + " total, " + gib(m.hw.ram_free_gib) + " free");
+    const std::string thp = thp_mode();
+    if (!thp.empty())
+        note("  Huge pages " + thp + (thp == "never" ? " (transparent huge pages are off in the kernel; LB_ANON_HUGE=1 would not get huge pages)"
+                                                      : " (the engine does not need them; LB_ANON_HUGE=1 is an optional experiment, see docs/CPU_TUNING.md)"));
     for (const GpuInfo& g : m.hw.gpus) note("  GPU       " + g.name + fmt(" (%.1f GiB) - this build computes on the CPU", g.vram_total_gib));
 }
 
@@ -240,12 +280,22 @@ bool save(const Config& c) {
 }
 
 int cmd_tune(const std::vector<std::string>& args) {
-    bool no_save = false;
+    bool no_save = false, as_json = false;
     for (const std::string& a : args) {
         if (a == "--no-save") no_save = true;
+        else if (a == "--json") as_json = true;
         else if (a == "--reconfigure") continue;
-        else { fail("tune: unknown argument " + a + " (usage: veltra tune [--no-save])"); return kUsage; }
+        else if (a == "--help" || a == "-h") {
+            out("usage: veltra tune [--no-save] [--json]\n"
+                "  Scans the CPU (cores, caches, NUMA, SIMD, RAM, huge pages), measures memory read bandwidth for a few thread counts (a few seconds,\n"
+                "  best on an idle machine) and stores the result in config.json: thread count, pinning, prompt-cache size.\n"
+                "  --no-save  measure and print, do not write config.json     --json  print the profile as JSON on stdout (the report goes to stderr)\n"
+                "  Details: docs/CPU_TUNING.md\n");
+            return kOk;
+        }
+        else { fail("tune: unknown argument " + a + " (usage: veltra tune [--no-save] [--json])"); return kUsage; }
     }
+    if (as_json) g_out = stderr;   // --json: stdout carries only the profile
     note("Veltra tune: hardware scan and auto-tune");
     const Machine m = scan_machine();
     print_machine(m);
@@ -254,6 +304,7 @@ int cmd_tune(const std::vector<std::string>& args) {
     Config c = load_config_or_default(&st);
     c.machine = m.fp;
     c.tuning = run_tune(m, 8.0);
+    if (as_json) std::fputs(cfg::to_json(c).c_str(), stdout);
     if (no_save) { note("  (--no-save: config.json not written)"); return kOk; }
     if (!save(c)) return kError;
     note("  Saved     " + cfg::config_path());
@@ -472,6 +523,7 @@ Smoke run_smoke(const Config& c, const Machine& m, const std::string& model_path
     li.avail_ram = plat::available_ram_bytes();
     li.model_bytes = plat::file_size_bytes(model_path);
     li.model_path = model_path;
+    li.model = read_model_facts(model_path);
     li.models_dir = models_dir_of(c);
     li.env_set = env_is_set;
     const cfg::Launch l = cfg::build_launch(li);
@@ -771,6 +823,8 @@ struct Prepared {
     bool tuning_applies = false;
     std::string model_path;
     std::string notice;   // why the tuning is not applied / the config is unreadable ("" = nothing to say)
+    cfg::ModelFacts model;
+    cfg::FitReport fit;
 };
 
 Prepared prepare_launch(cfg::LaunchKind kind, const std::vector<std::string>& user_args, bool no_pin, const Machine& m) {
@@ -783,11 +837,19 @@ Prepared prepare_launch(cfg::LaunchKind kind, const std::vector<std::string>& us
     if (p.config_found && p.config.tuned() && !p.tuning_applies)
         p.notice = "config.json was tuned on another machine (" + cfg::describe(p.config.machine) + "): tuning ignored, run veltra tune";
     const std::string models_dir = models_dir_of(p.config);
-    if (!p.config.choices.model.empty()) {
+    const bool user_model = std::find(user_args.begin(), user_args.end(), std::string("--model")) != user_args.end();
+    if (!p.config.choices.model.empty() && !user_model) {
         std::string e;
         p.model_path = resolve_model_path(p.config.choices.model, models_dir, &e);
         if (p.model_path.empty()) p.notice += std::string(p.notice.empty() ? "" : "; ") + "default model not found (" + e + ")";
     }
+    for (size_t i = 0; i + 1 < user_args.size(); i++)
+        if (user_args[i] == "--model") {   // the model the user names beats the config's default, for the defaults and the RAM check
+            std::string e;
+            const std::string path = resolve_model_path(user_args[i + 1], models_dir, &e);
+            p.model_path = path.empty() ? user_args[i + 1] : path;
+        }
+    p.model = read_model_facts(p.model_path);
     cfg::LaunchInputs li;
     li.cfg = p.config;
     li.config_found = p.config_found;
@@ -801,10 +863,12 @@ Prepared prepare_launch(cfg::LaunchKind kind, const std::vector<std::string>& us
     li.avail_ram = plat::available_ram_bytes();
     li.model_bytes = plat::file_size_bytes(p.model_path);
     li.model_path = p.model_path;
+    li.model = p.model;
     li.models_dir = models_dir;
     li.no_pin = no_pin;
     li.env_set = env_is_set;
     p.launch = cfg::build_launch(li);
+    p.fit = cfg::check_model_fit(li.model_bytes, li.avail_ram, static_cast<uint64_t>(m.hw.ram_total_gib * 1073741824.0));
     for (const auto& kv : p.launch.env)
         if (!std::getenv(kv.first.c_str())) set_env(kv.first.c_str(), kv.second);
     return p;
@@ -812,19 +876,31 @@ Prepared prepare_launch(cfg::LaunchKind kind, const std::vector<std::string>& us
 
 int cmd_serve(const std::vector<std::string>& args_in, bool run) {
     std::vector<std::string> user;
-    bool reconfigure = false, no_pin = false;
-    for (const std::string& a : args_in) {
+    bool reconfigure = false, no_pin = false, verbose = false;
+    for (size_t i = 0; i < args_in.size(); i++) {
+        const std::string& a = args_in[i];
         if (a == "--reconfigure") reconfigure = true;
         else if (a == "--no-pin") no_pin = true;
-        else user.push_back(a);
+        else if (a == "--verbose") verbose = true;
+        else if (i == 0 && !a.empty() && a[0] != '-') {   // veltra run model.vlt: the first bare word is the model (file, catalog id or name in the models folder)
+            Config c0;
+            std::string e;
+            cfg::load_config(&c0, &e);
+            const std::string path = resolve_model_path(a, models_dir_of(c0), &e);
+            if (path.empty()) { fail("model '" + a + "' not found: " + e + " (give a .vlt file, a catalog id, or a file name in " + models_dir_of(c0) + ")"); return kModelProblem; }
+            user.push_back("--model");
+            user.push_back(path);
+        } else user.push_back(a);
     }
     for (const std::string& a : user)
         if (a == "--help" || a == "-h") {
-            std::fputs("usage: veltra serve|run [--reconfigure] [--no-pin] [server flags]\n"
+            std::fputs("usage: veltra serve|run [MODEL] [--reconfigure] [--no-pin] [--verbose] [server flags]\n"
                        "  serve  start the local server with the settings of config.json (console)\n"
                        "  run    the same, and open the chat in your browser (Windows: the veltra.exe window)\n"
+                       "  MODEL  a .vlt file, a catalog id or a file name in the models folder; without it the model chosen by setup is used\n"
                        "  Flags you give always win over config.json; --reconfigure runs the tuning again first; --no-pin leaves the\n"
-                       "  compute threads unpinned. Server flags: veltra-server --help.\n", stdout);
+                       "  compute threads unpinned; --verbose prints the machine, the model family and the full server command line.\n"
+                       "  Server flags: veltra-server --help.\n", stdout);
             return kOk;
         }
     Machine m = scan_machine();
@@ -847,31 +923,228 @@ int cmd_serve(const std::vector<std::string>& args_in, bool run) {
     }
     if (!p.config_found && p.notice.empty()) note("No config.json yet: starting with the engine defaults. Run `veltra setup` for the guided setup.");
     if (!p.notice.empty()) note("Note: " + p.notice);
+    if (!p.fit.message.empty()) note(std::string(p.fit.fit == cfg::Fit::Pages ? "Warning: " : "Note: ") + p.fit.message);
+    if (verbose) {
+        print_machine(m);
+        note("  Model     " + (p.model_path.empty() ? std::string("none chosen (the server starts empty)") : p.model_path) + "  [family: " + cfg::model_family(p.model) + "]");
+    }
     for (const std::string& n : p.launch.notes) note("Note: " + n);
     if (!p.launch.args.empty() || !p.launch.env.empty()) {   // what the config adds to the command line, so nothing is hidden
         std::string s;
         for (const std::string& a : p.launch.args) s += (s.empty() ? "" : " ") + a;
         for (const auto& kv : p.launch.env) s += " " + kv.first + "=" + kv.second;
-        note("From config.json: " + s);
+        note((p.config_found ? "From config.json and the model: " : "Defaults added: ") + s);
     }
     std::vector<std::string> all = {"veltra"};
     all.insert(all.end(), p.launch.args.begin(), p.launch.args.end());
     all.insert(all.end(), user.begin(), user.end());
+    if (verbose) {
+        std::string s = "veltra-server";
+        for (size_t i = 1; i < all.size(); i++) s += " " + all[i];
+        for (const auto& kv : p.launch.env) s += "   [env " + kv.first + "=" + kv.second + "]";
+        note("  Command   " + s);
+    }
     std::vector<char*> av;
     for (std::string& s : all) av.push_back(s.data());
     av.push_back(nullptr);
     return veltra_server_main(static_cast<int>(all.size()), av.data());
 }
 
+// ---- convert ------------------------------------------------------------------------------------------------------
+
+std::string shq(const std::string& s) {   // quote one argument for the shell
+#if defined(_WIN32)
+    return "\"" + s + "\"";
+#else
+    std::string o = "'";
+    for (char ch : s) o += ch == '\'' ? std::string("'\\''") : std::string(1, ch);
+    return o + "'";
+#endif
+}
+
+std::string find_python_dir() {
+    std::vector<std::string> cand;
+    if (const char* e = std::getenv("VELTRA_PYTHON_DIR")) cand.push_back(e);
+    const std::string ex = plat::exe_dir();
+    cand.push_back(ex + "/python");
+    cand.push_back(ex + "/../python");
+#if defined(VELTRA_SOURCE_DIR)
+    cand.push_back(std::string(VELTRA_SOURCE_DIR) + "/python");
+#endif
+    std::error_code ec;
+    for (const std::string& d : cand)
+        if (fs::is_regular_file(fs::path(d) / "lbt_stream.py", ec)) return fs::weakly_canonical(fs::path(d), ec).string();
+    return "";
+}
+
+const char* kConvertHelp =
+    "usage: veltra convert <hf_dir> -o <model.vlt> [--gguf FILE] [--gguf-py DIR] [--threads N] [--name NAME] [--force] [-- extra converter flags]\n"
+    "  Converts a Hugging Face checkpoint (a folder with config.json, tokenizer files and *.safetensors) into a Veltra .vlt model file.\n"
+    "  The converter is chosen from config.json \"model_type\":\n"
+    "    qwen3        dense Qwen3 (0.6B..8B): converted here, no Python needed\n"
+    "    qwen3_moe    Qwen3-30B-A3B family: python/export_qwen3_moe_stream.py (nibble INT4 experts)\n"
+    "    qwen3_5_moe  Qwen3.6-35B-A3B: python/export_qwen36_stream.py; needs --gguf (the unsloth UD-Q2_K_XL GGUF supplies the routed experts); Linux/macOS only\n"
+    "  The MoE converters need python3 with numpy and torch (and the gguf package for Qwen3.6, or --gguf-py DIR with the gguf-py folder of llama.cpp).\n"
+    "  Install: pip install numpy torch gguf. VELTRA_PYTHON picks the interpreter.\n"
+    "  .vlt is the current file name; .lbt is the old name of the same format (the engine reads both). --force skips the free-disk check.\n"
+    "  Details and file sizes: docs/CONVERSION.md. Exit codes: 0 ok, 1 error, 2 usage, 5 model problem (unsupported, missing files, disk).\n";
+
+std::string json_str_field(const json::Value& v, const char* key) { return v[key].is_string() ? v[key].as_string() : std::string(); }
+
+int cmd_convert(const std::vector<std::string>& args) {
+    std::string src, outfile, gguf, gguf_py, name;
+    int threads = 0;
+    bool force = false;
+    std::vector<std::string> extra;
+    for (size_t i = 0; i < args.size(); i++) {
+        const std::string& a = args[i];
+        auto val = [&](std::string* dst) { if (i + 1 >= args.size()) { fail("convert: " + a + " needs a value"); return false; } *dst = args[++i]; return true; };
+        if (a == "--help" || a == "-h") { std::fputs(kConvertHelp, stdout); return kOk; }
+        else if (a == "-o" || a == "--out") { if (!val(&outfile)) return kUsage; }
+        else if (a == "--gguf") { if (!val(&gguf)) return kUsage; }
+        else if (a == "--gguf-py") { if (!val(&gguf_py)) return kUsage; }
+        else if (a == "--name") { if (!val(&name)) return kUsage; }
+        else if (a == "--threads") { std::string v; if (!val(&v)) return kUsage; threads = std::max(1, std::atoi(v.c_str())); }
+        else if (a == "--force") force = true;
+        else if (a == "--") { extra.assign(args.begin() + static_cast<long>(i) + 1, args.end()); break; }
+        else if (!a.empty() && a[0] != '-' && src.empty()) src = a;
+        else { fail("convert: unknown argument " + a); std::fputs(kConvertHelp, stderr); return kUsage; }
+    }
+    if (src.empty() || outfile.empty()) { fail("convert needs a checkpoint folder and -o <model.vlt>"); std::fputs(kConvertHelp, stderr); return kUsage; }
+
+    std::error_code ec;
+    if (!fs::is_regular_file(fs::path(src) / "config.json", ec)) {
+        fail("'" + src + "' is not a Hugging Face model folder (no config.json). Download it first, e.g. hf download Qwen/Qwen3-1.7B --local-dir <dir>");
+        return kModelProblem;
+    }
+    std::ifstream cf(fs::path(src) / "config.json", std::ios::binary);
+    std::stringstream cs;
+    cs << cf.rdbuf();
+    json::Value cj;
+    std::string perr;
+    if (!json::parse(cs.str(), &cj, &perr)) { fail("config.json cannot be parsed: " + perr); return kModelProblem; }
+    const std::string model_type = json_str_field(cj, "model_type");
+    const cfg::ConvertKind kind = cfg::convert_kind(model_type);
+    if (kind == cfg::ConvertKind::Unsupported) {
+        std::string arch;
+        if (cj["architectures"].is_array() && !cj["architectures"].as_array().empty()) arch = cj["architectures"].as_array()[0].as_string("");
+        fail("model_type '" + model_type + "'" + (arch.empty() ? "" : " (" + arch + ")") + " is not supported by this release. Supported: qwen3, qwen3_moe, qwen3_5_moe (Qwen3.6). "
+             "Qwen4 is still on the development branch (TODO_PORT_TO_PUBLIC.md).");
+        return kModelProblem;
+    }
+
+    uint64_t in_bytes = 0;
+    unsigned shards = 0;
+    for (const auto& e : fs::directory_iterator(src, ec))
+        if (e.path().extension() == ".safetensors") { in_bytes += static_cast<uint64_t>(e.file_size(ec)); shards++; }
+    if (shards == 0) { fail("no *.safetensors files in " + src + " (the download is incomplete?)"); return kModelProblem; }
+    if (!fs::path(outfile).has_extension()) outfile += ".vlt";
+    if (fs::path(outfile).extension() == ".lbt") note("Note: .lbt is the old name of the format; the file is the same as a .vlt. Use .vlt for new files.");
+    if (name.empty()) name = json_str_field(cj, "_name_or_path");
+    if (name.empty()) name = fs::path(src).filename().string();
+
+    // free disk space: the output is never bigger than ~30% of the bf16 input (4-bit weights + small tensors); --force skips the check
+    fs::path outdir = fs::path(outfile).parent_path();
+    if (outdir.empty()) outdir = ".";
+    fs::create_directories(outdir, ec);
+    uint64_t need = static_cast<uint64_t>(in_bytes * 0.30) + (1ull << 30);
+    if (kind == cfg::ConvertKind::HybridMoe && !gguf.empty()) {   // the routed experts come from the GGUF as they are: the output is about the size of the GGUF
+        const uint64_t gb = static_cast<uint64_t>(fs::file_size(gguf, ec));
+        if (!ec && gb > 0) need = static_cast<uint64_t>(gb * 1.10) + (1ull << 30);
+        ec.clear();
+    }
+    const fs::space_info sp = fs::space(outdir, ec);
+    note(fmt("Checkpoint %s: model_type %s, %u shard(s), %.1f GiB; output written to %s (needs up to ~%.1f GiB free)", src.c_str(), model_type.c_str(), shards,
+             in_bytes / 1073741824.0, outfile.c_str(), need / 1073741824.0));
+    if (!ec && sp.available < need && !force) {
+        fail(fmt("only %.1f GiB free in %s, up to %.1f GiB needed (--force skips this check)", sp.available / 1073741824.0, outdir.string().c_str(), need / 1073741824.0));
+        return kModelProblem;
+    }
+
+    if (kind == cfg::ConvertKind::Dense) {
+        if (!gguf.empty()) note("Note: --gguf is not used for dense Qwen3 models.");
+        ConvertProgress pr;
+        std::atomic<bool> done{false};
+        std::thread ticker([&] {
+            int last = -1;
+            while (!done.load()) {
+                const uint64_t t = pr.total.load();
+                const int pct = t ? static_cast<int>(100.0 * static_cast<double>(pr.done.load()) / static_cast<double>(t)) : 0;
+                if (pct != last) { out_progress(pct); last = pct; }
+                std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            }
+        });
+        std::string err;
+        const bool ok = convert_hf_qwen3(src, outfile, name, threads, &pr, &err);
+        done = true;
+        ticker.join();
+        out("\n");
+        if (!ok) { fail("conversion failed: " + err); return kError; }
+    } else {
+        const std::string pydir = find_python_dir();
+        if (pydir.empty()) { fail("the Python converters were not found (python/lbt_stream.py). Run veltra from a source checkout or set VELTRA_PYTHON_DIR."); return kModelProblem; }
+#if defined(_WIN32)
+        const std::string py = std::getenv("VELTRA_PYTHON") ? std::getenv("VELTRA_PYTHON") : "python";
+#else
+        const std::string py = std::getenv("VELTRA_PYTHON") ? std::getenv("VELTRA_PYTHON") : "python3";
+#endif
+#if defined(_WIN32)
+        if (kind == cfg::ConvertKind::HybridMoe) {
+            fail("the Qwen3.6 converter uses the POSIX resource module and does not run on native Windows. Run it on Linux or in WSL, or download a ready .vlt (see docs/CONVERSION.md).");
+            return kModelProblem;
+        }
+#endif
+        std::string mods = "numpy, torch";
+        if (kind == cfg::ConvertKind::HybridMoe && gguf_py.empty()) mods += ", gguf";   // --gguf-py: the converter takes the gguf package from that folder
+#if defined(_WIN32)
+        const char* quiet = " >NUL 2>&1";
+#else
+        const char* quiet = " >/dev/null 2>&1";
+#endif
+        if (std::system((shq(py) + " -c \"import " + mods + "\"" + quiet).c_str()) != 0) {
+            fail("the converter needs " + py + " with these packages: " + mods + ". Install them with: " + py + " -m pip install numpy torch gguf");
+            return kModelProblem;
+        }
+        std::string cmd = shq(py) + " " + shq(pydir + (kind == cfg::ConvertKind::Moe ? "/export_qwen3_moe_stream.py" : "/export_qwen36_stream.py")) +
+                          " --model " + shq(src) + " --out " + shq(outfile) + " --threads " + std::to_string(threads > 0 ? threads : 8);
+        if (!name.empty()) cmd += " --model-name " + shq(name);
+        if (kind == cfg::ConvertKind::HybridMoe) {
+            if (gguf.empty()) {
+                fail("Qwen3.6 needs --gguf <Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf> (from unsloth/Qwen3.6-35B-A3B-GGUF): its routed experts are copied bit-exact from that file. See docs/CONVERSION.md.");
+                return kUsage;
+            }
+            cmd += " --gguf " + shq(gguf);
+            if (!gguf_py.empty()) cmd += " --gguf-py " + shq(gguf_py);
+        } else {
+            cmd += " --fmt n4";
+            if (!gguf.empty()) note("Note: --gguf is only used for Qwen3.6; the Qwen3-MoE n4 export is written without it (the GGUF refinement step is in docs/CONVERSION.md).");
+        }
+        for (const std::string& e : extra) cmd += " " + shq(e);
+        note("Running the converter (this can take a long time):\n  " + cmd);
+        if (std::system(cmd.c_str()) != 0) { fail("the converter stopped with an error (see its output above)"); return kError; }
+    }
+
+    // verify: the file opens as a Veltra model, and say what it is
+    lb::LbtFile f;
+    lb::ModelConfig mc;
+    std::string err;
+    if (!f.open(outfile, &err) || !lb::parse_model_config(f, &mc, &err)) { fail("the output file does not open as a Veltra model: " + err); return kError; }
+    note(fmt("Done: %s  (%.2f GiB, arch %s, %d layers, %zu tensors%s)", outfile.c_str(), static_cast<double>(plat::file_size_bytes(outfile)) / 1073741824.0, mc.arch.c_str(),
+             mc.num_layers, f.tensors().size(), mc.hybrid() ? ", hybrid DeltaNet + attention" : ""));
+    note("Run it with: veltra run " + outfile);
+    return kOk;
+}
+
 // ---- help / dispatch ------------------------------------------------------------------------------------------------
 
 void print_help(std::FILE* f, const Host& host) {
     std::fprintf(f,
-                 "Veltra %s - CPU LLM inference (APEX release candidate)\n\n"
+                 "Veltra %s - CPU LLM inference (APEX)\n\n"
                  "usage: veltra <command> [options]\n"
                  "  setup    guided setup: hardware scan + auto-tune, mode (Speed / Exact), model, smoke test (veltra setup --help)\n"
-                 "  tune     measure this machine again and update the tuning in config.json (--reconfigure does the same)\n"
-                 "  run      start the server with the config defaults and open the chat%s\n"
+                 "  tune     measure this machine again and update the tuning in config.json (--reconfigure does the same; --json prints the profile)\n"
+                 "  convert  Hugging Face checkpoint -> .vlt model file (veltra convert --help)\n"
+                 "  run      start the server with the config defaults and open the chat%s (veltra run [MODEL] [--verbose])\n"
                  "  serve    start the server with the config defaults in this console\n"
                  "  version  print the version\n\n"
                  "Config: %s\n"
@@ -917,6 +1190,8 @@ int run_cli(int argc, char** argv, const Host& host) {
         rc = cmd_tune(rest);
     } else if (cmd == "setup") {
         rc = cmd_setup(rest);
+    } else if (cmd == "convert") {
+        rc = cmd_convert(rest);
     } else if (cmd == "serve") {
         rc = cmd_serve(rest, false);
     } else if (cmd == "run") {
