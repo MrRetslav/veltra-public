@@ -42,6 +42,22 @@ bool parse_model_config(const LbtFile& f, ModelConfig* c, std::string* err) {
     c->lin_v_dim = geti("linear_value_head_dim", 0);
     c->lin_conv = geti("linear_conv_kernel_dim", 4);
     c->shared_expert_inter = geti("shared_expert_intermediate_size", 0);
+    c->hc_count = geti("hc_count", 0);
+    c->hc_lowrank = geti("hc_lowrank", 0);
+    c->dn_gate_sigmoid = m["dn_gate_sigmoid"].as_bool(false);
+    if (m.find("ple_layer_ids")) {
+        for (auto& v : m["ple_layer_ids"].as_array()) c->ple_layer_ids.push_back((int)v.as_int());
+    }
+    c->ngram_size = geti("ngram_size", 0);
+    c->heads_per_ngram = geti("heads_per_ngram", 0);
+    c->ple_embed_dim = geti("ple_embed_dim", 0);
+    c->ple_conv_kernel_size = geti("ple_conv_kernel_size", 4);
+    c->ple_eos_token_id = geti("ple_eos_token_id", -1);
+    c->indexer_n_heads = geti("indexer_n_heads", 0);
+    c->indexer_kv_heads = geti("indexer_kv_heads", 0);
+    c->indexer_head_dim = geti("indexer_head_dim", 0);
+    c->indexer_compress_ratio = geti("indexer_compress_ratio", 4);
+    c->indexer_budget = geti("indexer_budget", 0);
     if (c->hybrid()) {
         bool any_dn = false;
         for (auto f : c->layer_full) any_dn = any_dn || !f;

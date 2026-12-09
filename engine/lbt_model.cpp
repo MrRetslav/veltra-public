@@ -288,6 +288,16 @@ bool load_linear(const LbtFile& f, const std::string& name, LbLinear* out, std::
     if (f.has(name + ".iq3xxs")) return load_qk(f, name, QK_IQ3XXS, ".iq3xxs", out, err);
     if (f.has(name + ".iq4xs")) return load_qk(f, name, QK_IQ4XS, ".iq4xs", out, err);
     if (f.has(name + ".gp0_lut")) return load_grid(f, name, out, err);
+    if (f.has(name)) {
+        const TensorRef& t = f.get(name);
+        if (t.dtype == DT_F16 && t.ndim == 2) {
+            out->m = (int)t.shape[0];
+            out->n = (int)t.shape[1];
+            out->f16.w = (const uint16_t*)t.data;
+            if (f.has(name + ".bias")) out->bias = f.vec_f32(name + ".bias");
+            return true;
+        }
+    }
     if (!load_path(f, name + ".prim", &out->prim, err)) {
         if (err && err->empty()) *err = "no primary path for " + name;
         return false;
@@ -557,7 +567,7 @@ static void grid_forward_multi(const LbLinear* const* ws, int nw, Isa isa, const
             build_slot(slot2[t], q2);
         }
     };
-    if (pool && pool->size() > 1 && T > 1) pool->run(T, prep_token);
+    if (pool && pool->size() > 1 && T > 1 && (size_t)T * n >= 8192) pool->run(T, prep_token);
     else for (int t = 0; t < T; t++) prep_token(t);
     PROF2_END(tp0, 0);
     PROF2_BEGIN(tp1);
@@ -681,7 +691,7 @@ static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, con
             tile_sums(slot2[t]);
         }
     };
-    if (pool && pool->size() > 1 && T > 1) pool->run(T, prep_token);
+    if (pool && pool->size() > 1 && T > 1 && (size_t)T * n >= 8192) pool->run(T, prep_token);
     else for (int t = 0; t < T; t++) prep_token(t);
     PROF2_END(tp0, 0);
     PROF2_BEGIN(tp1);
@@ -695,7 +705,75 @@ static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, con
     }
     const int nthr = pool ? pool->size() : 1;
     bool all_nib = nw > 0;
-    for (int i = 0; i < nw; i++) if (ws[i]->is_i3()) all_nib = false;
+    for (int i = 0; i < nw; i++) if (ws[i]->is_i3() || ws[i]->nib.ntile == 0) all_nib = false;
+    // Split-K parallelism for low-row-count .n4 matrices (e.g. Qwen4 hc.down [256 x 8192]: only 4 row blocks across 12+ threads).
+    // The split shape is a function of the MATRIX ONLY (fixed virtual width), never of the runtime thread count:
+    // int8 activation quantization downstream turns any FP-reduction difference into discrete jumps, so a
+    // thread-count-dependent ksplit made 8T and 12T outputs diverge (max logit diff ~4).  With a fixed width,
+    // 1T / 8T / 12T are bit-identical while 12T keeps the same parallelism as before.
+    static const bool no_splitk = lb::env_get("NOSPLITK") != nullptr;
+    constexpr int kSplitWidth = 12;
+    if (!no_splitk && nw == 1 && all_nib && pool && kSplitWidth > totrb && totrb > 0 && ntile >= 16) {
+        const int ksplit = std::min({(kSplitWidth + totrb - 1) / totrb, 4, ntile / 4});
+        if (ksplit >= 2) {
+            const int m = ws[0]->m;
+            s.split_y.resize((size_t)totrb * ksplit * E * kRowBlock);
+            auto ktask = [&](int ti) {
+                const int rb = ti / ksplit, ks = ti % ksplit;
+                const int t0 = (ks * ntile) / ksplit, t1 = ((ks + 1) * ntile) / ksplit, ntl = t1 - t0;
+                NibView sub;
+                sub.rows = std::min((int)kRowBlock, m - rb * kRowBlock);
+                sub.ntile = ntl;
+                sub.w = nv[0].w + ((size_t)rb * ntile + t0) * kNibTileBytes;
+                sub.gs = nv[0].gs ? nv[0].gs + ((size_t)rb * ntile + t0) * kRowBlock : nullptr;
+                sub.gs16 = nv[0].gs16 ? nv[0].gs16 + ((size_t)rb * ntile + t0) * kRowBlock : nullptr;
+                int32_t A_stk[2048];
+                float ss_stk[2048];
+                std::vector<int32_t> A_heap;
+                std::vector<float> ss_heap;
+                const size_t an = (size_t)E * ntl;
+                int32_t* Asub = an <= 2048 ? A_stk : (A_heap.resize(an), A_heap.data());
+                for (int e = 0; e < E; e++) std::memcpy(Asub + (size_t)e * ntl, A + (size_t)e * ntile + t0, (size_t)ntl * sizeof(int32_t));
+                float* ss_sub = nullptr;
+                if (tile_act) {
+                    ss_sub = an <= 2048 ? ss_stk : (ss_heap.resize(an), ss_heap.data());
+                    for (int e = 0; e < E; e++) std::memcpy(ss_sub + (size_t)e * ntl, &s.z[(size_t)e * ntile + t0], (size_t)ntl * sizeof(float));
+                }
+                float* partial = s.split_y.data() + (size_t)ti * E * kRowBlock;
+                nibble_gemm(isa, sub, s.q.data() + (size_t)t0 * kTileK, (size_t)n, Asub, E, partial, kRowBlock, 0, 1, ss_sub);
+            };
+            pool->run(totrb * ksplit, ktask);
+            for (int t = 0; t < T; t++) {
+                float* o = ys[0] + (size_t)t * m;
+                const float s1f = slot_scale[slot1[t]];
+                const float s2f = slot2[t] >= 0 ? slot_scale[slot2[t]] : 0.f;
+                for (int rb = 0; rb < totrb; rb++) {
+                    const int r0 = rb * kRowBlock, cnt = std::min((int)kRowBlock, m - r0);
+                    const size_t base = (size_t)rb * ksplit * E * kRowBlock;
+                    const float* p0 = s.split_y.data() + base + (size_t)slot1[t] * kRowBlock;
+                    if (slot2[t] < 0) {
+                        for (int r = 0; r < cnt; r++) {
+                            float acc = p0[r];
+                            for (int ks = 1; ks < ksplit; ks++) acc += p0[(size_t)ks * E * kRowBlock + r];
+                            o[r0 + r] = s1f * acc;
+                        }
+                    } else {
+                        const float* p2 = s.split_y.data() + base + (size_t)slot2[t] * kRowBlock;
+                        for (int r = 0; r < cnt; r++) {
+                            float a1 = p0[r], a2 = p2[r];
+                            for (int ks = 1; ks < ksplit; ks++) {
+                                const size_t ko = (size_t)ks * E * kRowBlock + r;
+                                a1 += p0[ko]; a2 += p2[ko];
+                            }
+                            o[r0 + r] = s1f * a1 + s2f * a2;
+                        }
+                    }
+                }
+            }
+            PROF2_END(tp1, 1);
+            return;
+        }
+    }
     static const int nib_static = lb::env_get("NIB_STATIC") ? std::atoi(lb::env_get("NIB_STATIC")) : 2;
     const bool use_rb_static = nib_static > 0 && pool && nthr > 1 && all_nib &&
                                (nib_static == 1 || totrb >= 4 * nthr);
@@ -1130,6 +1208,26 @@ void linear_forward(const LbLinear& w, Isa isa, const float* x, int T, float* y,
         LinJob jb;
         jb.nw = 1; jb.w[0] = &w; jb.x = x; jb.T = T; jb.y[0] = y;
         qk_forward_jobs(&jb, 1, isa, s, pool);
+        return;
+    }
+    if (w.is_f16()) {
+        const uint16_t* wp = w.f16.w;
+        const int m = w.m, n = w.n;
+        auto fn = [&](int r) {
+            const uint16_t* wr = wp + (size_t)r * n;
+            int t = 0;
+            for (; t + 4 <= T; t += 4) {
+                float s4[4];
+                dot_f16_x4(x + (size_t)t * n, (size_t)n, wr, n, s4);
+                for (int k = 0; k < 4; k++) y[(size_t)(t + k) * m + r] = s4[k];
+            }
+            for (; t < T; t++) y[(size_t)t * m + r] = dot_f16(x + (size_t)t * n, wr, n);
+        };
+        if (pool && pool->size() > 1 && m >= 16) pool->run(m, fn);
+        else for (int r = 0; r < m; r++) fn(r);
+        if (!w.bias.empty())
+            for (int t = 0; t < T; t++)
+                for (int i = 0; i < m; i++) y[(size_t)t * m + i] += w.bias[i];
         return;
     }
     ensure_isa(w, isa);

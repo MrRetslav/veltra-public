@@ -14,6 +14,9 @@ option(LB_BUILD_SERVER "Build the OpenAI-compatible HTTP server" ON)
 option(LB_BUILD_TESTS  "Build self-test executables" ON)
 option(VELTRA_EMBED_UI "Compile the web UI (chat/*.html) into the server binaries" ON)
 option(VELTRA_CUDA     "Build the CUDA backend (engine/cuda, sm_86 / RTX 3060 by default)" OFF)
+# Link-time optimisation.  Verified bit-identical (logit dump max |diff| 0.0 over 2060 tokens,
+# argmax 2060/2060) and a small decode win on the real model from cross-TU inlining.
+option(VELTRA_LTO      "Build with link-time optimisation" ON)
 
 if(MSVC)
   # static CRT (/MT) for every target, so veltra.exe needs no VC++ redistributable
@@ -24,6 +27,10 @@ endif()
 # -mavx2/-mavx512 flag is needed (one binary runs on any x86-64 and uses the best path).
 set(LB_WARN -Wall -Wextra -Wno-unused-parameter)
 set(LB_OPT  -O3 -fno-math-errno)
+if(VELTRA_LTO AND NOT MSVC)
+  # must be set before the targets are created (it initialises a target property)
+  set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE ON)
+endif()
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64")
   # dotprod + fp16 are guaranteed on every Snapdragon 8-series / modern Cortex-A7x/X cores
   list(APPEND LB_OPT -march=armv8.2-a+dotprod+fp16)
@@ -97,6 +104,9 @@ if(LB_BUILD_TESTS)
   add_executable(veltra-pctest engine/pctest.cpp)
   target_link_libraries(veltra-pctest PRIVATE littlebit_core)
   target_compile_options(veltra-pctest PRIVATE ${LB_WARN} ${LB_OPT})
+  add_executable(veltra-qwen4-parity engine/qwen4_parity.cpp)
+  target_link_libraries(veltra-qwen4-parity PRIVATE littlebit_core)
+  target_compile_options(veltra-qwen4-parity PRIVATE ${LB_WARN} ${LB_OPT})
 endif()
 
 # ---- web UI -> generated/embedded_ui.h (served by veltra-server / veltra.exe when no --web-dir is given)

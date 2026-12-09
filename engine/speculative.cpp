@@ -18,6 +18,10 @@
 
 namespace lb {
 
+// Defined in hybrid_forward.cpp: zeroes the MICRO/ATSPLIT accumulators so the
+// decode-phase profile excludes prefill.
+void micro_reset();
+
 using Clock = std::chrono::steady_clock;
 static double secs(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); }
 
@@ -144,13 +148,15 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
     // usual exact batched forward, so the output is token-identical to plain greedy decoding. MTP entry i = (hidden of position i, token i+1) at
     // RoPE position i; its K/V must exist for every position, so the prompt is run through the MTP layer too (one extra layer of prefill).
     const bool mtp_on = so.mtp && greedy && opt.sampling.top_p >= 1.f && opt.sampling.top_k <= 0 && m_.mtp_available() && (reuse == 0 || reuse_mtp_valid);
-    static const int mtp_hn = lb::env_get("MTP_H") ? std::atoi(lb::env_get("MTP_H")) : 1;        // main hidden into MTP: 0 = pre output_norm, 1 = post output_norm
-    static const int mtp_rn = lb::env_get("MTP_R") ? std::atoi(lb::env_get("MTP_R")) : 1;        // recursive (2nd draft) hidden: 0 = pre mtp.norm, 1 = post mtp.norm (measured: 1 is better, 93% vs 79% on code)
+    static const int mtp_hn_env = lb::env_get("MTP_H") ? std::atoi(lb::env_get("MTP_H")) : 1;        // main hidden into MTP: 0 = pre output_norm, 1 = post output_norm
+    static const int mtp_rn_env = lb::env_get("MTP_R") ? std::atoi(lb::env_get("MTP_R")) : 1;        // recursive (2nd draft) hidden: 0 = pre mtp.norm, 1 = post mtp.norm (measured: 1 is better, 93% vs 79% on code)
+    const int mtp_hn = cfg.has_hc() ? 0 : mtp_hn_env;
+    const int mtp_rn = cfg.has_hc() ? 0 : mtp_rn_env;
     static const int mtp_fixed = lb::env_get("MTP_FIXED") ? std::atoi(lb::env_get("MTP_FIXED")) : -1;   // experiments: force k drafts per pass (-1 = byte accountant)
     static const int mtp_vocab = lb::env_get("MTP_VOCAB") ? std::atoi(lb::env_get("MTP_VOCAB")) : 32768;   // draft head: ids [0, N) + prompt ids
     static const bool mtp_trace = lb::env_get("MTP_TRACE") != nullptr;
-    const int H = cfg.hidden_size;
-    std::vector<float> mh, mhout(H);   // pending MTP entries: hidden rows + next tokens of positions [mstart, mstart + mt.size()) (always ends at kv.len)
+    const int H = cfg.hidden_size, RH = m_.resid_dim();
+    std::vector<float> mh, mhout(RH);   // pending MTP entries: hidden rows + next tokens of positions [mstart, mstart + mt.size()) (always ends at kv.len)
     std::vector<int> mt;
     int mstart = 0;
     if (mtp_on) {
@@ -242,7 +248,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
             }
             if (mtp_on) {   // MTP K/V of positions i .. i+c-1 (next tokens prompt[i+1 .. i+c])
                 const auto t_m0 = Clock::now();
-                mh.assign(m_.resid_buf(), m_.resid_buf() + (size_t)c * H);
+                mh.assign(m_.resid_buf(), m_.resid_buf() + (size_t)c * RH);
                 m_.mtp_step(mh.data(), &prompt[i + 1], c, i, mtp_hn, false, nullptr);
                 st.mtp_s += secs(t_m0, Clock::now());
             }
@@ -254,6 +260,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
     }
     st.prompt_tokens = P;
     st.prefill_s = secs(t_pre0, Clock::now());
+    if (lb::env_get("MICRO") || lb::env_get("ATSPLIT")) micro_reset();
 
     std::vector<int> ctx = prompt;
     int last = prompt[P - 1];
@@ -819,7 +826,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
         if (mtp_on) {   // rows 0..accepted of the verify pass are real positions n..n+accepted: queue them as MTP entries (next token = emit[j])
             if (mstart + (int)mt.size() != n) fail("MTP: pending entries out of sync");
             const float* xr = m_.resid_buf();
-            mh.insert(mh.end(), xr, xr + (size_t)(accepted + 1) * H);
+            mh.insert(mh.end(), xr, xr + (size_t)(accepted + 1) * RH);
             for (int j = 0; j <= accepted; j++) mt.push_back(emit[j]);
             for (int j = 0; j < kMtpMax && Kd > j && (j == 0 || accepted >= j); j++) {
                 st.mtp_drafted[j]++;

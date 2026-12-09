@@ -9,8 +9,10 @@
 #include "binary_gemv.h"
 #include "i3_gemv.h"
 #include "lb_common.h"
+#include "lbt_model.h"
 #include "nibble_gemv.h"
 #include "ops.h"
+#include "threadpool.h"
 
 namespace lb {
 
@@ -401,6 +403,36 @@ int run_kernel_selftest(std::string& report) {
                             report += buf;
                         }
                     }
+    }
+
+    // ---- Split-K low-row-count .n4 linear_forward accuracy vs single-thread ref
+    {
+        const int m = 256, n = 8192, nt = n / kTileK, rb = m / kRowBlock;
+        std::vector<uint8_t> w((size_t)rb * nt * kNibTileBytes);
+        std::vector<float> gs((size_t)rb * nt * kRowBlock);
+        for (size_t i = 0; i < w.size(); i++) w[i] = (uint8_t)(rng() & 0xFF);
+        for (size_t i = 0; i < gs.size(); i++) gs[i] = ((int)(rng() % 200) - 100) * 0.001f;
+        LbLinear lin;
+        lin.m = m; lin.n = n;
+        lin.nib.rows = m; lin.nib.ntile = nt; lin.nib.w = w.data();
+        lin.nib.gs.assign(gs.begin(), gs.end());
+        ThreadPool pool(12);
+        LinearScratch s1, s2;
+        for (int T : {1, 4}) {
+            std::vector<float> x((size_t)T * n), y_ref((size_t)T * m), y_par((size_t)T * m);
+            for (size_t i = 0; i < x.size(); i++) x[i] = ((int)(rng() % 2001) - 1000) * 0.002f;
+            if (T == 4) x[123] = 25.0f;  // trigger two-plane crest in T=4 slot
+            linear_forward(lin, best_isa(), x.data(), T, y_ref.data(), true, s1, nullptr);
+            linear_forward(lin, best_isa(), x.data(), T, y_par.data(), true, s2, &pool);
+            double maxd = 0.0;
+            for (size_t i = 0; i < y_ref.size(); i++) maxd = std::max(maxd, (double)std::fabs(y_ref[i] - y_par[i]));
+            checks++;
+            if (!(maxd < 1e-3)) {
+                failures++;
+                std::snprintf(buf, sizeof buf, "FAIL split-K nibble T=%d maxd=%g\n", T, maxd);
+                report += buf;
+            }
+        }
     }
 
     std::snprintf(buf, sizeof buf, "kernel selftest: %d checks, %d failures; best ISA = %s\n", checks, failures, isa_name(best_isa()));

@@ -74,6 +74,7 @@
 
 #include "backend.h"
 #include "cluster.h"
+#include "cpu_topology.h"
 #include "engine.h"
 #include "http.h"
 #include <filesystem>
@@ -195,10 +196,26 @@ struct Server {
     std::atomic<uint64_t> gens_completed{0};
     std::atomic<uint64_t> gens_cancelled{0};
     std::atomic<uint64_t> tokens_out{0};
+    std::atomic<double> last_tok_s{0.0};
+    std::atomic<double> decode_s_sum{0.0};
     std::atomic<uint64_t> id_counter{0};
     std::atomic<bool> bench_running{false};  // POST /api/benchmarks/run: one at a time (409 otherwise)
     std::mutex bench_file_mu;                // serialises read-modify-write of --bench-json
 };
+
+std::atomic<bool> g_stop_server{false};
+std::atomic<sock_t> g_listen_sock{lbhttp::kBadSock};
+#if defined(_WIN32)
+static BOOL WINAPI veltra_ctrl_handler(DWORD ctrl_type) {
+    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT) {
+        g_stop_server.store(true);
+        const sock_t ls = g_listen_sock.exchange(lbhttp::kBadSock);
+        if (ls != lbhttp::kBadSock) closesocket(ls);
+        return TRUE;
+    }
+    return FALSE;
+}
+#endif
 
 void log(const std::string& msg) { std::fprintf(stderr, "[veltra-server] %s\n", msg.c_str()); }
 
@@ -693,6 +710,11 @@ void generate_and_reply(Server& srv, sock_t c, const ChatRequest& cr, const std:
     const int completion = st.generated_tokens > 0 ? st.generated_tokens : reply.tokens();
     const std::string usage = usage_json(prompt_tokens, completion);
     const std::string timings = timings_json(st, prompt_tokens, completion, srv.isa);
+    if (st.tokens_per_s > 0.0) srv.last_tok_s.store(st.tokens_per_s, std::memory_order_relaxed);
+    if (st.decode_s > 0.0) {
+        double prev = srv.decode_s_sum.load(std::memory_order_relaxed);
+        while (!srv.decode_s_sum.compare_exchange_weak(prev, prev + st.decode_s, std::memory_order_relaxed)) {}
+    }
 
     const bool ok = cr.stream
                         ? reply.finish_stream(finish, usage, timings)
@@ -2390,6 +2412,12 @@ void handle_bench_local_run(Server& srv, sock_t c, const lbhttp::Request& req) {
 }
 
 
+// Capture CPU topology once before ThreadPool pins worker 0 (which narrows the process affinity mask).
+const veltra::CpuTopology& cached_topology() {
+    static const veltra::CpuTopology t = veltra::detect_topology();
+    return t;
+}
+
 void route(Server& srv, sock_t c, const lbhttp::Request& req) {
     const std::string& m = req.method;
     const std::string& p = req.path;
@@ -2425,6 +2453,58 @@ void route(Server& srv, sock_t c, const lbhttp::Request& req) {
                       ",\"generations_completed\":" + itos(static_cast<long long>(srv.gens_completed.load())) +
                       ",\"generations_cancelled\":" + itos(static_cast<long long>(srv.gens_cancelled.load())) +
                       ",\"tokens_generated\":" + itos(static_cast<long long>(srv.tokens_out.load())) +
+                      ",\"max_context\":" + itos(mctx) + "}");
+        return;
+    }
+    if (p == "/v1/veltra/info") {
+        if (m != "GET") {
+            send_json(c, 405, error_json({405, "invalid_request_error", "use GET", ""}), "Allow: GET, OPTIONS\r\n");
+            return;
+        }
+        std::string mid, isa, mpath, arch = "Qwen4-35B-A3B", quant = "q4_35b_qk";
+        int mctx = 0;
+        bool loaded = false;
+        {
+            std::lock_guard<std::mutex> lk(srv.info_mu);
+            mid = srv.model_id; isa = srv.isa; mpath = srv.model_path; mctx = srv.max_ctx;
+            loaded = srv.engine != nullptr;
+            if (srv.engine) {
+                const std::string& ea = srv.engine->config().arch;
+                arch = (ea == "qwen4") ? "Qwen4-35B-A3B" : (ea.empty() ? "Qwen4-35B-A3B" : ea);
+            }
+        }
+        if (isa.empty()) isa = lb::isa_name(lb::best_isa());
+        if (!mpath.empty()) quant = model_id_from_path(mpath);
+        const char* apex_mode = srv.opt.apex_turbo ? "apex-turbo"
+                              : (srv.opt.apex == lb::ApexMode::Exact ? "apex-exact"
+                              : (srv.opt.apex == lb::ApexMode::Fast ? "apex" : "off"));
+        const veltra::CpuTopology& topo = cached_topology();
+        const int active_p = srv.opt.threads > 0 ? srv.opt.threads : (topo.p_cores > 0 ? topo.p_cores : (topo.physical > 0 ? topo.physical : 1));
+        const bool dn_f16 = !lb::env_get("DN_F16") || std::atoi(lb::env_get("DN_F16")) != 0;
+        const double dsum = srv.decode_s_sum.load(std::memory_order_relaxed);
+        const uint64_t tout = srv.tokens_out.load(std::memory_order_relaxed);
+        const double avg_tok_s = dsum > 0.0 ? static_cast<double>(tout) / dsum : 0.0;
+#ifdef VELTRA_VERSION
+        const char* ver = VELTRA_VERSION;
+#else
+        const char* ver = "0.3.0-qwen4";
+#endif
+        send_json(c, 200,
+                  "{\"engine_version\":" + q(ver) +
+                      ",\"model_arch\":" + q(arch) +
+                      ",\"quant\":" + q(quant) +
+                      ",\"apex_mode\":" + q(apex_mode) +
+                      ",\"mtp_enabled\":" + (srv.opt.mtp ? "true" : "false") +
+                      ",\"mtp_k\":" + itos(srv.opt.mtp_k > 0 ? srv.opt.mtp_k : 6) +
+                      ",\"dn_f16\":" + (dn_f16 ? "true" : "false") +
+                      ",\"cpu_isa\":" + q(isa) +
+                      ",\"active_p_cores\":" + itos(active_p) +
+                      ",\"total_p_cores\":" + itos(topo.p_cores) +
+                      ",\"hybrid_cpu\":" + (topo.hybrid ? "true" : "false") +
+                      ",\"live_tok_s\":" + num(srv.last_tok_s.load(std::memory_order_relaxed)) +
+                      ",\"avg_tok_s\":" + num(avg_tok_s) +
+                      ",\"model_loaded\":" + (loaded ? "true" : "false") +
+                      ",\"model\":" + q(mid) +
                       ",\"max_context\":" + itos(mctx) + "}");
         return;
     }
@@ -2907,13 +2987,10 @@ ArgResult parse_args(int argc, char** argv, Options& o, std::string& err) {
             if (!v) return ArgResult::Error;
             (a == "--bench-json" ? o.bench_json : o.web_dir) = v;
         } else if (a == "--ui") {
-            const char* v = next();
-            if (!v) return ArgResult::Error;
-            if (std::string(v) != "hub" && std::string(v) != "desktop") {
-                err = "--ui must be hub or desktop";
-                return ArgResult::Error;
+            if (i + 1 < argc && (std::string(argv[i + 1]) == "hub" || std::string(argv[i + 1]) == "desktop")) {
+                o.ui_desktop = std::string(argv[++i]) == "desktop";
             }
-            o.ui_desktop = std::string(v) == "desktop";
+            o.open_browser = true;
         } else if (a == "--relay") {
             o.relay = true;
         } else if (a == "--relay-only") {
@@ -2965,6 +3042,7 @@ void veltra_set_listen_callback(void (*cb)(int port, void* user), void* user) {
 }
 
 int veltra_server_main(int argc, char** argv) {
+    (void)cached_topology();
     Options opt;
     std::string err;
     switch (parse_args(argc, argv, opt, err)) {
@@ -3108,12 +3186,16 @@ int veltra_server_main(int argc, char** argv) {
     g_server = srv.get();
     start_idle_unloader(*srv);
 
+#if defined(_WIN32)
+    SetConsoleCtrlHandler(veltra_ctrl_handler, TRUE);
+#endif
     int bound = 0;
     const sock_t listener = lbhttp::listen_tcp(opt.host, opt.port, &bound, &err);
     if (listener == lbhttp::kBadSock) {
         std::fprintf(stderr, "veltra-server: %s\n", err.c_str());
         return 1;
     }
+    g_listen_sock.store(listener);
     g_require_token = opt.require_token;
     {
         Server* host_srv = srv.get();   // lives for the whole process
@@ -3144,8 +3226,12 @@ int veltra_server_main(int argc, char** argv) {
     }
 
     Server* s = srv.get();  // lives for the whole process
-    for (;;) {
+    while (!g_stop_server.load()) {
         const sock_t c = lbhttp::accept_client(listener);
+        if (g_stop_server.load()) {
+            if (c != lbhttp::kBadSock) lbhttp::graceful_close(c, false);
+            break;
+        }
         if (c == lbhttp::kBadSock) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
@@ -3174,6 +3260,18 @@ int veltra_server_main(int argc, char** argv) {
             lbhttp::graceful_close(c, false);
         }
     }
+    log("shutting down cleanly");
+    g_server.store(nullptr);
+    unload_model(*s);
+    const sock_t ls = g_listen_sock.exchange(lbhttp::kBadSock);
+    if (ls != lbhttp::kBadSock) {
+#if defined(_WIN32)
+        closesocket(ls);
+#else
+        close(ls);
+#endif
+    }
+    return 0;
 }
 
 #if !defined(VELTRA_DESKTOP)

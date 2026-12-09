@@ -33,6 +33,18 @@ struct ModelConfig {
     bool attn_output_gate = false;       // q_proj has 2x rows: [q | gate] per head, attention output * sigmoid(gate)
     int lin_k_heads = 0, lin_v_heads = 0, lin_k_dim = 0, lin_v_dim = 0, lin_conv = 4;   // DeltaNet geometry
     int shared_expert_inter = 0;         // > 0: every MoE layer adds sigmoid(x . sh_gate) * shared_expert(x)
+    // Qwen4-35B-A3B extensions (docs/qwen4_35b_contract.md; all default 0/false so older models are untouched)
+    int hc_count = 0, hc_lowrank = 0;    // 4-stream Gated Residual (hyper-connections)
+    bool dn_gate_sigmoid = false;        // DeltaNet RMSNormGated uses sigmoid(z) instead of silu(z)
+    std::vector<int> ple_layer_ids;      // 1-indexed layers carrying PLE N-gram embedding (e.g. [2] -> blk.1)
+    int ngram_size = 0, heads_per_ngram = 0, ple_embed_dim = 0, ple_conv_kernel_size = 4, ple_eos_token_id = -1;
+    int indexer_n_heads = 0, indexer_kv_heads = 0, indexer_head_dim = 0, indexer_compress_ratio = 4, indexer_budget = 0;
+    bool has_hc() const { return hc_count > 0; }
+    bool has_qsa() const { return indexer_budget > 0 && indexer_n_heads > 0; }
+    bool has_ple_at(int layer_idx) const {
+        for (int id : ple_layer_ids) if (id == layer_idx + 1) return true;
+        return false;
+    }
     bool hybrid() const { return !layer_full.empty(); }
     int num_full_layers() const { if (layer_full.empty()) return num_layers; int n = 0; for (auto f : layer_full) n += f; return n; }
 };

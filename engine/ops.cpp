@@ -35,7 +35,26 @@ bool cpu_has_f16c_fma() {
 bool cpu_has_f16c_fma() { return false; }
 #endif
 
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx2,fma")))
+static void rmsnorm_avx2(const float* x, const float* w, int n, float eps, float* out) {
+    float ss = 0.f;
+    for (int i = 0; i < n; i++) ss += x[i] * x[i];
+    const float inv = 1.0f / std::sqrt(ss / (float)n + eps);
+    const __m256 vi = _mm256_set1_ps(inv);
+    int j = 0;
+    for (; j + 8 <= n; j += 8) {
+        const __m256 xv = _mm256_loadu_ps(x + j), wv = _mm256_loadu_ps(w + j);
+        _mm256_storeu_ps(out + j, _mm256_mul_ps(_mm256_mul_ps(xv, vi), wv));
+    }
+    for (; j < n; j++) out[j] = x[j] * inv * w[j];
+}
+#endif
+
 void rmsnorm(const float* x, const float* w, int n, float eps, float* out) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (cpu_has_f16c_fma()) { rmsnorm_avx2(x, w, n, eps, out); return; }
+#endif
     float ss = 0.f;
     for (int i = 0; i < n; i++) ss += x[i] * x[i];
     const float inv = 1.0f / std::sqrt(ss / (float)n + eps);
@@ -170,7 +189,61 @@ void silu_mul(const float* gate, const float* up, int n, float* out) {
     }
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx2")))
+static void softmax_inplace_avx2(float* x, int n) {
+    __m256 mv = _mm256_set1_ps(-INFINITY);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) mv = _mm256_max_ps(mv, _mm256_loadu_ps(x + i));
+    alignas(32) float t[8];
+    _mm256_store_ps(t, mv);
+    float m = t[0];
+    for (int k = 1; k < 8; k++) m = std::max(m, t[k]);
+    for (; i < n; i++) m = std::max(m, x[i]);
+    float s = 0.f;
+    for (int k = 0; k < n; k++) { x[k] = std::exp(x[k] - m); s += x[k]; }
+    const float inv = 1.f / s;
+    const __m256 vi = _mm256_set1_ps(inv);
+    int j = 0;
+    for (; j + 8 <= n; j += 8) _mm256_storeu_ps(x + j, _mm256_mul_ps(_mm256_loadu_ps(x + j), vi));
+    for (; j < n; j++) x[j] *= inv;
+}
+#endif
+
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx2,fma")))
+static void softmax_inplace_avx2_fast(float* x, int n) {
+    __m256 mv = _mm256_set1_ps(-INFINITY);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) mv = _mm256_max_ps(mv, _mm256_loadu_ps(x + i));
+    alignas(32) float t[8];
+    _mm256_store_ps(t, mv);
+    float m = t[0];
+    for (int k = 1; k < 8; k++) m = std::max(m, t[k]);
+    for (; i < n; i++) m = std::max(m, x[i]);
+    const __m256 vm = _mm256_set1_ps(m);
+    i = 0;
+    for (; i + 8 <= n; i += 8) _mm256_storeu_ps(x + i, exp256(_mm256_sub_ps(_mm256_loadu_ps(x + i), vm)));
+    for (; i < n; i++) x[i] = std::exp(x[i] - m);
+    float s = 0.f;
+    for (int k = 0; k < n; k++) s += x[k];
+    const float inv = 1.f / s;
+    const __m256 vi = _mm256_set1_ps(inv);
+    int j = 0;
+    for (; j + 8 <= n; j += 8) _mm256_storeu_ps(x + j, _mm256_mul_ps(_mm256_loadu_ps(x + j), vi));
+    for (; j < n; j++) x[j] *= inv;
+}
+#endif
+
 void softmax_inplace(float* x, int n) {
+#if defined(__x86_64__) || defined(_M_X64)
+    static const bool fast = env_get("FASTEXP") && std::atoi(env_get("FASTEXP")) != 0;
+    if (cpu_has_f16c_fma()) {
+        if (fast) softmax_inplace_avx2_fast(x, n);
+        else softmax_inplace_avx2(x, n);
+        return;
+    }
+#endif
     float m = x[0];
     for (int i = 1; i < n; i++) m = std::max(m, x[i]);
     float s = 0.f;
@@ -554,6 +627,44 @@ void axpy_i8_blocks(float* y, float w, const int8_t* q, const float* sc, int blo
     }
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+template <int G>
+__attribute__((target("avx2,fma")))
+static void axpy_i8_blocks_multi_t(float* ybase, int hd, const float* w,
+                                   const int8_t* q, const float* sc, int block, int n) {
+    for (int b = 0; b * block < n; b++) {
+        __m256 ws[G];
+#pragma GCC unroll 16
+        for (int h = 0; h < G; h++) ws[h] = _mm256_set1_ps(w[h] * sc[b]);
+        for (int i = b * block; i < (b + 1) * block; i += 8) {
+            const __m256 qf = _mm256_cvtepi32_ps(
+                _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)(q + i))));
+#pragma GCC unroll 16
+            for (int h = 0; h < G; h++) {
+                float* y = ybase + (size_t)h * hd + i;
+                _mm256_storeu_ps(y, _mm256_fmadd_ps(qf, ws[h], _mm256_loadu_ps(y)));
+            }
+        }
+    }
+}
+#endif
+
+void axpy_i8_blocks_multi(float* ybase, int hd, const float* w, const int8_t* q,
+                          const float* sc, int block, int n, int G) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if ((block % 8) == 0 && (n % block) == 0 && cpu_has_f16c_fma()) {
+        switch (G) {
+            case 2:  axpy_i8_blocks_multi_t<2>(ybase, hd, w, q, sc, block, n); return;
+            case 4:  axpy_i8_blocks_multi_t<4>(ybase, hd, w, q, sc, block, n); return;
+            case 8:  axpy_i8_blocks_multi_t<8>(ybase, hd, w, q, sc, block, n); return;
+            case 16: axpy_i8_blocks_multi_t<16>(ybase, hd, w, q, sc, block, n); return;
+            default: break;
+        }
+    }
+#endif
+    for (int h = 0; h < G; h++) axpy_i8_blocks(ybase + (size_t)h * hd, w[h], q, sc, block, n);
+}
+
 float dot_f32_i8_blocks(const float* x, const int8_t* q, const float* sc, int block, int n) {
 #if defined(__x86_64__) || defined(_M_X64)
     if ((block % 16) == 0 && (n % block) == 0 && cpu_has_f16c_fma()) return dot_f32_i8_blocks_avx2(x, q, sc, block, n);
@@ -561,6 +672,72 @@ float dot_f32_i8_blocks(const float* x, const int8_t* q, const float* sc, int bl
     float s = 0.f;
     for (int b = 0; b < n / block; b++) s += dot_f32_i8(x + b * block, q + b * block, block) * sc[b];
     return s;
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+// Dot GH query heads against one already-dequantised K row.  The accumulation
+// and horizontal reduction mirror dot_f32_i8_blocks_avx2 exactly.
+template <int GH>
+__attribute__((target("avx2,fma")))
+static void dot_kf_group_avx2(const float* xbase, int xstride, const float* kf,
+                              int n, float* out) {
+    __m256 a0[GH], a1[GH];
+#pragma GCC unroll 4
+    for (int h = 0; h < GH; h++) { a0[h] = _mm256_setzero_ps(); a1[h] = _mm256_setzero_ps(); }
+    for (int i = 0; i < n; i += 16) {
+        const __m256 k0 = _mm256_loadu_ps(kf + i);
+        const __m256 k1 = _mm256_loadu_ps(kf + i + 8);
+#pragma GCC unroll 4
+        for (int h = 0; h < GH; h++) {
+            const float* x = xbase + (size_t)h * xstride + i;
+            a0[h] = _mm256_fmadd_ps(_mm256_loadu_ps(x), k0, a0[h]);
+            a1[h] = _mm256_fmadd_ps(_mm256_loadu_ps(x + 8), k1, a1[h]);
+        }
+    }
+    alignas(32) float t[8];
+#pragma GCC unroll 4
+    for (int h = 0; h < GH; h++) {
+        _mm256_store_ps(t, _mm256_add_ps(a0[h], a1[h]));
+        out[h] = ((t[0] + t[4]) + (t[1] + t[5])) + ((t[2] + t[6]) + (t[3] + t[7]));
+    }
+}
+#endif
+
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx2,fma")))
+static void dot_f32_i8_blocks_multi_avx2(const float* xbase, int xstride, const int8_t* q,
+                                         const float* sc, int block, int n, int G, float* out) {
+    alignas(32) float kf[1024];
+    int b = 0, j = 0;
+    for (int i = 0; i < n; i += 16) {
+        if (j == block) { j = 0; b++; }
+        j += 16;
+        const __m256 s = _mm256_set1_ps(sc[b]);
+        const __m256 q0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(
+            _mm_loadl_epi64((const __m128i*)(q + i))));
+        const __m256 q1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(
+            _mm_loadl_epi64((const __m128i*)(q + i + 8))));
+        _mm256_storeu_ps(kf + i, _mm256_mul_ps(q0, s));
+        _mm256_storeu_ps(kf + i + 8, _mm256_mul_ps(q1, s));
+    }
+    int h = 0;
+    for (; h + 4 <= G; h += 4)
+        dot_kf_group_avx2<4>(xbase + (size_t)h * xstride, xstride, kf, n, out + h);
+    for (; h < G; h++)
+        dot_kf_group_avx2<1>(xbase + (size_t)h * xstride, xstride, kf, n, out + h);
+}
+#endif
+
+void dot_f32_i8_blocks_multi(const float* xbase, int xstride, const int8_t* q,
+                             const float* sc, int block, int n, int G, float* out) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if ((block % 16) == 0 && (n % block) == 0 && n <= 1024 && cpu_has_f16c_fma()) {
+        dot_f32_i8_blocks_multi_avx2(xbase, xstride, q, sc, block, n, G, out);
+        return;
+    }
+#endif
+    for (int h = 0; h < G; h++)
+        out[h] = dot_f32_i8_blocks(xbase + (size_t)h * xstride, q, sc, block, n);
 }
 
 float dot_f32_i8(const float* x, const int8_t* q, int n) {

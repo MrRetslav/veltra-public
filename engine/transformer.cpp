@@ -120,8 +120,10 @@ Transformer::Transformer(const LbtFile& f, const ModelConfig& cfg, int max_ctx, 
     for (int i = 0; i < L; i++) {
         std::string b = "blk." + std::to_string(i) + ".";
         LayerWeights& w = layers_[i];
-        w.attn_norm = f.vec_f32(b + "attn_norm");
-        w.ffn_norm = f.vec_f32(b + "ffn_norm");
+        if (!cfg.has_hc()) {
+            w.attn_norm = f.vec_f32(b + "attn_norm");
+            w.ffn_norm = f.vec_f32(b + "ffn_norm");
+        }
         if (hybrid_) load_hybrid_layer(i, w);   // full-attention layers (gated q) or Gated DeltaNet layers + shared expert (engine/hybrid_forward.cpp)
         else {
         if (cfg.qk_norm) { w.q_norm = f.vec_f32(b + "q_norm"); w.k_norm = f.vec_f32(b + "k_norm"); }
@@ -154,10 +156,20 @@ Transformer::Transformer(const LbtFile& f, const ModelConfig& cfg, int max_ctx, 
             if (ly >= 0 && ly <= L && ex >= 0 && ex < ds.exE) ds.exb[(size_t)ly * ds.exE + ex] += kv.second.nbytes;
         }
     }
-    if (hybrid_ && f.has("mtp.norm") && f.has("mtp.blk.0.moe_gate") && !lb::env_get("MTP_OFF")) load_mtp();   // optional MTP block: one extra layer + KV layer (plain decoding never touches it)
+    if (hybrid_ && (f.has("mtp.norm") || f.has("mtp.hc_mixer.norm")) && f.has("mtp.blk.0.moe_gate") && !lb::env_get("MTP_OFF")) load_mtp();   // optional MTP block: one extra layer + KV layer (plain decoding never touches it)
     all_moe_ = true;
     for (const auto& lw : layers_) all_moe_ = all_moe_ && lw.moe;
-    out_norm_ = f.vec_f32("output_norm");
+    if (cfg.has_hc()) {
+        auto ld_hc = [&](const std::string& pfx, LayerWeights::HcWeights* hc) {
+            std::string e;
+            hc->norm = f.vec_f32(pfx + "norm");
+            if (!load_linear(f, pfx + "down", &hc->down, &e)) fail("cannot load " + pfx + "down: " + e);
+            if (!load_linear(f, pfx + "up", &hc->up, &e)) fail("cannot load " + pfx + "up: " + e);
+        };
+        ld_hc("hc_mixer.", &hc_mixer_);
+    } else {
+        out_norm_ = f.vec_f32("output_norm");
+    }
     tok_emb_ = &f.get("tok_embeddings");
     tok_scale_ = f.find("tok_embeddings.scale");
     if (f.has("output")) { out_w_ = &f.get("output"); out_scale_ = f.find("output.scale"); }
@@ -189,7 +201,16 @@ Transformer::Transformer(const LbtFile& f, const ModelConfig& cfg, int max_ctx, 
         }
     // int8 KV: one scale per 16 dims (a per-head scale lets massive-activation sink tokens swamp the other dims: INT3 parity 0.994 -> 0.9998)
     kv_.nb = lb::env_get("KV_BLOCKS") ? std::atoi(lb::env_get("KV_BLOCKS")) : (hd % 16 == 0 ? hd / 16 : 1);
-    kv_.init(kvmode, cfg.num_full_layers() + (mtp_l_ >= 0 ? 1 : 0), cfg.num_kv_heads, hd, max_ctx);   // hybrid models: KV only for the full-attention layers (+ the MTP layer)
+    const int n_kv_l = cfg.num_full_layers() + (mtp_l_ >= 0 ? 1 : 0);
+    kv_.init(kvmode, n_kv_l, cfg.num_kv_heads, hd, max_ctx);   // hybrid models: KV only for the full-attention layers (+ the MTP layer)
+    if (cfg.has_qsa()) {
+        qsa_kv_.resize(n_kv_l);
+        const int R = std::max(1, cfg.indexer_compress_ratio), ihd = cfg.indexer_head_dim;
+        for (int kl = 0; kl < n_kv_l; kl++) {
+            qsa_kv_[kl].raw_k.assign((size_t)max_ctx * ihd, 0.f);
+            qsa_kv_[kl].comp_k.assign((size_t)(max_ctx / R + 1) * ihd, 0.f);
+        }
+    }
 }
 
 void Transformer::linear(const LbLinear& w, const float* in, int T, float* out, bool use_res) {
@@ -1226,9 +1247,20 @@ void Transformer::enable_screen_head(int bits) {
         if (const char* e = lb::env_get("SCREEN2_BIAS")) bias_fix = e[0] != '0';
         std::vector<uint8_t> isout(H, 0);
         {
+            std::vector<float> norm_score(H, 1.f);
+            if (!out_norm_.empty()) {
+                for (int i = 0; i < H; i++) norm_score[i] = std::fabs(out_norm_[i]);
+            } else if (!hc_mixer_.norm.empty()) {
+                const int C = cfg_.hc_count;
+                for (int i = 0; i < H; i++) {
+                    float s = 0.f;
+                    for (int c = 0; c < C; c++) s += std::fabs(hc_mixer_.norm[(size_t)c * H + i]);
+                    norm_score[i] = s / (float)C;
+                }
+            }
             std::vector<int> ord(H);
             for (int i = 0; i < H; i++) ord[i] = i;
-            std::stable_sort(ord.begin(), ord.end(), [&](int x, int y) { return std::fabs(out_norm_[x]) > std::fabs(out_norm_[y]); });
+            std::stable_sort(ord.begin(), ord.end(), [&](int x, int y) { return norm_score[x] > norm_score[y]; });
             h2_ch_.assign(ord.begin(), ord.begin() + K);
             std::sort(h2_ch_.begin(), h2_ch_.end());
             for (int c : h2_ch_) isout[c] = 1;
@@ -2136,7 +2168,17 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
     if (start + T > kv_.max_seq) fail("context length exceeded (" + std::to_string(start + T) + " > " + std::to_string(kv_.max_seq) + ")");
     pool_.set_wide(T >= 16);   // exp_42: LB_PREFILL_THREADS (prefill-sized forwards only)
     if (hybrid_) hyb_begin(start, T, o);   // DeltaNet state: commit / roll back the pending chain so that it sits at `start`
-    x_.resize((size_t)T * H); h_.resize((size_t)T * H);
+    const bool use_hc = cfg_.has_hc();
+    const int C = use_hc ? cfg_.hc_count : 1, CH = C * H;
+    // Diagnostic (VELTRA_LDUMP=path): dump the last token's full residual stream
+    // (RH for HC models) after every layer, so thread-count differences can be
+    // localised to the first divergent layer.  Measurement only.
+    static const char* ldup_path = lb::env_get("LDUMP");
+    static std::vector<float> ldup;
+    if (ldup_path) ldup.clear();
+    if (use_hc) { hyper_x_.resize((size_t)T * CH); hc_inj_.resize((size_t)T * C); }
+    else x_.resize((size_t)T * H);
+    h_.resize((size_t)T * H);
     q_.resize((size_t)T * qd); k_.resize((size_t)T * kvd); v_.resize((size_t)T * kvd);
     att_.resize((size_t)T * qd); o_.resize((size_t)T * H);
     const int Id = cfg_.intermediate_size;
@@ -2150,7 +2192,7 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
     for (int t = 0; t < T; t++) {
         int id = tokens[t];
         if (id < 0 || id >= cfg_.vocab_size) fail("token id out of range");
-        float* dst = &x_[(size_t)t * H];
+        float* dst = use_hc ? &hyper_x_[(size_t)t * CH] : &x_[(size_t)t * H];
         if (tok_emb_->dtype == DT_I8) {
             const int8_t* r = (const int8_t*)tok_emb_->data + (size_t)id * H;
             float s = 1.f;
@@ -2160,6 +2202,9 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
             const uint16_t* r = (const uint16_t*)tok_emb_->data + (size_t)id * H;
             for (int i = 0; i < H; i++) dst[i] = f16_to_f32(r[i]);
         }
+        if (use_hc) {
+            for (int s = 1; s < C; s++) std::memcpy(dst + (size_t)s * H, dst, (size_t)H * 4);
+        }
     }
 
     const bool i8 = kv_.mode == KvMode::Int8;
@@ -2167,11 +2212,20 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
         if (o.draft && o.skip_layers && draft_skip_[l]) continue;
         dg_switch(DG_OVERIG);
         LayerWeights& w = layers_[l];
+        if (use_hc && w.ple.valid) hyb_ple(l, tokens, T, use_res);
         { PfScope pf(PF_NORM); ProfScope ps(6); DgScope dgsc(DG_NORM);
-          if (T == 1) rmsnorm(x_.data(), w.attn_norm.data(), H, cfg_.rms_norm_eps, h_.data());
-          else pool_.run(T, [&](int t) { rmsnorm(&x_[(size_t)t * H], w.attn_norm.data(), H, cfg_.rms_norm_eps, &h_[(size_t)t * H]); }); }
+          if (use_hc) {
+              hyb_hc_pre(w.attn_hc, hyper_x_.data(), T, use_res, h_.data(), hc_inj_.data());
+          } else {
+              if (T == 1) rmsnorm(x_.data(), w.attn_norm.data(), H, cfg_.rms_norm_eps, h_.data());
+              else pool_.run(T, [&](int t) { rmsnorm(&x_[(size_t)t * H], w.attn_norm.data(), H, cfg_.rms_norm_eps, &h_[(size_t)t * H]); });
+          } }
         if (g_hess_dir && !o.draft) hess_dump(l, 'h', h_.data(), (size_t)T * H);
-        if (hybrid_) { ProfScope ps(1); hyb_mixer(l, T, start, use_res); } else {
+        if (hybrid_) {
+            ProfScope ps(1);
+            hyb_mixer(l, T, start, use_res);
+            if (use_hc) { DgScope dgr(DG_RESID); hyb_hc_inject(hyper_x_.data(), o_.data(), hc_inj_.data(), T); }
+        } else {
         { ProfScope ps(0);
         { const LbLinear* ws[3] = {&w.q, &w.k, &w.v};
           float* ys[3] = {q_.data(), k_.data(), v_.data()};
@@ -2211,11 +2265,15 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
         { ProfScope ps(2); linear(w.o, att_.data(), T, o_.data(), use_res); }
         { ProfScope ps(7); for (size_t i = 0; i < (size_t)T * H; i++) x_[i] += o_[i]; }
         }
-        if (g_dump_prefix) if (FILE* f = dump_file(1)) std::fwrite(x_.data(), 4, (size_t)T * H, f);
+        if (g_dump_prefix && !use_hc) if (FILE* f = dump_file(1)) std::fwrite(x_.data(), 4, (size_t)T * H, f);
 
         { PfScope pf(PF_NORM); ProfScope ps(6); DgScope dgsc(DG_NORM);
-          if (T == 1) rmsnorm(x_.data(), w.ffn_norm.data(), H, cfg_.rms_norm_eps, h_.data());
-          else pool_.run(T, [&](int t) { rmsnorm(&x_[(size_t)t * H], w.ffn_norm.data(), H, cfg_.rms_norm_eps, &h_[(size_t)t * H]); }); }
+          if (use_hc) {
+              hyb_hc_pre(w.mlp_hc, hyper_x_.data(), T, use_res, h_.data(), hc_inj_.data());
+          } else {
+              if (T == 1) rmsnorm(x_.data(), w.ffn_norm.data(), H, cfg_.rms_norm_eps, h_.data());
+              else pool_.run(T, [&](int t) { rmsnorm(&x_[(size_t)t * H], w.ffn_norm.data(), H, cfg_.rms_norm_eps, &h_[(size_t)t * H]); });
+          } }
         if (w.moe) {
             ProfScope ps(3);
             moe_layer_ = l;
@@ -2229,15 +2287,28 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
             { ProfScope ps(7); silu_mul(g_.data(), u_.data(), T * cfg_.intermediate_size, tmp_.data()); }
             { ProfScope ps(4); linear(w.down, tmp_.data(), T, o_.data(), use_res); }
         }
-        { PfScope pf(PF_RESID); DgScope dgsc(DG_RESID); for (size_t i = 0; i < (size_t)T * H; i++) x_[i] += o_[i]; }
-        if (g_dump_prefix) if (FILE* f = dump_file(0)) std::fwrite(x_.data(), 4, (size_t)T * H, f);
-        if (!probe_layers.empty()) probe_capture(l, T);
-        if (!aux_layers.empty()) {
+        { PfScope pf(PF_RESID); DgScope dgsc(DG_RESID);
+          if (use_hc) hyb_hc_inject(hyper_x_.data(), o_.data(), hc_inj_.data(), T);
+          else for (size_t i = 0; i < (size_t)T * H; i++) x_[i] += o_[i]; }
+        if (g_dump_prefix && !use_hc) if (FILE* f = dump_file(0)) std::fwrite(x_.data(), 4, (size_t)T * H, f);
+        if (ldup_path) {
+            const int RD = use_hc ? CH : H;
+            const float* rp = use_hc ? &hyper_x_[(size_t)(T - 1) * CH] : &x_[(size_t)(T - 1) * H];
+            ldup.insert(ldup.end(), rp, rp + RD);
+        }
+        if (!probe_layers.empty() && !use_hc) probe_capture(l, T);
+        if (!aux_layers.empty() && !use_hc) {
             const size_t na = aux_layers.size();
             aux_rows.resize((size_t)T * na * H);
             for (size_t a = 0; a < na; a++)
                 if (aux_layers[a] == l + 1)
                     for (int t = 0; t < T; t++) std::memcpy(&aux_rows[((size_t)t * na + a) * H], &x_[(size_t)t * H], (size_t)H * 4);
+        }
+    }
+    if (ldup_path) {
+        if (FILE* f = std::fopen(ldup_path, "wb")) {
+            std::fwrite(ldup.data(), 4, ldup.size(), f);
+            std::fclose(f);
         }
     }
     if (g_dump_prefix) for (FILE* f : g_dump_f) if (f) std::fflush(f);
@@ -2246,8 +2317,12 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
     const int Tl = T - o.logits_from;
     if (Tl > 0 && logits) {
         DgScope dg_head(DG_HEAD);
-        for (int t = 0; t < Tl; t++)
-            rmsnorm(&x_[(size_t)(o.logits_from + t) * H], out_norm_.data(), H, cfg_.rms_norm_eps, &h_[(size_t)t * H]);
+        if (use_hc) {
+            hyb_hc_pre(hc_mixer_, &hyper_x_[(size_t)o.logits_from * CH], Tl, use_res, h_.data(), nullptr);
+        } else {
+            for (int t = 0; t < Tl; t++)
+                rmsnorm(&x_[(size_t)(o.logits_from + t) * H], out_norm_.data(), H, cfg_.rms_norm_eps, &h_[(size_t)t * H]);
+        }
         lm_head_draft_ = o.draft && !draft_vocab_.empty() && out_w_->dtype != DT_I8;
         lm_head_exact_ = o.greedy && !o.draft && head_vocab_.empty();
         lm_head_screen_ok_ = o.screen_ok;
@@ -2329,14 +2404,39 @@ void Transformer::load_mtp() {
     const std::string b = "mtp.blk.0.";
     try {
         LayerWeights w;
-        w.attn_norm = f_.vec_f32(b + "attn_norm");
-        w.ffn_norm = f_.vec_f32(b + "ffn_norm");
+        if (!c.has_hc()) {
+            w.attn_norm = f_.vec_f32(b + "attn_norm");
+            w.ffn_norm = f_.vec_f32(b + "ffn_norm");
+        } else {
+            auto ld_hc = [&](const std::string& pfx, bool need_inj, LayerWeights::HcWeights* hc) {
+                hc->norm = f_.vec_f32(pfx + "norm");
+                must_load(f_, pfx + "down", &hc->down);
+                must_load(f_, pfx + "up", &hc->up);
+                if ((int)hc->norm.size() != c.hc_count * H || hc->down.m != c.hc_lowrank || hc->up.m != c.hc_count * H)
+                    fail("MTP HC shape mismatch: " + pfx);
+                if (need_inj) {
+                    const TensorRef& inj = f_.get(pfx + "inject");
+                    if (inj.dtype != DT_F16 || inj.numel() != (uint64_t)c.hc_count * c.hc_count * H)
+                        fail("MTP HC inject mismatch");
+                    hc->inject = (const uint16_t*)inj.data;
+                }
+            };
+            ld_hc(b + "attn_hc.", true, &w.attn_hc);
+            ld_hc(b + "mlp_hc.", true, &w.mlp_hc);
+            ld_hc("mtp.hc_mixer.", false, &mtp_hc_mixer_);
+        }
         w.full = true;
         w.kvl = c.num_full_layers();
         if (c.qk_norm) { w.q_norm = f_.vec_f32(b + "q_norm"); w.k_norm = f_.vec_f32(b + "k_norm"); }
         must_load(f_, b + "q", &w.q); must_load(f_, b + "k", &w.k); must_load(f_, b + "v", &w.v); must_load(f_, b + "o", &w.o);
         const int qrows = c.num_heads * c.head_dim * (c.attn_output_gate ? 2 : 1);
         if (w.q.m != qrows || w.k.m != c.num_kv_heads * c.head_dim || w.o.n != c.num_heads * c.head_dim) fail("MTP attention shape mismatch");
+        if (c.has_qsa()) {
+            w.qsa.valid = true;
+            must_load(f_, b + "idx.qk", &w.qsa.qk);
+            w.qsa.q_norm = f_.vec_f32(b + "idx.q_norm");
+            w.qsa.k_norm = f_.vec_f32(b + "idx.k_norm");
+        }
         const TensorRef& r = f_.get(b + "moe_gate");
         if (c.num_experts <= 0 || r.dtype != DT_F16 || r.numel() != (uint64_t)c.num_experts * H) fail("bad MTP router");
         w.moe = true;
@@ -2353,13 +2453,25 @@ void Transformer::load_mtp() {
             w.sh_router = (const uint16_t*)sr.data;
             w.shared = true;
         }
-        LbLinear fc;
-        must_load(f_, "mtp.fc", &fc);
-        if (fc.m != H || fc.n != 2 * H) fail("MTP fc shape mismatch");
-        std::vector<float> pe = f_.vec_f32("mtp.pre_fc_norm_embedding"), ph = f_.vec_f32("mtp.pre_fc_norm_hidden"), nm = f_.vec_f32("mtp.norm");
-        if ((int)pe.size() != H || (int)ph.size() != H || (int)nm.size() != H || (int)w.attn_norm.size() != H || (int)w.ffn_norm.size() != H) fail("MTP norm shape mismatch");
-        mtp_fc_ = std::move(fc);
-        mtp_pre_emb_ = std::move(pe); mtp_pre_hid_ = std::move(ph); mtp_norm_ = std::move(nm);
+        if (c.has_hc()) {
+            const int CH = c.hc_count * H;
+            must_load(f_, "mtp.fc_emb", &mtp_fc_emb_);
+            must_load(f_, "mtp.fc_hid", &mtp_fc_hid_);
+            if (mtp_fc_emb_.m != H || mtp_fc_emb_.n != H || mtp_fc_hid_.m != H || mtp_fc_hid_.n != H)
+                fail("MTP Qwen4 fc_emb/fc_hid shape mismatch");
+            mtp_pre_emb_ = f_.vec_f32("mtp.pre_fc_norm_embedding");
+            mtp_pre_hid_ = f_.vec_f32("mtp.pre_fc_norm_hidden");
+            if ((int)mtp_pre_emb_.size() != H || (int)mtp_pre_hid_.size() != CH)
+                fail("MTP Qwen4 norm shape mismatch");
+        } else {
+            LbLinear fc;
+            must_load(f_, "mtp.fc", &fc);
+            if (fc.m != H || fc.n != 2 * H) fail("MTP fc shape mismatch");
+            std::vector<float> pe = f_.vec_f32("mtp.pre_fc_norm_embedding"), ph = f_.vec_f32("mtp.pre_fc_norm_hidden"), nm = f_.vec_f32("mtp.norm");
+            if ((int)pe.size() != H || (int)ph.size() != H || (int)nm.size() != H || (int)w.attn_norm.size() != H || (int)w.ffn_norm.size() != H) fail("MTP norm shape mismatch");
+            mtp_fc_ = std::move(fc);
+            mtp_pre_emb_ = std::move(pe); mtp_pre_hid_ = std::move(ph); mtp_norm_ = std::move(nm);
+        }
         layers_.push_back(std::move(w));
         mtp_l_ = L;
     } catch (const std::exception& e) {
@@ -2436,6 +2548,58 @@ int Transformer::mtp_step(const float* hid, const int* next, int T, int start, i
     const int H = cfg_.hidden_size, qd = cfg_.num_heads * cfg_.head_dim, kvd = cfg_.num_kv_heads * cfg_.head_dim;
     const float eps = cfg_.rms_norm_eps;
     if (start < 0 || start + T > kv_.max_seq) fail("MTP: position out of range");
+    lscratch_.fast_prefill = T >= 16;
+    { static const int tile_env = lb::env_get("PREFILL_TILE") ? std::atoi(lb::env_get("PREFILL_TILE")) : 1; lscratch_.tile_act = T >= 16 && tile_env; }
+    if (cfg_.has_hc()) {
+        const int C = cfg_.hc_count, RH = C * H;
+        mtp_in_.resize((size_t)T * RH);
+        mtp_cat_.resize((size_t)RH);   // scratch for single full-RH rmsnorm
+        mtp_tmp_.resize((size_t)H * (C + 2));
+        float* ebuf = mtp_tmp_.data();
+        float* e_nrm = mtp_tmp_.data() + H;
+        float* eh_buf = mtp_tmp_.data() + 2 * H;   // [C][H]
+        for (int t = 0; t < T; t++) {
+            const int id = next[t];
+            if (id < 0 || id >= cfg_.vocab_size) fail("MTP: token id out of range");
+            embed_row(id, ebuf);
+            rmsnorm(ebuf, mtp_pre_emb_.data(), H, eps, e_nrm);
+            float ef[4096];
+            if (H > 4096) fail("MTP: H > 4096");
+            linear(mtp_fc_emb_, e_nrm, 1, ef, true);
+            // Full RH-dim GemmaRMSNorm on hid[t] (NOT grouped per H)
+            rmsnorm(hid + (size_t)t * RH, mtp_pre_hid_.data(), RH, eps, mtp_cat_.data());
+            linear(mtp_fc_hid_, mtp_cat_.data(), C, eh_buf, true);
+            float* dst = &mtp_in_[(size_t)t * RH];
+            for (int s = 0; s < C; s++) {
+                for (int j = 0; j < H; j++) dst[(size_t)s * H + j] = ef[j] + eh_buf[(size_t)s * H + j];
+            }
+        }
+        hyper_x_.resize((size_t)T * RH); hc_inj_.resize((size_t)T * C);
+        std::memcpy(hyper_x_.data(), mtp_in_.data(), (size_t)T * RH * 4);
+        h_.resize((size_t)T * H);
+        q_.resize((size_t)T * qd); k_.resize((size_t)T * kvd); v_.resize((size_t)T * kvd);
+        att_.resize((size_t)T * qd); o_.resize((size_t)T * H);
+        LayerWeights& w = layers_[mtp_l_];
+        hyb_hc_pre(w.attn_hc, hyper_x_.data(), T, true, h_.data(), hc_inj_.data());
+        hyb_mixer(mtp_l_, T, start, true);
+        hyb_hc_inject(hyper_x_.data(), o_.data(), hc_inj_.data(), T);
+        if (!draft && !out_hidden) return -1;
+        const size_t last_off = (size_t)(T - 1) * RH;
+        hyb_hc_pre(w.mlp_hc, &hyper_x_[last_off], 1, true, h_.data(), hc_inj_.data());
+        moe_layer_ = mtp_l_;
+        const int saved_moe_k = moe_k;
+        static const int mtp_moe_k = lb::env_get("MTP_MOE_K") ? std::max(0, std::atoi(lb::env_get("MTP_MOE_K"))) : 0;
+        if (mtp_moe_k > 0) moe_k = mtp_moe_k;
+        moe_ffn(w, 1, true);
+        moe_k = saved_moe_k;
+        if (w.shared && !sh_done_in_moe_) hyb_shared_expert(w, 1, true);
+        hyb_hc_inject(&hyper_x_[last_off], o_.data(), hc_inj_.data(), 1);
+        if (out_hidden) std::memcpy(out_hidden, &hyper_x_[last_off], (size_t)RH * 4);
+        if (!draft) return -1;
+        mtp_tmp_.resize(H);
+        hyb_hc_pre(mtp_hc_mixer_, &hyper_x_[last_off], 1, true, mtp_tmp_.data(), nullptr);
+        return mtp_draft_argmax(mtp_tmp_.data());
+    }
     mtp_cat_.resize((size_t)T * 2 * H);
     mtp_tmp_.resize((size_t)2 * H);
     const float* nw = hnorm == 1 ? out_norm_.data() : hnorm == 2 ? mtp_norm_.data() : nullptr;

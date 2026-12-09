@@ -35,6 +35,40 @@ struct LayerWeights {
     bool shared = false;                   // shared expert + sigmoid gate
     LbLinear sh_gate_w, sh_up, sh_down;
     const uint16_t* sh_router = nullptr;   // [H] f16
+    // Qwen4 extensions
+    struct HcWeights {
+        std::vector<float> norm;
+        LbLinear down, up;
+        const uint16_t* inject = nullptr;  // [hc_count][hc_count * H] f16
+        bool valid() const { return !norm.empty(); }
+    } attn_hc, mlp_hc;
+    struct PleWeights {
+        bool valid = false;
+        int ngram_size = 0, heads_per_ngram = 0, ngram_heads = 0, head_dim = 0, conv_k = 4, dilation = 3, state_len = 9;
+        std::vector<int64_t> mult, offsets, vocab_sizes;
+        const TensorRef* emb = nullptr;
+        const TensorRef* emb_scale = nullptr;
+        LbLinear key_proj, value_proj;
+        std::vector<float> norm_key, norm_query, norm_conv, conv_t;   // conv_t: [conv_k][hc_count * H]
+    } ple;
+    struct QsaWeights {
+        bool valid = false;
+        LbLinear qk;
+        std::vector<float> q_norm, k_norm;
+    } qsa;
+};
+
+struct PleLayerState {
+    std::vector<int> ctx_tok[2];
+    AlignedVec<float> conv[2];
+    int cur = 0;
+    std::vector<int> ltok;
+    AlignedVec<float> lconv;
+};
+
+struct QsaLayerCache {
+    std::vector<float> raw_k;    // [max_seq][ihd]
+    std::vector<float> comp_k;   // [max_seq / compress_ratio][ihd]
 };
 
 // Per-sequence recurrent state of the DeltaNet layers (hybrid models). Double-buffered per layer: a forward reads buffer `cur` and writes the other one,
@@ -124,6 +158,10 @@ struct HybSnapshot {
     bool dn_f16 = false;
     std::vector<AlignedVec<float>> S, conv;      // per layer (empty for full-attention layers)
     std::vector<AlignedVec<uint16_t>> S16;       // per layer when dn_f16 = true
+    std::vector<std::vector<int>> ple_tok;
+    std::vector<AlignedVec<float>> ple_conv;
+    std::vector<std::vector<float>> qsa_raw_k, qsa_comp_k;
+    int qsa_ihd = 0;
     std::vector<int8_t> k8, v8;                  // [layer*kv_head][pos][head_dim] (compact: stride pos, not max_seq)
     std::vector<float> ks, vs, kf, vf;
     size_t bytes() const {
@@ -131,6 +169,10 @@ struct HybSnapshot {
         for (const auto& v : S) n += v.size() * 4;
         for (const auto& v : S16) n += v.size() * 2;
         for (const auto& v : conv) n += v.size() * 4;
+        for (const auto& v : ple_tok) n += v.size() * sizeof(int);
+        for (const auto& v : ple_conv) n += v.size() * 4;
+        for (const auto& v : qsa_raw_k) n += v.size() * 4;
+        for (const auto& v : qsa_comp_k) n += v.size() * 4;
         return n;
     }
 };
@@ -297,7 +339,9 @@ public:
     void set_tree_capture(bool on) { tree_capture_ = on; if (!on) tree_tok_mask_.clear(); }
     const std::vector<uint64_t>& tree_tok_mask() const { return tree_tok_mask_; }
     void set_verify_reach(const float* reach, int n) { if (reach && n > 0) verify_reach_.assign(reach, reach + n); else verify_reach_.clear(); }
-    const float* resid_buf() const { return x_.data(); }    // pre output-norm hidden rows (residual stream) of every token of the last forward()
+    const float* resid_buf() const { return cfg_.has_hc() ? hyper_x_.data() : x_.data(); }    // pre output-norm hidden rows of every token of the last forward()
+    int resid_dim() const { return cfg_.has_hc() ? cfg_.hc_count * cfg_.hidden_size : cfg_.hidden_size; }
+    const std::vector<float>& mtp_last_logits_debug() const { return mtp_tmp_; }
 
 private:
     void lm_head(const float* hidden, int Tl, float* logits);
@@ -341,8 +385,9 @@ private:
     void load_mtp();
     int mtp_draft_argmax(const float* x);
     int mtp_l_ = -1;                       // MTP layer index in layers_ (-1 = no MTP block)
-    LbLinear mtp_fc_;
-    std::vector<float> mtp_pre_emb_, mtp_pre_hid_, mtp_norm_, mtp_cat_, mtp_tmp_;
+    LbLinear mtp_fc_, mtp_fc_emb_, mtp_fc_hid_;
+    LayerWeights::HcWeights hc_mixer_, mtp_hc_mixer_;
+    std::vector<float> mtp_pre_emb_, mtp_pre_hid_, mtp_norm_, mtp_cat_, mtp_tmp_, mtp_in_;
     std::vector<int> mtp_extra_;
     std::vector<uint8_t> mtp_extra_seen_;
     struct MtpBest { float v; int id; float s; };   // per chunk: best score, its id, sum of exp(score - v)
@@ -359,8 +404,18 @@ private:
     void hyb_deltanet(int layer, int T, bool use_res);              // h_ -> o_
     void hyb_attention(int layer, int T, int start, bool use_res);  // h_ -> o_
     void hyb_shared_expert(const LayerWeights& w, int T, bool use_res);   // o_ += sigmoid(h_ . sh_router) * shared_expert(h_)
+    void hyb_hc_pre(const LayerWeights::HcWeights& hc, const float* hyper, int T, bool use_res, float* mixed_out, float* inj_out);
+    void hyb_hc_inject(float* hyper, const float* sub_out, const float* inj, int T);
+    void hyb_ple(int l, const int* tokens, int T, bool use_res);
+    void attention_qsa(int layer, const float* q, const float* iq, int T, int start, float* out);
     bool hybrid_ = false;
     std::vector<DnLayerState> dn_;                                  // indexed by layer (empty for full-attention layers)
+    std::vector<PleLayerState> ple_st_;
+    std::vector<QsaLayerCache> qsa_kv_;
+    std::vector<float> hyper_x_, hc_inj_, hc_norm_buf_, hc_d_buf_, hc_u_buf_;
+    std::vector<float> ple_emb_buf_, ple_key_, ple_val_, ple_q_, ple_gv_, ple_gvn_, ple_conv_out_;
+    std::vector<float> qsa_qk_, qsa_iq_;
+    std::vector<float> qsa_ps_acc_, qsa_ps_m_, qsa_ps_e_;            // flash-decoding slice partials (long-context T=1)
     int dn_pos_ = 0;                                                // tokens consumed by the committed state
     bool dn_pending_ = false;
     int dn_pend_start_ = 0, dn_pend_T_ = 0;

@@ -134,6 +134,12 @@ struct I3Linear {
     bool valid() const { return w != nullptr; }
 };
 
+// Dense FP16 linear (`<name>` with DT_F16 2D shape [m, n], e.g. tiny exact parity models).
+struct F16Linear {
+    const uint16_t* w = nullptr;
+    bool valid() const { return w != nullptr; }
+};
+
 struct LbLinear {
     int m = 0, n = 0;
     LbPath prim, res;
@@ -141,10 +147,12 @@ struct LbLinear {
     NibLinear nib;
     QkLinear qk;
     I3Linear i3;
+    F16Linear f16;
     bool is_grid() const { return grid.valid(); }
     bool is_nibble() const { return nib.valid(); }
     bool is_qk() const { return qk.valid(); }
     bool is_i3() const { return i3.valid(); }
+    bool is_f16() const { return f16.valid(); }
     bool has_res() const { return res.valid(); }
     // Optional bias (Qwen2.5 qkv)
     std::vector<float> bias;
@@ -200,6 +208,7 @@ struct LinearScratch {
     std::vector<float> z;        // [T][r]
     std::vector<float> y;        // path output
     AlignedVec<float> yE;        // grid linears: [E][rows_pad] per-activation-plane results
+    AlignedVec<float> split_y;   // split-K partial results for low-row-count .n4 matrices
 };
 
 // Two-plane int8 activation quantisation threshold (crest factor amax/rms); 0 disables.

@@ -83,3 +83,73 @@ void quant_q4k(const float* x, uint8_t* out) {
 extern "C" void veltra_q4k_quantize(const float* x, long long nsb, unsigned char* out) {
     for (long long i = 0; i < nsb; i++) veltra::quant_q4k(x + i * 256, out + i * 148);
 }
+
+namespace veltra {
+static void fit_sub_block_q2(const float* x, float* out_scale, float* out_min) {
+    float lo = x[0], hi = x[0], absum = 0.f;
+    for (int i = 0; i < 16; i++) { lo = std::min(lo, x[i]); hi = std::max(hi, x[i]); absum += std::fabs(x[i]); }
+    *out_scale = 0.f;
+    *out_min = 0.f;
+    if (hi - lo <= 0.f) return;
+    float wt[16];
+    for (int i = 0; i < 16; i++) wt[i] = std::fabs(x[i]) + absum / 16.f;
+    float best = -1.f;
+    auto consider = [&](float scale, float mn) {
+        if (scale <= 0.f) return;
+        const float inv = 1.0f / scale;
+        float err = 0.f;
+        for (int i = 0; i < 16; i++) {
+            const float q = std::min(3.0f, std::max(0.0f, std::nearbyintf((x[i] + mn) * inv)));
+            const float d = scale * q - mn - x[i];
+            err += wt[i] * d * d;
+        }
+        if (best < 0.f || err < best) { best = err; *out_scale = scale; *out_min = std::max(0.f, mn); }
+    };
+    for (int k = 0; k <= 12; k++) {
+        const float scale = (hi - lo) / (2.2f + 0.12f * (float)k);
+        consider(scale, -lo);
+        const float inv = 1.0f / scale;
+        float sw = 0.f, sq = 0.f, sqq = 0.f, sx = 0.f, sqx = 0.f;
+        for (int i = 0; i < 16; i++) {
+            const float q = std::min(3.0f, std::max(0.0f, std::nearbyintf((x[i] - lo) * inv)));
+            sw += wt[i]; sq += wt[i] * q; sqq += wt[i] * q * q; sx += wt[i] * x[i]; sqx += wt[i] * q * x[i];
+        }
+        const float det = sw * sqq - sq * sq;
+        if (det <= 0.f) continue;
+        float rs = (sw * sqx - sq * sx) / det, rb = (sqq * sx - sq * sqx) / det;
+        if (rb > 0.f) { rb = 0.f; rs = sqq > 0.f ? sqx / sqq : 0.f; }
+        if (rs > 0.f) consider(rs, -rb);
+    }
+}
+
+// 256 weights -> 84-byte Q2_K block: sc[16] | qs[64] | d f16 | dmin f16
+void quant_q2k(const float* x, uint8_t* out) {
+    float scale[16], mn[16], max_scale = 0.f, max_min = 0.f;
+    for (int j = 0; j < 16; j++) {
+        fit_sub_block_q2(x + 16 * j, &scale[j], &mn[j]);
+        max_scale = std::max(max_scale, scale[j]);
+        max_min = std::max(max_min, mn[j]);
+    }
+    const uint16_t dh = lb::f32_to_f16(max_scale / 15.0f), mh = lb::f32_to_f16(max_min / 15.0f);
+    const float d = lb::f16_to_f32(dh), dmin = lb::f16_to_f32(mh);
+    std::memcpy(out + 80, &dh, 2);
+    std::memcpy(out + 82, &mh, 2);
+    uint8_t q[256];
+    for (int j = 0; j < 16; j++) {
+        const int sc = d > 0.f ? (int)std::min(15.0f, std::max(0.0f, std::nearbyintf(scale[j] / d))) : 0;
+        const int m = dmin > 0.f ? (int)std::min(15.0f, std::max(0.0f, std::nearbyintf(mn[j] / dmin))) : 0;
+        out[j] = (uint8_t)((sc & 0xF) | ((m & 0xF) << 4));
+        const float dl = d * (float)sc, ml = dmin * (float)m;
+        for (int i = 0; i < 16; i++)
+            q[16 * j + i] = dl > 0.f ? (uint8_t)std::min(3.0f, std::max(0.0f, std::nearbyintf((x[16 * j + i] + ml) / dl))) : 0;
+    }
+    for (int g = 0; g < 2; g++)
+        for (int l = 0; l < 32; l++)
+            out[16 + 32 * g + l] = (uint8_t)(q[128 * g + l] | (q[128 * g + 32 + l] << 2) |
+                                             (q[128 * g + 64 + l] << 4) | (q[128 * g + 96 + l] << 6));
+}
+}  // namespace veltra
+
+extern "C" void veltra_q2k_quantize(const float* x, long long nsb, unsigned char* out) {
+    for (long long i = 0; i < nsb; i++) veltra::quant_q2k(x + i * 256, out + i * 84);
+}

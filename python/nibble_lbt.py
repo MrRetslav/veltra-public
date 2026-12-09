@@ -3,7 +3,10 @@ from __future__ import annotations
 import os, sys, numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import lbt_format as lbt
-import grid_lbt as gl
+try:
+    import grid_lbt as gl
+except ImportError:
+    gl = None
 
 TILE, RB = 128, 64
 
