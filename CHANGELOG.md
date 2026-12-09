@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased: easier to use, honestly documented
+
+**New: the `veltra` command grows into a complete front end** ([docs/SETUP.md](docs/SETUP.md))
+- `veltra convert <hf_dir> -o model.vlt`: Hugging Face checkpoint to `.vlt` for Qwen3 (built in), Qwen3-30B-A3B and Qwen3.6-35B-A3B (Python converters, chosen from `model_type`), with a dependency check, a free-disk
+  check, progress, and verification of the output ([docs/CONVERSION.md](docs/CONVERSION.md)).
+- `veltra run|serve [MODEL] [--verbose]`: the model can be a positional argument; `--verbose` prints the machine, the model family, the defaults added and the full command line.
+- `veltra tune --json` prints the profile; `veltra tune --help`. The tuner now also reports the transparent-huge-page mode ([docs/CPU_TUNING.md](docs/CPU_TUNING.md)).
+- Model-aware defaults: Qwen3.6 (hybrid MoE with an MTP block) starts with `--mtp 1 --mtp-k 6`, and with `--apex-exact` also `--moe-k 8` (native top-8 routing). Explicit flags always win.
+- RAM fit check before start-up ("will page" / "tight").
+- Version string is now 0.3.0, matching the release notes.
+
+**Fixed**
+- `python/grid_lbt.py` was missing, so `nibble_lbt.py` and with it the Qwen3-30B-A3B and Qwen3.6 converters stopped with `ModuleNotFoundError`.
+- The converter dependency list: the MoE converters need `numpy` and `torch` (not the `safetensors` package); the Qwen3.6 converter does not run on native Windows (`resource` module).
+
+**Docs**
+- New: [docs/SETUP.md](docs/SETUP.md), [docs/CONFIG.md](docs/CONFIG.md), [docs/CPU_TUNING.md](docs/CPU_TUNING.md), [docs/CONVERSION.md](docs/CONVERSION.md), [TODO_PORT_TO_PUBLIC.md](TODO_PORT_TO_PUBLIC.md).
+- README: quickstart, "How to run Qwen3.6-35B-A3B and Qwen4-35B-A3B" (issue #5), a hardware table, Qwen4 numbers labelled R&D, "lossless" always stated relative to something.
+- [docs/BENCHMARKS.md](docs/BENCHMARKS.md): stable results separated from R&D; new 162-real-task comparison with llama.cpp (2.99x top-8, 3.38x top-5, equal pass rates); harness in `benchmarks/tasktest/`.
+
+**Correction to 0.3.0:** the notes below name `NIB_MULTI=16`, `IQ3_IDX=2`, `QPAD` and `OUTL=5` as engine upgrades and give Qwen4-35B-A3B results. None of these names exist in this source tree and the `qwen4` architecture
+cannot be loaded by it; they come from the development build. They are listed in [TODO_PORT_TO_PUBLIC.md](TODO_PORT_TO_PUBLIC.md).
+
 ## 0.3.0: APEX (Hybrid DeltaNet + MoE — Qwen3.6-35B & Qwen4-35B)
 
 **Headline verified results (AMD Ryzen 9 3900, 12c/24t, DDR4-2666, CPU-only, 3-rep median):**
