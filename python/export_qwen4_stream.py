@@ -22,6 +22,7 @@ import ctypes
 import glob
 import json
 import os
+import re
 import struct
 import sys
 import threading
@@ -440,8 +441,10 @@ def export(args):
     tc = cfg["text_config"]
     assert tc["model_type"] == "qwen4_moe_text", tc["model_type"]
     L, H, E = tc["num_hidden_layers"], tc["hidden_size"], tc["num_experts"]
+    if args.max_layers:   # debug: convert only the first N layers (smoke test of the whole pipeline without the 75 GiB of downloads)
+        L = min(L, args.max_layers)
     I = tc["moe_intermediate_size"]
-    lt = ["linear_attention" if x == "linear_attention" else "full_attention" for x in tc["layer_types"]]
+    lt = ["linear_attention" if x == "linear_attention" else "full_attention" for x in tc["layer_types"]][:L]
     heads, kvh, hd = tc["num_attention_heads"], tc["num_key_value_heads"], tc["head_dim"]
     rp = tc["rope_parameters"]
     theta = float(rp.get("rope_theta", 1e7))
@@ -451,11 +454,18 @@ def export(args):
     idx_map = json.load(open(index_path))["weight_map"]
 
     local_shards = set(LOCAL_SHARDS)
+    def wanted_layer(k):   # --max-layers (debug): tensors of layers past the limit and of the MTP block are not fetched
+        if not args.max_layers:
+            return True
+        if k.startswith("mtp."):
+            return False
+        m = re.search(r"layers\.(\d+)\.", k)
+        return m is None or int(m.group(1)) < L
     need_extra = [k for k, v in idx_map.items()
                   if not k.startswith("model.visual.")
                   and "ngram_embedding.shard_" not in k
                   and (".mlp.experts." not in k or k.startswith("mtp."))
-                  and v not in local_shards]
+                  and v not in local_shards and wanted_layer(k)]
     sparse_path = os.path.join(args.tmp_dl, "hf_sparse_range.safetensors")
     fetch_sparse_hf_safetensors(index_path, local_shards, need_extra, sparse_path)
 
@@ -476,7 +486,7 @@ def export(args):
 
     # Check if GGUF blk.40 matches HF MTP (can copy Q4_K bit-exact if so)
     use_gguf_mtp = False
-    if "blk.40.ffn_gate_exps.weight" in gg.T:
+    if "blk.40.ffn_gate_exps.weight" in gg.T and not args.max_layers:
         hf_gu0 = src.get("mtp.layers.0.mlp.experts.gate_up_proj", (0, 1))[0].numpy()
         gg_g0 = gg.dequant(40, "gate", 0)
         cc_mtp = float(np.corrcoef(gg_g0.ravel(), hf_gu0[:I].ravel())[0, 1])
@@ -626,151 +636,154 @@ def export(args):
                 bits["w"] += shp[0] * (shp[1] // qk.QK_BYTES[qt_used]) * qk.QK_K
         log(f"layer {i+1}/{L} done ({time.time()-t0:.1f}s, file {w.pos/2**30:.2f} GiB, rss {peak_rss_gib():.2f} GiB)")
 
-    # MTP block
-    t0 = time.time()
-    w.add_tensor("mtp.pre_fc_norm_embedding", one_plus(src, "mtp.pre_fc_norm_embedding.weight"), lbt.F32)
-    w.add_tensor("mtp.pre_fc_norm_hidden", one_plus(src, "mtp.pre_fc_norm_hidden.weight"), lbt.F32)
-    f_emb = n4_job("mtp.fc_embedding.weight", "mtp.fc_emb")
-    f_hid = n4_job("mtp.fc_hidden.weight", "mtp.fc_hid")
-    sm_mhm, futs_mhm = hc_plan("mtp.hyper_connection_mixer.", "mtp.hc_mixer.", False)
-    sm_m0, futs_m0 = layer_plan("mtp.layers.0.", "mtp.blk.0.", True)
-    drain_small_and_futs(sm_m0 + sm_mhm, futs_m0 + futs_mhm + [("mtp", "mtp.fc_emb", f_emb), ("mtp", "mtp.fc_hid", f_hid)])
-    mtp_ex = {}
-    win = 2 * args.threads
-    def submit_mtp_ex(e):
-        if use_gguf_mtp:
-            return pool.submit(job_expert_q4, gg, q4kq, 40, e)
-        return pool.submit(job_mtp_expert_q4, src, q4kq, "mtp.layers.0.", e, "mtp.blk.0", I)
-    for e in range(min(win, E)):
-        mtp_ex[e] = submit_mtp_ex(e)
-    for e in range(E):
-        res = mtp_ex.pop(e).result()
-        if e + win < E:
-            mtp_ex[e + win] = submit_mtp_ex(e + win)
-        for name, arr, dt, shp, qt_used in res:
-            if name.startswith("blk.40."):
-                name = "mtp.blk.0." + name[len("blk.40."):]
-            w.add_tensor(name, arr, dt, shp)
-            sfx = name.rsplit(".", 1)[1]
-            counts[sfx] = counts.get(sfx, 0) + 1
-    log(f"MTP done ({time.time()-t0:.1f}s, file {w.pos/2**30:.2f} GiB)")
+    if args.max_layers:
+        log(f"--max-layers {L}: debug output, the MTP block and the PLE n-gram table are skipped; the file opens but cannot run")
+    else:
+        # MTP block
+        t0 = time.time()
+        w.add_tensor("mtp.pre_fc_norm_embedding", one_plus(src, "mtp.pre_fc_norm_embedding.weight"), lbt.F32)
+        w.add_tensor("mtp.pre_fc_norm_hidden", one_plus(src, "mtp.pre_fc_norm_hidden.weight"), lbt.F32)
+        f_emb = n4_job("mtp.fc_embedding.weight", "mtp.fc_emb")
+        f_hid = n4_job("mtp.fc_hidden.weight", "mtp.fc_hid")
+        sm_mhm, futs_mhm = hc_plan("mtp.hyper_connection_mixer.", "mtp.hc_mixer.", False)
+        sm_m0, futs_m0 = layer_plan("mtp.layers.0.", "mtp.blk.0.", True)
+        drain_small_and_futs(sm_m0 + sm_mhm, futs_m0 + futs_mhm + [("mtp", "mtp.fc_emb", f_emb), ("mtp", "mtp.fc_hid", f_hid)])
+        mtp_ex = {}
+        win = 2 * args.threads
+        def submit_mtp_ex(e):
+            if use_gguf_mtp:
+                return pool.submit(job_expert_q4, gg, q4kq, 40, e)
+            return pool.submit(job_mtp_expert_q4, src, q4kq, "mtp.layers.0.", e, "mtp.blk.0", I)
+        for e in range(min(win, E)):
+            mtp_ex[e] = submit_mtp_ex(e)
+        for e in range(E):
+            res = mtp_ex.pop(e).result()
+            if e + win < E:
+                mtp_ex[e + win] = submit_mtp_ex(e + win)
+            for name, arr, dt, shp, qt_used in res:
+                if name.startswith("blk.40."):
+                    name = "mtp.blk.0." + name[len("blk.40."):]
+                w.add_tensor(name, arr, dt, shp)
+                sfx = name.rsplit(".", 1)[1]
+                counts[sfx] = counts.get(sfx, 0) + 1
+        log(f"MTP done ({time.time()-t0:.1f}s, file {w.pos/2**30:.2f} GiB)")
 
-    # Stream PLE 20B N-gram shards 0..127 (quantized BF16 -> INT8 + F16 scale, 1 HF shard on disk at a time!)
-    log("Streaming 128 PLE N-gram shards (BF16 -> INT8 mmap)...")
-    n_ple_shards = tc["split_ngram_parts"]
-    shard_tensors = [f"{LM}layers.1.ple.ple_embedding.ngram_embedding.shard_{k}.weight" for k in range(n_ple_shards)]
-    by_hf = collections.defaultdict(list)
-    for idx_s, tname in enumerate(shard_tensors):
-        by_hf[idx_map[tname]].append((idx_s, tname))
+        # Stream PLE 20B N-gram shards 0..127 (quantized BF16 -> INT8 + F16 scale, 1 HF shard on disk at a time!)
+        log("Streaming 128 PLE N-gram shards (BF16 -> INT8 mmap)...")
+        n_ple_shards = tc["split_ngram_parts"]
+        shard_tensors = [f"{LM}layers.1.ple.ple_embedding.ngram_embedding.shard_{k}.weight" for k in range(n_ple_shards)]
+        by_hf = collections.defaultdict(list)
+        for idx_s, tname in enumerate(shard_tensors):
+            by_hf[idx_map[tname]].append((idx_s, tname))
 
-    total_ple_rows = 0
-    ple_dim = None
-    # Verify contiguous shard order matches HF shards sequentially
-    for k in range(n_ple_shards):
-        tname = shard_tensors[k]
-        # Verify shape on first later; compute exact rows across shards after reading or sequentially
-    ple_scales = []
-
-    def ple_quant_worker(fp: str, off: int, nbytes: int, shp: tuple):
-        buf = bytearray(nbytes)
-        with open(fp, "rb") as f:
-            f.seek(off)
-            got = 0
-            mv = memoryview(buf)
-            while got < nbytes:
-                r = f.readinto(mv[got:])
-                assert r
-                got += r
-        t = torch.frombuffer(buf, dtype=torch.bfloat16).reshape(shp).float()
-        amax = torch.clamp(t.abs().amax(dim=1), min=1e-8)
-        sc = (amax / 127.0).half()
-        q = torch.clamp(torch.round(t / sc.float()[:, None]), -127, 127).to(torch.int8)
-        return q.numpy(), sc.numpy()
-
-    # Check total shape from index/headers while downloading 1 shard at a time in exact shard_0..127 order
-    ordered_files = []
-    seen_f = set()
-    for tname in shard_tensors:
-        sf = idx_map[tname]
-        if sf not in seen_f:
-            seen_f.add(sf)
-            ordered_files.append(sf)
-
-    # First read shapes (128 headers from HF shards? All shards 0..127 EXCEPT possibly 127 have same shape; inspect headers via Range!)
-    shard_shapes = {}
-    for sf in ordered_files:
-        url = f"{HF_BASE_URL}/{sf}"
-        hl = int.from_bytes(range_get(url, 0, 7), "little")
-        hdr = json.loads(range_get(url, 8, 8 + hl - 1))
+        total_ple_rows = 0
+        ple_dim = None
+        # Verify contiguous shard order matches HF shards sequentially
         for k in range(n_ple_shards):
-            tn = shard_tensors[k]
-            if tn in hdr:
-                shard_shapes[tn] = tuple(hdr[tn]["shape"])
-    total_ple_rows = sum(shard_shapes[tn][0] for tn in shard_tensors)
-    ple_dim = shard_shapes[shard_tensors[0]][1]
-    log(f"PLE N-gram total shape: ({total_ple_rows}, {ple_dim}) -> {total_ple_rows * ple_dim / 2**30:.2f} GiB INT8")
+            tname = shard_tensors[k]
+            # Verify shape on first later; compute exact rows across shards after reading or sequentially
+        ple_scales = []
 
-    # Download each HF shard one by one, quantize its ngram_embedding shards in chunked parallel workers, and immediately delete the HF shard!
-    # Download next shard in background while current shard is quantizing!
-    dl_pool = cf.ThreadPoolExecutor(max_workers=1)
-    mine = set()   # shard files this script downloaded itself: only these are deleted afterwards, never a file the user had
-
-    def dl_hf(sf):
-        fp = find_local(args, sf)
-        if fp is None:
-            fp = os.path.join(args.tmp_dl, sf)
-            download_file(f"{HF_BASE_URL}/{sf}", fp, n_slices=8)
-            mine.add(fp)
-        return fp
-
-    next_dl_fut = dl_pool.submit(dl_hf, ordered_files[0])
-    cur_k = 0
-
-    def ple_gen():
-        nonlocal cur_k, next_dl_fut
-        for fi, sf in enumerate(ordered_files):
-            t_s = time.time()
-            fp = next_dl_fut.result()
-            if fi + 1 < len(ordered_files):
-                next_dl_fut = dl_pool.submit(dl_hf, ordered_files[fi + 1])
+        def ple_quant_worker(fp: str, off: int, nbytes: int, shp: tuple):
+            buf = bytearray(nbytes)
             with open(fp, "rb") as f:
-                hl = int.from_bytes(f.read(8), "little")
-                hdr = json.loads(f.read(hl))
-            db = 8 + hl
-            # Collect all shard_k belonging to this file in exact index order
-            local_ks = []
-            while cur_k < n_ple_shards and idx_map[shard_tensors[cur_k]] == sf:
-                local_ks.append(cur_k)
-                cur_k += 1
-            # Chunk each shard_k into 125K-row slices (~16 MB each) for bounded RAM & high parallelism
-            jobs = []
-            futs_q = {}
-            for k in local_ks:
-                meta = hdr[shard_tensors[k]]
-                o0, o1 = meta["data_offsets"]
-                rows_k, dim_k = meta["shape"]
-                step = 131072
-                for r0 in range(0, rows_k, step):
-                    r1 = min(rows_k, r0 + step)
-                    off = db + o0 + r0 * dim_k * 2
-                    nb = (r1 - r0) * dim_k * 2
-                    jobs.append((fp, off, nb, (r1 - r0, dim_k)))
-            win = args.threads + 2
-            for ji in range(min(win, len(jobs))):
-                futs_q[ji] = pool.submit(ple_quant_worker, *jobs[ji])
-            for ji in range(len(jobs)):
-                q_arr, sc_arr = futs_q.pop(ji).result()
-                if ji + win < len(jobs):
-                    futs_q[ji + win] = pool.submit(ple_quant_worker, *jobs[ji + win])
-                ple_scales.append(sc_arr)
-                yield q_arr
-            if fp in mine:
-                os.remove(fp)
-            log(f"PLE shard file {fi+1}/{len(ordered_files)} ({sf}) quantized ({time.time()-t_s:.1f}s, file {w.pos/2**30:.2f} GiB)")
+                f.seek(off)
+                got = 0
+                mv = memoryview(buf)
+                while got < nbytes:
+                    r = f.readinto(mv[got:])
+                    assert r
+                    got += r
+            t = torch.frombuffer(buf, dtype=torch.bfloat16).reshape(shp).float()
+            amax = torch.clamp(t.abs().amax(dim=1), min=1e-8)
+            sc = (amax / 127.0).half()
+            q = torch.clamp(torch.round(t / sc.float()[:, None]), -127, 127).to(torch.int8)
+            return q.numpy(), sc.numpy()
 
-    w.add_chunked("blk.1.ple.ngram_emb", lbt.I8, (total_ple_rows, ple_dim), ple_gen())
-    w.add_tensor("blk.1.ple.ngram_emb.scale", np.concatenate(ple_scales), lbt.F16, (total_ple_rows,))
-    dl_pool.shutdown()
+        # Check total shape from index/headers while downloading 1 shard at a time in exact shard_0..127 order
+        ordered_files = []
+        seen_f = set()
+        for tname in shard_tensors:
+            sf = idx_map[tname]
+            if sf not in seen_f:
+                seen_f.add(sf)
+                ordered_files.append(sf)
+
+        # First read shapes (128 headers from HF shards? All shards 0..127 EXCEPT possibly 127 have same shape; inspect headers via Range!)
+        shard_shapes = {}
+        for sf in ordered_files:
+            url = f"{HF_BASE_URL}/{sf}"
+            hl = int.from_bytes(range_get(url, 0, 7), "little")
+            hdr = json.loads(range_get(url, 8, 8 + hl - 1))
+            for k in range(n_ple_shards):
+                tn = shard_tensors[k]
+                if tn in hdr:
+                    shard_shapes[tn] = tuple(hdr[tn]["shape"])
+        total_ple_rows = sum(shard_shapes[tn][0] for tn in shard_tensors)
+        ple_dim = shard_shapes[shard_tensors[0]][1]
+        log(f"PLE N-gram total shape: ({total_ple_rows}, {ple_dim}) -> {total_ple_rows * ple_dim / 2**30:.2f} GiB INT8")
+
+        # Download each HF shard one by one, quantize its ngram_embedding shards in chunked parallel workers, and immediately delete the HF shard!
+        # Download next shard in background while current shard is quantizing!
+        dl_pool = cf.ThreadPoolExecutor(max_workers=1)
+        mine = set()   # shard files this script downloaded itself: only these are deleted afterwards, never a file the user had
+
+        def dl_hf(sf):
+            fp = find_local(args, sf)
+            if fp is None:
+                fp = os.path.join(args.tmp_dl, sf)
+                download_file(f"{HF_BASE_URL}/{sf}", fp, n_slices=8)
+                mine.add(fp)
+            return fp
+
+        next_dl_fut = dl_pool.submit(dl_hf, ordered_files[0])
+        cur_k = 0
+
+        def ple_gen():
+            nonlocal cur_k, next_dl_fut
+            for fi, sf in enumerate(ordered_files):
+                t_s = time.time()
+                fp = next_dl_fut.result()
+                if fi + 1 < len(ordered_files):
+                    next_dl_fut = dl_pool.submit(dl_hf, ordered_files[fi + 1])
+                with open(fp, "rb") as f:
+                    hl = int.from_bytes(f.read(8), "little")
+                    hdr = json.loads(f.read(hl))
+                db = 8 + hl
+                # Collect all shard_k belonging to this file in exact index order
+                local_ks = []
+                while cur_k < n_ple_shards and idx_map[shard_tensors[cur_k]] == sf:
+                    local_ks.append(cur_k)
+                    cur_k += 1
+                # Chunk each shard_k into 125K-row slices (~16 MB each) for bounded RAM & high parallelism
+                jobs = []
+                futs_q = {}
+                for k in local_ks:
+                    meta = hdr[shard_tensors[k]]
+                    o0, o1 = meta["data_offsets"]
+                    rows_k, dim_k = meta["shape"]
+                    step = 131072
+                    for r0 in range(0, rows_k, step):
+                        r1 = min(rows_k, r0 + step)
+                        off = db + o0 + r0 * dim_k * 2
+                        nb = (r1 - r0) * dim_k * 2
+                        jobs.append((fp, off, nb, (r1 - r0, dim_k)))
+                win = args.threads + 2
+                for ji in range(min(win, len(jobs))):
+                    futs_q[ji] = pool.submit(ple_quant_worker, *jobs[ji])
+                for ji in range(len(jobs)):
+                    q_arr, sc_arr = futs_q.pop(ji).result()
+                    if ji + win < len(jobs):
+                        futs_q[ji + win] = pool.submit(ple_quant_worker, *jobs[ji + win])
+                    ple_scales.append(sc_arr)
+                    yield q_arr
+                if fp in mine:
+                    os.remove(fp)
+                log(f"PLE shard file {fi+1}/{len(ordered_files)} ({sf}) quantized ({time.time()-t_s:.1f}s, file {w.pos/2**30:.2f} GiB)")
+
+        w.add_chunked("blk.1.ple.ngram_emb", lbt.I8, (total_ple_rows, ple_dim), ple_gen())
+        w.add_tensor("blk.1.ple.ngram_emb.scale", np.concatenate(ple_scales), lbt.F16, (total_ple_rows,))
+        dl_pool.shutdown()
 
     # Tokenizer & metadata
     w.add_bytes("tokenizer.json", open(tj_path, "rb").read())
@@ -828,11 +841,12 @@ def main():
     p.add_argument("--meta-dir", required=True, help="folder with config.json, model.safetensors.index.json, tokenizer.json, tokenizer_config.json (and chat_template.jinja); "
                    "shards found here are used instead of being downloaded and are never deleted")
     p.add_argument("--tmp-dl", default="", help="scratch folder for shards the script downloads (default: <out folder>/qwen4_tmp); PLE shards it downloaded are deleted after use")
-    p.add_argument("--gguf", required=True, help="first part of the unsloth GGUF: Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf (the second part must be next to it)")
+    p.add_argument("--gguf", required=True, help="first part of the unsloth GGUF: Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf (from unsloth/Qwen4-35B-A3B-GGUF, folder UD-Q2_K_XL; the second part must be next to it)")
     p.add_argument("--gguf-py", default="", help="llama.cpp/gguf-py folder if the gguf package is not installed")
     p.add_argument("--q4k-so", default="", help="libq4k_quant.so; default: built from engine/q4k_quant.cpp with $CXX (c++)")
     p.add_argument("--out", required=True, help="output model file (.vlt)")
     p.add_argument("--threads", type=int, default=8)
+    p.add_argument("--max-layers", type=int, default=0, help="debug: convert only the first N layers and skip the MTP block and the PLE table (the output opens but does not run)")
     p.add_argument("--expert-window", type=int, default=32)
     p.add_argument("--clips-n4", default=",".join(str(x) for x in DEFAULT_CLIPS_N4))
     args = p.parse_args()

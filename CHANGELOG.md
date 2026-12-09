@@ -11,11 +11,11 @@
 - RAM fit check before start-up ("will page" / "tight").
 - Version string is now 0.3.0, matching the release notes.
 - **Qwen4-35B-A3B** (issue #5): the `qwen4` architecture (4-stream gated residual, PLE n-gram table, sparse attention, DeltaNet, MTP block), `veltra convert` for `model_type qwen4_moe`
-  (`python/export_qwen4_stream.py`, not run end to end for this release), and `docs/qwen4_35b_contract.md`.
+  (`python/export_qwen4_stream.py`; a 1-layer run is byte-identical to the development build's file, the full conversion was not run for this release; `-- --max-layers N` is a debug switch), and `docs/qwen4_35b_contract.md`.
 - `VELTRA_OUTL=c` sparse outlier residual in the AVX2 nibble kernel (default off; `veltra run` sets 5 for Qwen4), `QPAD`.
 - `--adaptive-draft` (MTP draft length per pass: early stop / deep push up to 14), `VELTRA_ADAPT_NGRAM`, `VELTRA_ADAPT_*`, `VELTRA_MTP_MCOST_Q4`, `--profile-drafter`.
 - Continuous batching for hybrid models (`--batch-sched N`, default off), batched f16 DeltaNet state, bit-exact decode speed-ups.
-- Model-aware defaults for Qwen4 and `--adaptive-draft` for both models; environment variables that are already set (`VELTRA_*` or `LB_*`) are never overridden.
+- Model-aware defaults for Qwen4, and `--adaptive-draft` for Qwen4 and for Qwen3.6 except with `--apex-exact` (5% slower there); environment variables that are already set (`VELTRA_*` or `LB_*`) are never overridden.
 
 **Fixed**
 - `VELTRA_PIN` ranges such as `0-11` were read as CPU 0 (every thread on one core); they are now expanded.

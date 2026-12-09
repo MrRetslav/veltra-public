@@ -48,8 +48,8 @@ VELTRA_OUTL=5 VELTRA_DN_F16=1 VELTRA_DN_NT=0 VELTRA_MTP_MCOST_Q4=1 VELTRA_ADAPT_
 
 | item | detail |
 |---|---|
-| ready-made `.vlt` downloads | the catalog has no published URL for Qwen3-30B-A3B, Qwen3.6-35B-A3B or Qwen4-35B-A3B; users convert (about 67 GiB download for Qwen3.6, about 100 GB for Qwen4) |
-| full Qwen4 conversion | the converter was ported and its plumbing tested, but the full 35B conversion (bit-identity with the development build's file, time, peak memory) was not run for this release |
+| ready-made `.vlt` downloads | the catalog has no published URL for Qwen3-30B-A3B, Qwen3.6-35B-A3B or Qwen4-35B-A3B; users convert (about 67 GiB download for Qwen3.6, about 75 GiB for Qwen4) |
+| full Qwen4 conversion | the converter was ported; a 1-layer run is byte-identical to the development build's file, but the full 35B conversion (layers 1-39, MTP block, PLE table, time, peak memory) was not run for this release |
 | `veltra convert` on native Windows for Qwen3.6 / Qwen4 | the POSIX-only `resource` import is optional (logging only); the Qwen4 converter also builds a C++ helper and loads libc; neither has been run on Windows |
 | terminal chat | `veltra run` opens the browser chat; there is no terminal REPL |
 | full-conversion timings | only a 1-layer Qwen3.6 conversion was run for the documentation (33 s, 1.2 GiB peak RSS) |

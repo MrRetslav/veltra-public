@@ -72,14 +72,14 @@ The numbers above used `VELTRA_DN_F16=1 VELTRA_DN_NT=0` (fp16 DeltaNet state); `
 ### Qwen4-35B-A3B
 
 The `qwen4` architecture, the sparse outlier residuals (`VELTRA_OUTL`) and adaptive drafting are in this tree. The engine loads the 37.54 GB R&D file and matches PyTorch on a tiny model
-(9 parity gates); `veltra convert` accepts `qwen4_moe` ([docs/CONVERSION.md](docs/CONVERSION.md)). **Caveat:** the full 35B conversion needs about 100 GB of downloads and was not run for this release,
-so the converter is verified only up to its plumbing. The R&D file `q4_35b_qk.lbt` was converted by the development build of this converter.
+(9 parity gates); `veltra convert` accepts `qwen4_moe` ([docs/CONVERSION.md](docs/CONVERSION.md)). **Caveat:** the full 35B conversion needs about 75 GiB of downloads (the 25.8 GiB GGUF and about 49 GiB of Hugging Face shards) and was not run for this release,
+so the converter is verified only for the first layer: a 1-layer run (`-- --max-layers 1`) is byte-identical to the corresponding tensors of the R&D file `q4_35b_qk.lbt`, which the development build of this converter produced.
 
 ```sh
 pip install numpy torch gguf huggingface_hub
 hf download Qwen/Qwen4-35B-A3B --include "*.json" "*.jinja" --local-dir hf/qwen4-35b-a3b
-# the unsloth UD-Q2_K_XL GGUF of Qwen4-35B-A3B, both parts, into gguf/
-build/veltra convert hf/qwen4-35b-a3b --gguf gguf/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf -o models/qwen4-35b-a3b.vlt --threads 8
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q2_K_XL/*" --local-dir gguf   # both parts, 25.8 GiB
+build/veltra convert hf/qwen4-35b-a3b --gguf gguf/UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf -o models/qwen4-35b-a3b.vlt --threads 8
 build/veltra run models/qwen4-35b-a3b.vlt --verbose
 ```
 

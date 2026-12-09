@@ -84,7 +84,7 @@ not benchmark-quiet (other servers resident). Small sample: differences under a 
 What this says: all drafting variants reproduce the non-drafting output exactly. On Qwen3.6 in exact (top-8) mode `--adaptive-draft` was about 5% **slower** than fixed `--mtp-k 6` on these prompts, and the
 n-gram extension is slower still, which matches the R&D finding that `ADAPT_NGRAM=1` is a Qwen4 setting. On Qwen4 adaptive drafting is not distinguishable from plain MTP here. The absolute numbers are lower than the
 tables above (short prompts, shared box); compare rows within this table only. In `--apex` (top-5) mode on Qwen3.6, four alternating runs (same prompts, `--mtp-k 6`) gave fixed 37.93 (first run, cold page cache) / 42.67 and `--adaptive-draft` 42.08 / 42.34 tok/s, all with identical greedy output:
-no measurable difference, which is why `veltra run` still adds `--adaptive-draft` there (`--adaptive-draft 0` removes it). In exact top-8 mode, where it was 5% slower here, you may want to pass `--adaptive-draft 0`.
+no measurable difference, which is why `veltra run` adds `--adaptive-draft` there. In exact top-8 mode, where it was about 5% slower, `veltra run` does not add it (you can still pass `--adaptive-draft`).
 
 ## R&D results (not re-measured on this tree)
 

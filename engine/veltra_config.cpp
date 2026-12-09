@@ -372,7 +372,8 @@ void add_model_defaults(const ModelFacts& f, const std::vector<std::string>& use
         const char* k = q4 ? "1" : "6";   // with --adaptive-draft this is the base length; the draft head's confidence pushes it beyond or stops early
         out->args.push_back("--mtp-k"); out->args.push_back(k); added += std::string(" --mtp-k ") + k;
     }
-    if (!has_flag(user_args, "--adaptive-draft")) { out->args.push_back("--adaptive-draft"); added += " --adaptive-draft"; }
+    // Qwen3.6 in exact (top-8) mode: --adaptive-draft measured about 5% slower than fixed --mtp-k 6 (docs/BENCHMARKS.md), so it is not added there
+    if (!has_flag(user_args, "--adaptive-draft") && !(q36 && has_flag(user_args, "--apex-exact"))) { out->args.push_back("--adaptive-draft"); added += " --adaptive-draft"; }
     // n-gram extension of the draft chain: a measured win on Qwen4 (+7.8%), slower on Qwen3.6
     out->env.push_back({"VELTRA_ADAPT_NGRAM", q4 ? "1" : "0"});
     if (!added.empty()) out->notes.push_back("model " + label + " has a native MTP block:" + added + " (same tokens as without MTP; --mtp 0 turns it off, --adaptive-draft 0 uses fixed draft lengths)");

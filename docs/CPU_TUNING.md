@@ -74,7 +74,7 @@ When the CPU, core count or RAM size differs from the fingerprint stored in conf
 | model facts | default added | note |
 |---|---|---|
 | hybrid DeltaNet + MoE with a native MTP block, Qwen3.6-35B-A3B (arch `qwen3`) | `--mtp 1 --mtp-k 6 --adaptive-draft`, `VELTRA_ADAPT_NGRAM=0` | MTP drafts do not change the generated tokens; `--mtp 0` turns them off and nothing is added; `--adaptive-draft 0` gives fixed draft lengths |
-| the same, in exact mode (`--apex-exact`) | `--moe-k 8` | `--apex-exact` alone keeps the top-6 experts of `--pareto-max`; native top-8 routing is the measured lossless setting. `--moe-k 6` gives the faster top-6 setting |
+| the same, in exact mode (`--apex-exact`) | `--moe-k 8`, **no** `--adaptive-draft` (it was 5% slower in this mode) | `--apex-exact` alone keeps the top-6 experts of `--pareto-max`; native top-8 routing is the measured lossless setting. `--moe-k 6` gives the faster top-6 setting |
 | the same with arch `qwen4` (Qwen4-35B-A3B) | `--mtp 1 --mtp-k 1 --adaptive-draft`, `VELTRA_OUTL=5`, `VELTRA_ADAPT_NGRAM=1`, `VELTRA_MTP_MCOST_Q4=1` | `VELTRA_OUTL=5` is the sparse outlier residual (it keeps quality; 6 does not, `VELTRA_OUTL=0` turns it off even with `--mtp 0`); no `--moe-k` default is added |
 | any other model | none | |
 

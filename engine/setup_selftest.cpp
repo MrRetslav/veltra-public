@@ -358,7 +358,10 @@ void test_model_awareness(Check& check) {
     check(l4.args == std::vector<std::string>({"--mtp", "1", "--adaptive-draft"}), "defaults: --apex-turbo keeps its own mtp-k");
     cfg::Launch l7;
     cfg::add_model_defaults(q36, {"--apex-exact"}, &l7);
-    check(l7.args == std::vector<std::string>({"--moe-k", "8", "--mtp", "1", "--mtp-k", "6", "--adaptive-draft"}), "defaults: --apex-exact on Qwen3.6 means native top-8 routing");
+    check(l7.args == std::vector<std::string>({"--moe-k", "8", "--mtp", "1", "--mtp-k", "6"}), "defaults: --apex-exact on Qwen3.6 means native top-8 routing and no --adaptive-draft (5% slower there)");
+    cfg::Launch l7b;
+    cfg::add_model_defaults(q36, {"--apex-exact", "--adaptive-draft"}, &l7b);
+    check(!has(l7b.args, "--adaptive-draft") && has(l7b.args, "--mtp"), "defaults: an explicit --adaptive-draft is kept in exact mode");
     cfg::Launch l8;
     cfg::add_model_defaults(q36, {"--apex-exact", "--moe-k", "6", "--mtp", "0"}, &l8);
     check(l8.args.empty(), "defaults: an explicit --moe-k wins over the exact-mode default");
@@ -372,7 +375,7 @@ void test_model_awareness(Check& check) {
     check(envv(l6, "VELTRA_OUTL") == "5" && envv(l6, "VELTRA_ADAPT_NGRAM") == "1" && envv(l6, "VELTRA_MTP_MCOST_Q4") == "1", "defaults: Qwen4 runs OUTL=5, ADAPT_NGRAM=1 and the Qwen4 verify-cost table");
     cfg::Launch l6b;
     cfg::add_model_defaults(q4, {"--apex-exact"}, &l6b);
-    check(!has(l6b.args, "--moe-k"), "defaults: --apex-exact on Qwen4 does not add --moe-k (the top-8 default is a Qwen3.6 measurement)");
+    check(!has(l6b.args, "--moe-k") && has(l6b.args, "--adaptive-draft"), "defaults: --apex-exact on Qwen4 does not add --moe-k (the top-8 default is a Qwen3.6 measurement)");
     cfg::Launch l6c;
     cfg::add_model_defaults(q4, {"--mtp", "0"}, &l6c);
     check(l6c.args.empty() && envv(l6c, "VELTRA_OUTL") == "5" && envv(l6c, "VELTRA_ADAPT_NGRAM") == "<unset>", "defaults: Qwen4 with --mtp 0 keeps only the outlier residual");
