@@ -201,6 +201,7 @@ struct LinearScratch {
     std::vector<uint8_t> tpf;    // jobs paths: per routed token, needs a second activation plane
     std::vector<NibTask> ntask;
     std::vector<float> xs;       // scaled activations
+    std::vector<int32_t> ol_idx; std::vector<float> ol_val; std::vector<int> ol_n;   // sparse outlier residual (VELTRA_OUTL): per token column/value lists
     std::vector<int8_t> q;       // quantised activations [T][k_pad]
     AlignedVec<int8_t> luts;    // [T][lut_bytes]
     std::vector<int32_t> acc;    // [T][rows_pad]

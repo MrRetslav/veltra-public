@@ -293,6 +293,10 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
         const double q4[kMtpMax + 1] = {1.0, 1.33, 1.70, 1.94, 2.30, 2.58, 2.84, 3.08};
         for (int j = 0; j <= kMtpMax; j++) mcost[j] = q4[j];
     }
+    ApexChain lchain;                         // VELTRA_MTP_LONG: longest-suffix copy proposals (shadow-calibrated on every pass)
+    double lcost[kApexChainMax + 2];          // lcost[k] = verify cost of k drafts (T = k + 1) relative to T = 1, learned online (prior = mcost, then +slope per row)
+    for (int k = 0; k <= kApexChainMax + 1; k++) lcost[k] = k <= kMtpMax ? mcost[k] : mcost[kMtpMax] + (k - kMtpMax) * std::max(0.20, mcost[kMtpMax] - mcost[kMtpMax - 1]);
+    double lcostT[kApexChainMax + 2];         // by verify length T for ApexChain::choose (cost[T], T = 1..15)
     static constexpr int kMtpB = 6;
     auto mtp_bucket = [](float p) { return p < 0.3f ? 0 : p < 0.5f ? 1 : p < 0.7f ? 2 : p < 0.85f ? 3 : p < 0.95f ? 4 : 5; };
     double mcal[kMtpMax][kMtpB], mcaln[kMtpMax][kMtpB];
@@ -315,6 +319,15 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
     static const int mtp_ngram_match = lb::env_get("MTP_NGRAM_MATCH") ? std::atoi(lb::env_get("MTP_NGRAM_MATCH")) : 0;   // min suffix-match length for a long n-gram draft (0 = off)
     static const double mtp_ngram_ema = lb::env_get("MTP_NGRAM_EMA") ? std::atof(lb::env_get("MTP_NGRAM_EMA")) : 0.0;   // only take long n-gram drafts while the online n-gram acceptance is at least this (0 = off)
     static const int mtp_ngram_max = lb::env_get("MTP_NGRAM_MAX") ? std::max(1, std::atoi(lb::env_get("MTP_NGRAM_MAX"))) : 5;   // cap on the n-gram draft length (tokens verified per pass = cap+1)
+    // Long verbatim-copy drafts inside the MTP path (VELTRA_MTP_LONG=1; default off = unchanged behaviour). The live path (--mtp) disables the APEX
+    // longest-suffix chain (chain_on needs !mtp_on), so a long copy (code edit, quote from the context) is capped at MTP_NGRAM_MAX (4) tokens and only taken
+    // for short periods. With LONG a longest-suffix match of >= MTP_LONG_MIN tokens may draft up to MTP_LONG_MAX (<= 14, so T <= 15 stays on the
+    // verify kernels) tokens. Class A: the drafts are proposals only, every emitted token comes from the verify pass (greedy argmax).
+    static const int ml_on = lb::env_get("MTP_LONG") ? std::atoi(lb::env_get("MTP_LONG")) : 0;
+    static const int ml_min = lb::env_get("MTP_LONG_MIN") ? std::max(2, std::atoi(lb::env_get("MTP_LONG_MIN"))) : 8;
+    static const int ml_max = lb::env_get("MTP_LONG_MAX") ? std::clamp(std::atoi(lb::env_get("MTP_LONG_MAX")), 2, (int)kApexChainMax) : (int)kApexChainMax;
+    static const double ml_gain = lb::env_get("MTP_LONG_GAIN") ? std::atof(lb::env_get("MTP_LONG_GAIN")) : 1.10;   // long draft must beat the current plan by this factor (expected tokens per unit cost)
+    static const bool ml_trace = lb::env_get("MTP_LONG_TRACE") != nullptr;
     static const int mtp_ngram_period = lb::env_get("MTP_NGRAM_PERIOD") ? std::atoi(lb::env_get("MTP_NGRAM_PERIOD")) : 0;   // only take a long n-gram draft when the match period S-e is at most this (0 = off)
     static const double mtp_gate = lb::env_get("MTP_GATE") ? std::atof(lb::env_get("MTP_GATE")) : 1.0;   // accountant break-even gain for taking the 1st draft (lower = draft more; 1.0 = default)
     RestIndex* ridx = rest_on ? rest_index() : nullptr;
@@ -335,7 +348,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
     std::unique_ptr<ApexDtc> dtc;   // LB_APEX_DTC=1: diff-tracking copy drafts (apex_dtc.h); null = the plain copy drafts
     if (chain_on && apex_dtc_wanted() && apex_dtc_tok().piece && apex_dtc_tok().encode) dtc = std::make_unique<ApexDtc>((size_t)P);
     std::vector<int> dtc_buf;
-    std::vector<float> logits((size_t)(std::max(kmax_total, chain_on ? aco.kmax : 0) + 1) * V);
+    std::vector<float> logits((size_t)(std::max({kmax_total, chain_on ? aco.kmax : 0, (mtp_on && ml_on) ? ml_max : 0}) + 1) * V);
     std::vector<float> p, q;
     st.finish_reason = "length";
     EagleGate egate;
@@ -480,6 +493,8 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
             }
             st.rest_draft_s += secs(t_d0, Clock::now());
         }
+        ApexChain::Prop lprop;   // VELTRA_MTP_LONG proposal of this pass (m = 0: none)
+        bool l_used = false;
         if (mtp_on) {
             const int kcap_lim = mtp_fixed >= 0 ? std::min(so.mtp_k, mtp_fixed) : so.mtp_k;
             const int kcap = std::max(0, std::min({kcap_lim, kMtpMax, kmax_total, room - 1, opt.max_new_tokens - st.generated_tokens - 1}));
@@ -542,6 +557,26 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
                             for (int t : ext) drafts.push_back(t);
                             m_ng = (int)ext.size();
                         }
+                    }
+                }
+            }
+            if (ml_on && mtp_fixed < 0 && !mt.empty()) {
+                lchain.index(ctx);
+                const int kcl = std::max(0, std::min({ml_max, room - 1, opt.max_new_tokens - st.generated_tokens - 1}));
+                if (kcl >= 2) lprop = lchain.propose(ctx, kcl);
+                if (lprop.m >= ml_min) {
+                    for (int t = 1; t <= kApexChainMax + 1; t++) lcostT[t] = lcost[t - 1];
+                    const int kl = lchain.choose(lprop, kcl, lcostT);
+                    const int cur = (int)drafts.size();
+                    double e_cur = 1.0, pr = 1.0;   // expected tokens of the plan made above (MTP bucket acceptance; unknown steps 0.6)
+                    for (int j = 0; j < cur; j++) { pr *= (j < kMtpMax && md[j] >= 0) ? mcal[j][mb[j]] : 0.6; e_cur += pr; }
+                    const double g_cur = e_cur / lcost[std::min(cur, kApexChainMax)];
+                    const double g_long = kl > 0 ? lchain.expected(lprop, kl) / lcost[kl] : 0.0;
+                    if (ml_trace) std::fprintf(stderr, "MTP_LONG n=%d m=%d kl=%d cur=%d g_cur=%.3f g_long=%.3f\n", n, lprop.m, kl, cur, g_cur, g_long);
+                    if (kl >= 2 && kl > cur && g_long > ml_gain * g_cur) {
+                        drafts.assign(lprop.tok, lprop.tok + kl);
+                        m_ng = kl;
+                        l_used = true;
                     }
                 }
             }
@@ -690,14 +725,14 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
         } else if (tree_audit && mtp_on) {
             m_.set_tree_capture(true);
         }
-        if (mtp_on && Kd >= 1) {
+        if (mtp_on && Kd >= 1 && !l_used) {
             float reach[kMtpMax + 2];
             reach[0] = 1.0f;
             for (int i = 0; i < Kd && i < kMtpMax; i++) reach[i + 1] = reach[i] * std::clamp(mp[i], 0.f, 1.f);
             m_.set_verify_reach(reach, std::min(Kd, kMtpMax) + 1);
         }
         m_.forward(in.data(), Kd + 1, n, vo, logits.data());
-        if (mtp_on && Kd >= 1) m_.set_verify_reach(nullptr, 0);
+        if (mtp_on && Kd >= 1 && !l_used) m_.set_verify_reach(nullptr, 0);
         if (mtp_drift && mtp_on && md_passes > 0) {
         std::fprintf(stderr, "MTP_DRIFT {\"passes\":%ld,\"avg_k\":%.3f,\"pred_acc_p\":%.3f,\"act_acc_p\":%.3f,\"d1_pct\":%.1f,\"d2_pct\":%.1f,\"d3_pct\":%.1f,\"miss_tot\":%ld,\"miss_r2_pct\":%.1f}\n",
                      md_passes, md_k_sum / md_passes, md_pred_acc / md_passes, md_actual_acc / md_passes,
@@ -842,6 +877,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
             }
         }
         if (chain_on && !emit.empty()) chain.learn(cprop, emit.data(), (int)emit.size());
+        if (ml_on && lprop.m >= 2 && !emit.empty()) lchain.learn(lprop, emit.data(), (int)emit.size());
         if (mtp_on) {   // rows 0..accepted of the verify pass are real positions n..n+accepted: queue them as MTP entries (next token = emit[j])
             if (mstart + (int)mt.size() != n) fail("MTP: pending entries out of sync");
             const float* xr = m_.resid_buf();
@@ -861,7 +897,8 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
                 mbase = 0.85 * mbase + 0.15 * verify_ms;
             } else {
                 const int kd_c = std::min(Kd, kMtpMax);
-                mcost[kd_c] = 0.85 * mcost[kd_c] + 0.15 * std::clamp(verify_ms / mbase, 1.05, 3.5);
+                if (!ml_on || Kd <= kMtpMax) mcost[kd_c] = 0.85 * mcost[kd_c] + 0.15 * std::clamp(verify_ms / mbase, 1.05, 3.5);
+                if (ml_on && Kd <= kApexChainMax) lcost[Kd] = 0.85 * lcost[Kd] + 0.15 * std::clamp(verify_ms / mbase, 1.05, 8.0);
             }
             if (mtp_trace) std::fprintf(stderr, "MTP_TRACE n=%d k=%d acc=%d d=%d,%d,%d p=%.2f,%.2f,%.2f emit0=%d ms=%.1f c1=%.2f c2=%.2f c3=%.2f dc=%.3f\n",
                                         n, Kd, accepted, md[0], md[1], md[2], mp[0], md[1] >= 0 ? mp[1] : 0.f, md[2] >= 0 ? mp[2] : 0.f, emit[0], verify_ms,

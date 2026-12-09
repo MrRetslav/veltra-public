@@ -359,6 +359,80 @@ float quantize_activations_i8_amax(const float* x, int n, int k_pad, int8_t* q, 
 
 #if defined(__x86_64__) || defined(_M_X64)
 __attribute__((target("avx2,fma")))
+static int outlier_scan_avx2(const float* x, int n, float thr, int cap, int32_t* oi, float* ov, float* a2o, float* ss2o) {
+    const __m256 absm = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff)), vthr = _mm256_set1_ps(thr);
+    __m256 a2v = _mm256_setzero_ps(), ssv = a2v;
+    int cnt = 0, i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 v = _mm256_loadu_ps(x + i), av = _mm256_and_ps(v, absm);
+        const __m256 m = _mm256_cmp_ps(av, vthr, _CMP_GT_OQ);
+        const int mm = _mm256_movemask_ps(m);
+        const __m256 xm = _mm256_andnot_ps(m, v);
+        a2v = _mm256_max_ps(a2v, _mm256_and_ps(xm, absm));
+        ssv = _mm256_fmadd_ps(xm, xm, ssv);
+        if (mm) {
+            for (int b = 0; b < 8; b++) if (mm & (1 << b)) { if (cnt >= cap) return -1; oi[cnt] = i + b; ov[cnt] = x[i + b]; cnt++; }
+        }
+    }
+    alignas(32) float ta[8], ts[8];
+    _mm256_store_ps(ta, a2v); _mm256_store_ps(ts, ssv);
+    float a2 = 0.f, ss2 = 0.f;
+    for (int k = 0; k < 8; k++) { a2 = std::max(a2, ta[k]); ss2 += ts[k]; }
+    for (; i < n; i++) {
+        const float v = x[i];
+        if (std::fabs(v) > thr) { if (cnt >= cap) return -1; oi[cnt] = i; ov[cnt] = v; cnt++; }
+        else { a2 = std::max(a2, std::fabs(v)); ss2 += v * v; }
+    }
+    *a2o = a2; *ss2o = ss2;
+    return cnt;
+}
+__attribute__((target("avx2,fma,f16c")))
+static void nib_outlier_acc_avx2(const uint8_t* wt, const uint16_t* g16, const float* g32, int rows, int off, int sh, float val, float* acc) {
+    alignas(16) uint8_t b[64];
+    if (rows < 64) std::memset(b, 0, sizeof b);
+    for (int r = 0; r < rows; r++) b[r] = wt[r * 64 + off];
+    const __m256 vv = _mm256_set1_ps(val), c75 = _mm256_set1_ps(7.5f);
+    const __m128i shv = _mm_cvtsi32_si128(sh), m0f = _mm_set1_epi8(15);
+    for (int c = 0; c < 8; c++) {
+        const __m128i bb = _mm_and_si128(_mm_srl_epi16(_mm_loadl_epi64((const __m128i*)(b + 8 * c)), shv), m0f);
+        const __m256 w = _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(bb)), c75);
+        const __m256 g = g16 ? _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(g16 + 8 * c))) : _mm256_mul_ps(_mm256_loadu_ps(g32 + 8 * c), _mm256_set1_ps(2.f));
+        _mm256_storeu_ps(acc + 8 * c, _mm256_fmadd_ps(_mm256_mul_ps(vv, w), g, _mm256_loadu_ps(acc + 8 * c)));
+    }
+}
+#endif
+int outlier_scan(const float* x, int n, float thr, int cap, int32_t* oi, float* ov, float* a2o, float* ss2o) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (x86_caps().avx2) return outlier_scan_avx2(x, n, thr, cap, oi, ov, a2o, ss2o);
+#endif
+    int cnt = 0; float a2 = 0.f, ss2 = 0.f;
+    for (int i = 0; i < n; i++) {
+        const float v = x[i];
+        if (std::fabs(v) > thr) { if (cnt >= cap) return -1; oi[cnt] = i; ov[cnt] = v; cnt++; }
+        else { a2 = std::max(a2, std::fabs(v)); ss2 += v * v; }
+    }
+    *a2o = a2; *ss2o = ss2;
+    return cnt;
+}
+static inline float nib_h2f(uint16_t h) {
+    const uint32_t s = (uint32_t)(h & 0x8000) << 16; uint32_t e = (h >> 10) & 0x1f, m = h & 0x3ff, o;
+    if (e == 0) { if (m == 0) o = s; else { e = 1; while (!(m & 0x400)) { m <<= 1; e--; } m &= 0x3ff; o = s | ((e + 112) << 23) | (m << 13); } }
+    else if (e == 31) o = s | 0x7f800000u | (m << 13);
+    else o = s | ((e + 112) << 23) | (m << 13);
+    float f; std::memcpy(&f, &o, 4); return f;
+}
+void nib_outlier_acc(const uint8_t* wt, const uint16_t* g16, const float* g32, int rows, int off, int sh, float val, float* acc) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (x86_caps().avx2) { nib_outlier_acc_avx2(wt, g16, g32, rows, off, sh, val, acc); return; }
+#endif
+    for (int r = 0; r < rows; r++) {
+        const float w = (float)((wt[r * 64 + off] >> sh) & 15) - 7.5f;
+        acc[r] += val * w * (g16 ? nib_h2f(g16[r]) : 2.f * g32[r]);
+    }
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx2,fma")))
 static void absmax_sumsq_avx2(const float* x, int n, float* amax, float* sumsq) {
     const __m256 mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
     __m256 m = _mm256_setzero_ps(), a0 = m, a1 = m;

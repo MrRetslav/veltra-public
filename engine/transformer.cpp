@@ -2166,7 +2166,8 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
     moe_uniq_last_ = 0;
     DgFwd dg_fwd(T, &moe_uniq_last_);
     if (start + T > kv_.max_seq) fail("context length exceeded (" + std::to_string(start + T) + " > " + std::to_string(kv_.max_seq) + ")");
-    pool_.set_wide(T >= 16);   // exp_42: LB_PREFILL_THREADS (prefill-sized forwards only)
+    static const int ss_wide = lb::env_get("SS_WIDE") ? std::max(2, std::atoi(lb::env_get("SS_WIDE"))) : 16;   // VELTRA_SS_WIDE=N: verify batches of T >= N rows already use the wide pool (kernels still switch at T >= 16)
+    pool_.set_wide(T >= std::min(16, ss_wide));   // exp_42: LB_PREFILL_THREADS (prefill-sized forwards only)
     if (hybrid_) hyb_begin(start, T, o);   // DeltaNet state: commit / roll back the pending chain so that it sits at `start`
     const bool use_hc = cfg_.has_hc();
     const int C = use_hc ? cfg_.hc_count : 1, CH = C * H;

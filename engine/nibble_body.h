@@ -7,6 +7,8 @@ NB_AVX2 __attribute__((noinline)) static void nb_rb_avx2_impl(const NibView& v, 
     const int nt = v.ntile;
     alignas(32) float acc[TG][8][8];
     std::memset(acc, 0, sizeof acc);
+    int opos[TG];
+    for (int k = 0; k < TG; k++) opos[k] = 0;
     const __m256i m0f = _mm256_set1_epi8(15), ones = _mm256_set1_epi16(1);
     const __m256 vhalf = _mm256_set1_ps(0.5f);
     const uint8_t* wb = v.w + (size_t)rb * nt * kNibTileBytes;
@@ -45,6 +47,34 @@ NB_AVX2 __attribute__((noinline)) static void nb_rb_avx2_impl(const NibView& v, 
                 const __m256i z = _mm256_sub_epi32(_mm256_slli_epi32(nb_red8(s[k]), 1), _mm256_set1_epi32(a15[k]));
                 const __m256 gv = HAS_SS ? _mm256_mul_ps(gv0, _mm256_set1_ps(ssk[k])) : gv0;
                 _mm256_store_ps(acc[k][rg], _mm256_fmadd_ps(_mm256_cvtepi32_ps(z), gv, _mm256_load_ps(acc[k][rg])));
+            }
+        }
+        if (v.ol) {   // sparse outlier residual of the slots handled here (columns of this tile), dequantised from the L1-resident tile
+            const NibOl& O = *v.ol;
+            const int tg = t + v.ol_t0;
+            for (int k = 0; k < TG; k++) {
+                const int e = e0 + k;
+                if (e >= O.nslots) continue;
+                const int cnt = O.cnt[e];
+                if (!cnt) continue;
+                const int32_t* oi = O.idx + (size_t)e * O.cap; const float* ov = O.val + (size_t)e * O.cap;
+                int p = opos[k];
+                while (p < cnt && (oi[p] >> 7) < tg) p++;
+                while (p < cnt && (oi[p] >> 7) == tg) {
+                    const int kk = oi[p] & 127, qu = kk >> 5, off = (qu & 1) * 32 + (kk & 31), sh = (qu >> 1) * 4;
+                    alignas(16) uint8_t bq[64];
+                    for (int r = 0; r < 64; r++) bq[r] = wt[r * 64 + off];
+                    const __m256 vs2 = _mm256_set1_ps(2.f * ov[p] * O.inv[e]);
+                    const __m128i shv = _mm_cvtsi32_si128(sh), m15 = _mm_set1_epi8(15);
+                    for (int rg = 0; rg < 8; rg++) {
+                        const __m128i qq = _mm_and_si128(_mm_srl_epi16(_mm_loadl_epi64((const __m128i*)(bq + rg * 8)), shv), m15);
+                        const __m256 w = _mm256_sub_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(qq)), _mm256_set1_ps(7.5f));
+                        const __m256 gv0 = F16_GS ? _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(g16 + rg * 8))), vhalf) : _mm256_loadu_ps(g + rg * 8);
+                        _mm256_store_ps(acc[k][rg], _mm256_fmadd_ps(_mm256_mul_ps(gv0, vs2), w, _mm256_load_ps(acc[k][rg])));
+                    }
+                    p++;
+                }
+                opos[k] = p;
             }
         }
     }
