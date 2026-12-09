@@ -6,14 +6,14 @@ Veltra runs its own weight file, `.vlt` (the older name `.lbt` is the same layou
 veltra convert <hf_dir> -o models/<name>.vlt [--gguf FILE] [--gguf-py DIR] [--threads N] [--name NAME] [--force] [-- extra converter flags]
 ```
 
-`<hf_dir>` is a folder with `config.json`, the tokenizer files and `*.safetensors` (for example from `hf download`). The converter is chosen from `model_type` in `config.json`:
+`<hf_dir>` is a folder with `config.json`, the tokenizer files and `*.safetensors` (for example from `hf download`); for Qwen4 only the small `*.json` / `*.jinja` files are needed (below). The converter is chosen from `model_type` in `config.json`:
 
 | `model_type` | models | converter | needs | platform | verified in this repo |
 |---|---|---|---|---|---|
 | `qwen3` | Qwen3-0.6B, 1.7B, 4B, 8B (dense) | built into `veltra`, no Python | nothing else | Linux, Windows | yes: used by `veltra setup` for the catalog models |
 | `qwen3_moe` | Qwen3-30B-A3B-Instruct-2507 | `python/export_qwen3_moe_stream.py` (nibble INT4 experts, `n4`) | Python with `numpy`, `torch` | Linux, macOS (Windows untested) | routing and the shared code path are tested; **a full 30B conversion was not run for this document** |
 | `qwen3_5_moe` | Qwen3.6-35B-A3B | `python/export_qwen36_stream.py` | Python with `numpy`, `torch`, `gguf`; the unsloth `UD-Q2_K_XL` GGUF | Linux (tested); macOS and Windows untested | plumbing run end-to-end on 1 layer (below); a full conversion was not re-run for this document |
-| `qwen4` | Qwen4-35B-A3B | not in this release | | | `veltra convert` stops with exit code 5 and a message; see [TODO_PORT_TO_PUBLIC.md](../TODO_PORT_TO_PUBLIC.md) |
+| `qwen4_moe` | Qwen4-35B-A3B | `python/export_qwen4_stream.py` | Python with `numpy`, `torch`, `gguf`; a C++ compiler (`c++`); the unsloth `UD-Q2_K_XL` GGUF (both parts); network access to Hugging Face | Linux only | **plumbing only**: routing, the command line, the Q4_K helper build and the parity gates on a tiny model; the full conversion needs about 100 GB of downloads and was not run for this release (below) |
 
 Anything else ends with exit code 5 and the list of supported types. Exit codes: 0 ok, 1 error, 2 usage, 5 model problem (unsupported type, missing files, not enough disk).
 
@@ -87,15 +87,42 @@ python python/export_qwen3_moe_qk.py --gguf Qwen3-30B-A3B-Instruct-2507-UD-Q2_K_
 
 ## Qwen4-35B-A3B
 
-Not supported by this release. The Qwen4 results in the README come from a development build whose architecture (`qwen4`) the public engine cannot load, and `veltra convert` rejects it.
-What is missing is listed in [TODO_PORT_TO_PUBLIC.md](../TODO_PORT_TO_PUBLIC.md).
+Architecture `qwen4`: four residual streams with gated mixing (hyper-connections), a 20B-parameter per-layer-embedding n-gram table, sparse attention, Gated DeltaNet, 256 experts and a native MTP block.
+The tensor layout is [qwen4_35b_contract.md](qwen4_35b_contract.md).
+
+```sh
+pip install numpy torch gguf huggingface_hub
+hf download Qwen/Qwen4-35B-A3B --include "*.json" "*.jinja" --local-dir hf/qwen4-35b-a3b
+hf download <the unsloth GGUF repository of Qwen4-35B-A3B> --include "*UD-Q2_K_XL*" --local-dir gguf   # both parts, 00001-of-00002 and 00002-of-00002
+veltra convert hf/qwen4-35b-a3b --gguf gguf/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf -o models/qwen4-35b-a3b.vlt --threads 8
+veltra run models/qwen4-35b-a3b.vlt --verbose
+```
+
+What the converter does (`python/export_qwen4_stream.py`):
+
+- **Routed experts** come from the GGUF: IQ3_XXS, IQ4_XS and Q4_K tensors are copied bit-exact; the 24 `down` tensors that are IQ3_S are re-quantised to Q4_K (with a small C++ helper that it compiles
+  with `c++`, or `-- --q4k-so FILE`), so every expert of all 40 layers is a Q4_K-family tensor the APEX kernels can use.
+- **Dense weights** (attention, DeltaNet, embeddings, head, hyper-connection mixers) come from the Hugging Face BF16 shards, converted to 4-bit `.n4`. Shards 31-33 are downloaded whole into
+  `<output folder>/qwen4_tmp`; the others are read with HTTP range requests. `VELTRA_QWEN4_BASE_URL` points the downloads at a mirror. A shard that is already in `<hf_dir>` or `qwen4_tmp` is used as it is.
+- **PLE table** (the 20B n-gram embedding): downloaded one Hugging Face shard at a time, quantised per row to INT8 with an F16 scale (about 20.8 GiB), and the shard it downloaded is deleted again.
+- **MTP block**: included.
+
+The output is about 35 GiB (the file used for all Qwen4 numbers is 37.54 GB = 34.96 GiB). `veltra convert` checks 36 GiB free in the output folder; the scratch folder comes on top. Extra converter flags go after `--`
+(`--expert-window N`, `--clips-n4 LIST`, `--tmp-dl DIR`, `--q4k-so FILE`; `python python/export_qwen4_stream.py --help`).
+
+**What was and was not verified for this release.** The converter was ported from the development build that produced the 37.54 GB file and was generalised (no fixed server paths; folders and the GGUF are
+arguments). Checked: `veltra convert` accepts `qwen4_moe`, rejects a folder without `model.safetensors.index.json` / `tokenizer.json` and a missing `--gguf`, builds the converter command and the Q4_K helper
+(run on Linux, 9 December 2026), and the engine passes its 9 parity gates against PyTorch goldens on a tiny `qwen4_moe` model (`veltra-qwen4-parity`, `scripts/verify_qwen4_parity.py`, see
+[qwen4_35b_contract.md](qwen4_35b_contract.md)). **Not run:** the full 35B conversion (about 100 GB of downloads), so its time, peak memory and bit-identity with the development build's file are not
+claimed. If you run it, the output should have `arch qwen4`, 40 layers and about 35 GiB.
 
 ## Troubleshooting
 
 | message | cause and fix |
 |---|---|
 | `the converter needs python3 with these packages: numpy, torch` | `pip install numpy torch gguf`; point `VELTRA_PYTHON` at the interpreter that has them |
-| `Qwen3.6 needs --gguf ...` | pass the `UD-Q2_K_XL` GGUF; it supplies the routed experts |
+| `Qwen3.6 needs --gguf ...` / `Qwen4 needs --gguf ...` | pass the `UD-Q2_K_XL` GGUF (for Qwen4 its first part); it supplies the routed experts |
+| `'...' needs model.safetensors.index.json and tokenizer.json` | the Qwen4 folder only needs the small files: `hf download Qwen/Qwen4-35B-A3B --include "*.json" "*.jinja"` |
 | `no *.safetensors files in ...` | the download is incomplete or `<hf_dir>` is the wrong folder |
 | `only X GiB free in ..., up to Y GiB needed` | free space or use another output folder; `--force` skips the check if you know better |
 | `the Python converters were not found` | run from a source checkout, or set `VELTRA_PYTHON_DIR` to the `python/` folder |

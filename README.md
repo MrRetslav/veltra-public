@@ -4,7 +4,7 @@
 
 **Two companies, one mission: big AI models, fast, on your own CPU. No GPU, no cloud, your data stays with you.**
 
-C++20 CPU inference engine for Hybrid DeltaNet + Mixture-of-Experts language models. Runs `Qwen3.6-35B-A3B`, `Qwen3-30B-A3B` and dense `Qwen3` (0.6B-8B) today; `Qwen4-35B-A3B` is still in development and not in this repository ([details](#qwen4-35b-a3b)). Memory-mapped `.vlt` / `.lbt` weights, hand-written AVX2 / AVX-512 / NEON kernels (only x86 is benchmarked), native Multi-Token Prediction (MTP) & speculative decoding, an OpenAI-compatible HTTP server, and a Windows desktop app (Dutch interface).
+C++20 CPU inference engine for Hybrid DeltaNet + Mixture-of-Experts language models. Runs `Qwen3.6-35B-A3B`, `Qwen3-30B-A3B` and dense `Qwen3` (0.6B-8B) today; `Qwen4-35B-A3B` runs too, with a converter that has not been run end to end yet ([details](#qwen4-35b-a3b)). Memory-mapped `.vlt` / `.lbt` weights, hand-written AVX2 / AVX-512 / NEON kernels (only x86 is benchmarked), native Multi-Token Prediction (MTP) & speculative decoding, an OpenAI-compatible HTTP server, and a Windows desktop app (Dutch interface).
 
 Apache-2.0 · no model weights included ([model card](MODEL_CARD.md)) · [third-party notices](THIRD_PARTY_NOTICES.md)
 
@@ -71,9 +71,22 @@ The numbers above used `VELTRA_DN_F16=1 VELTRA_DN_NT=0` (fp16 DeltaNet state); `
 
 ### Qwen4-35B-A3B
 
-**Not yet possible with this repository.** The Qwen4 results below come from a development build; its `qwen4` architecture, the sparse outlier residuals and the adaptive drafting are not
-in this source tree, and `veltra convert` rejects the checkpoint with a clear message. What has to be ported, with the R&D numbers labelled as such, is listed in
-[TODO_PORT_TO_PUBLIC.md](TODO_PORT_TO_PUBLIC.md). Everything else on this page runs.
+The `qwen4` architecture, the sparse outlier residuals (`VELTRA_OUTL`) and adaptive drafting are in this tree. The engine loads the 37.54 GB R&D file and matches PyTorch on a tiny model
+(9 parity gates); `veltra convert` accepts `qwen4_moe` ([docs/CONVERSION.md](docs/CONVERSION.md)). **Caveat:** the full 35B conversion needs about 100 GB of downloads and was not run for this release,
+so the converter is verified only up to its plumbing. The R&D file `q4_35b_qk.lbt` was converted by the development build of this converter.
+
+```sh
+pip install numpy torch gguf huggingface_hub
+hf download Qwen/Qwen4-35B-A3B --include "*.json" "*.jinja" --local-dir hf/qwen4-35b-a3b
+# the unsloth UD-Q2_K_XL GGUF of Qwen4-35B-A3B, both parts, into gguf/
+build/veltra convert hf/qwen4-35b-a3b --gguf gguf/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf -o models/qwen4-35b-a3b.vlt --threads 8
+build/veltra run models/qwen4-35b-a3b.vlt --verbose
+```
+
+`veltra run` starts it with `--mtp 1 --mtp-k 1 --adaptive-draft`, `VELTRA_OUTL=5`, `VELTRA_ADAPT_NGRAM=1` and `VELTRA_MTP_MCOST_Q4=1` (flags and variables you set always win). The file is about 35 GiB and needs about 40 GiB of RAM
+to stay in memory. Measured on this tree (reference machine, 9 December 2026, 4 prompts x 192 tokens, one run per configuration, other jobs idle): 19.98 tok/s without MTP, 27.19 with `--mtp 1 --mtp-k 1`,
+27.37 with `--adaptive-draft`, 27.71 with `--adaptive-draft` + `VELTRA_ADAPT_NGRAM=1`; the greedy output was identical in all four (4/4 MD5, same configuration without drafting as the reference). The gain of adaptive drafting over
+plain MTP here (+0.7% / +1.9%) is within run-to-run noise; the R&D report (+7.8% for the n-gram extension) was not reproduced on these short prompts.
 
 ## Hardware requirements
 
@@ -84,7 +97,7 @@ in this source tree, and `veltra convert` rejects the checkpoint with a clear me
 | Qwen3-8B | 4.92 GiB | 7.9 GiB | not measured in this release |
 | Qwen3-30B-A3B (Instruct-2507, `q30b_qk`) | 11.14 GiB | 14.1 GiB | 19.5 tok/s default, 34.5 `--apex` ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)) |
 | Qwen3.6-35B-A3B | 11.90 GiB | 14.9 GiB | 18.74 plain, 44.74 top-8 + MTP, 52.16 `--apex` + MTP |
-| Qwen4-35B-A3B | not in this release | | |
+| Qwen4-35B-A3B | 34.96 GiB | about 38 GiB | 27.7 tok/s (4 prompts, this tree); R&D 32.32 average |
 
 - **RAM:** the model is memory-mapped. If the file plus 1 GiB does not fit in the free RAM, `veltra` warns that it will page from disk (far slower); with less than 3 GiB to spare it warns that it is tight.
   In practice: 16 GB of total RAM is usually not enough for the 30B/35B models, 24 GB is workable and 32 GB comfortable. This is derived from the check, not measured on those machines; all benchmarks ran with 128 GB.
@@ -100,12 +113,12 @@ in this source tree, and `veltra convert` rejects the checkpoint with a clear me
 - **Native top-8 routing + MTP (`--apex-exact --moe-k 8 --mtp 1 --mtp-k 6`):** 44.74 tok/s average / 49.68 peak (3.60x llama.cpp, 35.74 tok/s mixed real-world chat). Output is token-identical to the same configuration with `--mtp 0`
   (6/6 checks); that is parity of MTP drafting, not parity with the original model.
 - **Engine pieces in this tree:** `--mtp-k` up to 7 with L3-resident draft screening (`MTP_SCREEN_V`), batched `f16` DeltaNet state (`VELTRA_DN_F16=1`) with batch-aware non-temporal stores (`VELTRA_DN_NT`), zero-copy rollback of the DeltaNet state and
-  hybrid prompt caching. The 0.3.0 notes also named `NIB_MULTI`, `IQ3_IDX`, `QPAD` and `OUTL`; there is no source for those names in this tree, see [TODO_PORT_TO_PUBLIC.md](TODO_PORT_TO_PUBLIC.md) and the [CHANGELOG](CHANGELOG.md).
-- **Qwen4-35B-A3B** results (32.88 tok/s single-stream, 74.9 tok/s 16-stream) are R&D numbers from a development build, see below.
+  hybrid prompt caching, `VELTRA_OUTL` sparse outlier residuals, `QPAD`, `--adaptive-draft`. `NIB_MULTI` (named in the 0.3.0 notes) is still not in this tree, see [TODO_PORT_TO_PUBLIC.md](TODO_PORT_TO_PUBLIC.md) and the [CHANGELOG](CHANGELOG.md).
+- **Qwen4-35B-A3B** results (32.88 tok/s single-stream, 74.9 tok/s 16-stream) are R&D numbers from the development build; the code is now in this tree but they were not re-measured, see below.
 
 ![Veltra APEX v0.3 Benchmark Overview](docs/assets/apex_v03/00_veltra_reddit_hero_card.png)
 
-*The picture above also shows Qwen4 numbers; those are R&D results (not in this repository).*
+*The picture above also shows Qwen4 numbers; those are R&D results (code now in this repository, numbers not re-measured).*
 
 ## Benchmarks
 
@@ -149,10 +162,10 @@ in this source tree, and `veltra convert` rejects the checkpoint with a clear me
 > - **Why Native Top-8 PPL is `8.7787` vs `llama.cpp` `8.0049`:** Verified 4×512 ablation confirms `VELTRA_DN_F16=1`, `int8` KV cache, and CREST add zero PPL penalty; the `+0.77` delta comes from converting non-expert dense projections (`attn` / `deltanet` / `shexp`) from `Q5_K`/`Q6_K`/`Q8_0` to 4-bit `.n4`.
 > - **Why `--apex` Top-5 (`9.5453`) nearly matches `--moe-k 6` (`9.5338`, `+0.0115`):** `--apex` applies `rc3_nrm=6` (router weight renormalization over the top-6 probability mass), preserving output quality at top-5 expert bandwidth while saving ~500 MB RSS and gaining +8.5% AGY decode speed.
 
-#### Qwen4-35B-A3B Heavy Class (`37.54 GB`) - R&D, not in this repository
+#### Qwen4-35B-A3B Heavy Class (`37.54 GB`) - R&D numbers, not re-measured on this tree
 
-These numbers were measured on a development build whose `qwen4` architecture and `OUTL=5` sparse outlier residuals are not in this source tree; they cannot be reproduced with it
-([TODO_PORT_TO_PUBLIC.md](TODO_PORT_TO_PUBLIC.md)).
+These numbers were measured on the development build. Its `qwen4` architecture, `OUTL=5` and the batching code are now in this source tree, but the table was not re-measured on it
+([TODO_PORT_TO_PUBLIC.md](TODO_PORT_TO_PUBLIC.md)); batched serving is `--batch-sched N` (default off).
 
 | Mode (`OUTL=5 + batched f16 DeltaNet + batch-aware NT`) | Throughput (tok/s) | Notes |
 |---|---:|---|
@@ -213,7 +226,7 @@ Prompts of 63 / 524 / 2088 tokens. Qwen3-30B-A3B, AMD Ryzen 9 3900, CPU only, 8 
 | Standard mode, x86 kernels, speculative decoding, OpenAI-compatible server | working, measured |
 | Qwen3.6-35B-A3B (`--apex`, `--apex-exact`, native MTP, f16 DeltaNet) | working, measured on the 0.3.0 release |
 | Qwen3-30B-A3B (`--apex`, `--apex-exact`) | working, measured (v0.2); `--apex` needs the EAGLE-3 drafter file |
-| Qwen4-35B-A3B | **not in this repository**; R&D numbers only ([TODO_PORT_TO_PUBLIC.md](TODO_PORT_TO_PUBLIC.md)) |
+| Qwen4-35B-A3B | engine and `veltra convert` in this tree; engine verified on a tiny model and on the R&D file (greedy parity), **full conversion not run**; throughput table is R&D |
 | `--apex` | changes answers (top-5 experts); off by default |
 | `--pareto-max` | beta, off by default, changes answers |
 | ARM (NEON) kernels | compile-checked only |
