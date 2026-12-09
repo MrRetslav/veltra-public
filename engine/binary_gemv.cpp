@@ -337,6 +337,26 @@ float quantize_activations_i8(const float* x, int n, int k_pad, int8_t* q) {
     return scale;
 }
 
+float quantize_activations_i8_amax(const float* x, int n, int k_pad, int8_t* q, float amax) {
+    const float scale = amax > 0.f ? amax / 127.f : 1.f;
+    const float inv = amax > 0.f ? 127.f / amax : 0.f;
+#if defined(__aarch64__) || defined(_M_ARM64)
+    quant_neon(x, n, inv, q);
+#elif defined(__x86_64__) || defined(_M_X64)
+    if (x86_caps().avx2) quant_avx2(x, n, inv, q);
+    else
+#endif
+    {
+        for (int i = 0; i < n; i++) {
+            float v = std::nearbyint(x[i] * inv);
+            v = std::min(127.f, std::max(-127.f, v));
+            q[i] = (int8_t)v;
+        }
+    }
+    for (int i = n; i < k_pad; i++) q[i] = 0;
+    return scale;
+}
+
 #if defined(__x86_64__) || defined(_M_X64)
 __attribute__((target("avx2,fma")))
 static void absmax_sumsq_avx2(const float* x, int n, float* amax, float* sumsq) {

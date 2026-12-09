@@ -65,6 +65,9 @@ void unpack_lut_to_bits(const uint8_t* lut, int rows, int cols, uint64_t* bits);
 // Per-token symmetric INT8 quantisation. q is written with k_pad entries (zero padded).
 // Returns the scale (x ~= q * scale).
 float quantize_activations_i8(const float* x, int n, int k_pad, int8_t* q);
+// Same result as quantize_activations_i8, but reuses a caller-computed amax = max|x| (bit-identical:
+// the max is order-independent). Lets callers that already ran absmax_sumsq skip a redundant full pass.
+float quantize_activations_i8_amax(const float* x, int n, int k_pad, int8_t* q, float amax);
 // exp_42: one tile (n values, n % 8 == 0 for the SIMD path) of the per-tile prefill quantisation: returns the scale amax / 127 (0 if amax == 0), q = nearbyint(x * 127 / amax) (unclamped, |q| <= 127),
 // *sum = sum of q. Bit-identical to the scalar loop it replaces (nibble_forward_multi, tile mode).
 float quantize_tile_i8(const float* x, int n, int8_t* q, int32_t* sum);

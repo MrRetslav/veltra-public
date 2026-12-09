@@ -644,6 +644,7 @@ static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, con
     const int n = ws[0]->n, ntile = ws[0]->n / kTileK;
     const bool tile_act = g_nib_act_tile || s.tile_act;
     float slot_scale[2 * kMaxSub];
+    float amax_t[kMaxSub];   // per-token max|x| from absmax_sumsq, reused by the quantiser (bit-identical)
     int slot1[kMaxSub], slot2[kMaxSub], E = 0;
     PROF2_BEGIN(tp0);
     grow_only(s.q, (size_t)2 * T * n);
@@ -654,6 +655,7 @@ static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, con
         for (int t = 0; t < T; t++) {
             float amax, ss;
             absmax_sumsq(x + (size_t)t * n, n, &amax, &ss);
+            amax_t[t] = amax;
             const float rms = std::sqrt(ss / (float)n);
             slot1[t] = E++;
             slot2[t] = -1;
@@ -688,7 +690,7 @@ static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, con
             slot_scale[slot1[t]] = 1.f;
             return;
         }
-        slot_scale[slot1[t]] = quantize_activations_i8(xt, n, n, q1);
+        slot_scale[slot1[t]] = quantize_activations_i8_amax(xt, n, n, q1, amax_t[t]);
         tile_sums(slot1[t]);
         if (slot2[t] >= 0) {
             float* xs = &s.xs[(size_t)t * n];

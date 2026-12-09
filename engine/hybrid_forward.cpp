@@ -1585,7 +1585,11 @@ void Transformer::forward_batch_hybrid(const BatchItem* items, int T, HybridSeqS
         if (qsa_thr && pos[t] + 1 >= qsa_thr) fail("forward_batch_hybrid: QSA context (pos >= " + std::to_string(qsa_thr) + ") is single-stream only");
     }
 
-    pool_.set_wide(false);
+    {   // Round 71: batched decode of >= BATCH_WIDE rows (default 8) uses the wide pool (all PREFILL_THREADS workers, 12 cores). The dense phases are nibble-ALU bound at T>=8, so
+        // 12 workers instead of 9 give +8 % at 16 streams. The decomposition is by task, not by thread, so the result is unchanged. VELTRA_BATCH_WIDE=0 restores the old 9-worker behaviour.
+        static const int bw = lb::env_get("BATCH_WIDE") ? std::atoi(lb::env_get("BATCH_WIDE")) : 8;
+        pool_.set_wide(bw > 0 && T >= bw);
+    }
     lscratch_.fast_prefill = false;
     lscratch_.tile_act = false;
     if (use_hc) { hyper_x_.resize((size_t)T * CH); hc_inj_.resize((size_t)T * C); }
@@ -1690,9 +1694,18 @@ void Transformer::forward_batch_hybrid(const BatchItem* items, int T, HybridSeqS
         // Greedy batched decode: use the same 4-bit screening rule as the live single-stream path, but scan
         // the head once for all rows (each row keeps its own bound/survivor set) instead of once per row.
         // Per-row argmax is identical to lm_head_screen at T=1 (same margins, same exact int8 rerank).
-        if (screen_head_ && o.greedy && o.screen_ok && !screen_est_out_ && Tl > 1 && Tl <= 16 && head_vocab_.empty()) {
+        if (screen_head_ && o.greedy && o.screen_ok && !screen_est_out_ && Tl > 1 && Tl <= 64 && head_vocab_.empty()) {
             head_screened_calls++;
-            lm_head_screen_multi(h_.data(), Tl, nullptr, logits);
+            // The 2-level screen kernel takes at most kMaxBatch (16) tokens per call; rows are independent, so
+            // chunk larger greedy batches (e.g. T=32 with --batch-sched 32) into <=16-row calls. Per-row argmax
+            // is identical to the T=1 screen, so this stays bit-exact.
+            int* const am_saved = lm_head_argmax_;
+            for (int off = 0; off < Tl; off += 16) {
+                const int n = std::min(16, Tl - off);
+                lm_head_argmax_ = am_saved ? am_saved + off : nullptr;
+                lm_head_screen_multi(h_.data() + (size_t)off * H, n, nullptr, logits + (size_t)off * cfg_.vocab_size);
+            }
+            lm_head_argmax_ = am_saved;
         } else {
             lm_head(h_.data(), Tl, logits);
         }
