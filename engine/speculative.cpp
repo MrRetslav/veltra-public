@@ -94,7 +94,7 @@ void NgramIndex::index_upto(const std::vector<int>& ctx, size_t limit) {
     indexed_ = std::max(indexed_, limit);
 }
 
-std::vector<int> NgramIndex::propose(const std::vector<int>& ctx, int max_len, bool allow3) {
+std::vector<int> NgramIndex::propose(const std::vector<int>& ctx, int max_len, bool allow3, int min_match) {
     const size_t S = ctx.size();
     auto take = [&](int e) {
         std::vector<int> r;
@@ -104,13 +104,20 @@ std::vector<int> NgramIndex::propose(const std::vector<int>& ctx, int max_len, b
         for (int k = 0; k < max_len && period > 0; k++) r.push_back(ctx[(size_t)e + (size_t)k % period]);
         return r;
     };
+    auto long_enough = [&](int e) {
+        if (min_match <= 0) return true;
+        int ml = 0;
+        while (ml < 64 && (size_t)ml < S && (long)e - 1 - ml >= 0 && ctx[S - 1 - ml] == ctx[(size_t)e - 1 - ml]) ml++;
+        return ml >= min_match;
+    };
+    period_ = 0;
     if (S >= 4) {
         auto it = map4_.find(key(&ctx[S - 4], 4));
-        if (it != map4_.end() && (size_t)it->second < S) { auto r = take(it->second); if (!r.empty()) return r; }
+        if (it != map4_.end() && (size_t)it->second < S && long_enough(it->second)) { auto r = take(it->second); if (!r.empty()) { period_ = (int)(S - (size_t)it->second); return r; } }
     }
     if (allow3 && S >= 3) {
         auto it = map3_.find(key(&ctx[S - 3], 3));
-        if (it != map3_.end() && (size_t)it->second < S) { auto r = take(it->second); if (!r.empty()) return r; }
+        if (it != map3_.end() && (size_t)it->second < S && long_enough(it->second)) { auto r = take(it->second); if (!r.empty()) { period_ = (int)(S - (size_t)it->second); return r; } }
     }
     return {};
 }
@@ -280,6 +287,12 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
         const double hyb[kMtpMax + 1] = {1.0, 1.18, 1.32, 1.45, 1.56, 1.66, 1.75, 1.84};
         for (int j = 0; j <= kMtpMax; j++) mcost[j] = hyb[j];
     }
+    // Measured Qwen4 verify-pass costs (ms/pass relative to T=1): T=2 1.33x, T=3 1.70x, T=4 1.94x, T=5 2.30x.
+    // The Qwen3.6 default (1.25/1.45/1.68/1.90) is too optimistic for T>=3, so the accountant over-verifies.
+    if (lb::env_get("MTP_MCOST_Q4") && std::atoi(lb::env_get("MTP_MCOST_Q4")) != 0) {
+        const double q4[kMtpMax + 1] = {1.0, 1.33, 1.70, 1.94, 2.30, 2.58, 2.84, 3.08};
+        for (int j = 0; j <= kMtpMax; j++) mcost[j] = q4[j];
+    }
     static constexpr int kMtpB = 6;
     auto mtp_bucket = [](float p) { return p < 0.3f ? 0 : p < 0.5f ? 1 : p < 0.7f ? 2 : p < 0.85f ? 3 : p < 0.95f ? 4 : 5; };
     double mcal[kMtpMax][kMtpB], mcaln[kMtpMax][kMtpB];
@@ -299,6 +312,11 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
     int md[kMtpMax] = {-1, -1, -1, -1, -1, -1, -1}, mb[kMtpMax] = {};   // drafts computed this step (verified or not) and their confidence buckets
     float mp[kMtpMax] = {};
     static const int mtp_ngram_mode = lb::env_get("MTP_NGRAM") ? std::atoi(lb::env_get("MTP_NGRAM")) : 0;
+    static const int mtp_ngram_match = lb::env_get("MTP_NGRAM_MATCH") ? std::atoi(lb::env_get("MTP_NGRAM_MATCH")) : 0;   // min suffix-match length for a long n-gram draft (0 = off)
+    static const double mtp_ngram_ema = lb::env_get("MTP_NGRAM_EMA") ? std::atof(lb::env_get("MTP_NGRAM_EMA")) : 0.0;   // only take long n-gram drafts while the online n-gram acceptance is at least this (0 = off)
+    static const int mtp_ngram_max = lb::env_get("MTP_NGRAM_MAX") ? std::max(1, std::atoi(lb::env_get("MTP_NGRAM_MAX"))) : 5;   // cap on the n-gram draft length (tokens verified per pass = cap+1)
+    static const int mtp_ngram_period = lb::env_get("MTP_NGRAM_PERIOD") ? std::atoi(lb::env_get("MTP_NGRAM_PERIOD")) : 0;   // only take a long n-gram draft when the match period S-e is at most this (0 = off)
+    static const double mtp_gate = lb::env_get("MTP_GATE") ? std::atof(lb::env_get("MTP_GATE")) : 1.0;   // accountant break-even gain for taking the 1st draft (lower = draft more; 1.0 = default)
     RestIndex* ridx = rest_on ? rest_index() : nullptr;
     static RestCost cost_model(cfg.num_layers, std::max(1, cfg.num_experts), std::max(1, cfg.num_experts_per_tok));   // one model per process: the calibration persists across requests
     const float* rcost = cost_model.tab;
@@ -480,10 +498,11 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
                     d1_alt2 = m_.mtp_alt_id(1);
                     md_alt[0] = d1_alt1; mp_alt[0] = p1_alt1; md_reach[0] = 1.f;
                     bool ng_fast = false;
-                    if (mtp_ngram_mode >= 2 && mtp_fixed < 0 && kcap_ext >= 2) {
-                        std::vector<int> sd = ngram_.propose(ctx, kcap_ext, false);
-                        if (sd.size() >= 2 && sd[0] == d1) {
-                            const int ntake = std::min((int)sd.size(), kcap_ext);
+                    if (mtp_ngram_mode >= 2 && mtp_fixed < 0 && kcap_ext >= 2 && ngram_ema >= mtp_ngram_ema &&
+                        (1.0 + mcal[0][mb[0]]) / mcost[1] > 1.0) {   // only when the accountant would verify the 1st draft at all
+                        std::vector<int> sd = ngram_.propose(ctx, kcap_ext, false, mtp_ngram_match);
+                        if (sd.size() >= 2 && sd[0] == d1 && (mtp_ngram_period <= 0 || ngram_.last_period() <= mtp_ngram_period)) {
+                            const int ntake = std::min({(int)sd.size(), kcap_ext, mtp_ngram_max});
                             for (int j = 0; j < ntake; j++) drafts.push_back(sd[j]);
                             m_ng = ntake;
                             ng_fast = true;
@@ -491,7 +510,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
                     }
                     if (!ng_fast) {
                         const double c1 = mcal[0][mb[0]];
-                        double best = 1.0;
+                        double best = mtp_gate;
                         if ((1.0 + c1) / mcost[1] > best) { best = (1.0 + c1) / mcost[1]; k = 1; }
                         double prod = c1, eacc = c1;
                         for (int j = 1; j < kcap; j++) {

@@ -1231,6 +1231,13 @@ void Transformer::attention_qsa(int layer, const float* q, const float* iq, int 
     // the Track A gate.  Opt in with VELTRA_QSA_PS=2..64 (Track B, measured KL 0.002-0.004, top-1 99.9%).
     static const int g_qsa_ps = [] { const char* e = lb::env_get("QSA_PS"); return e ? std::max(0, std::min(64, std::atoi(e))) : 0; }();
     static const int g_qsa_ps_min = [] { const char* e = lb::env_get("QSA_PS_MIN"); return e ? std::max(0, std::atoi(e)) : 768; }();
+    // QSA_HG_T: head-subgroup size for the small-T verify path (T*KVH < pool).  0 = the old per-head
+    // fallback (T*H tasks, K/V read once per head = 8x).  >0 = one task per (token, KV head, subgroup
+    // of HG heads): bit-exact (each head accumulated by one thread in index order), but a K/V row is
+    // read once per subgroup instead of once per head, and T*KVH*ngroups tasks fill the pool.
+    // Default 4: G=8 -> 2 subgroups -> 8 tasks at T=2, K/V read 2x instead of 8x (measured +5-8 % on
+    // long-context decode, token-identical; HG=2/6/8 are within noise or worse).
+    static const int g_qsa_hg_t = [] { const char* e = lb::env_get("QSA_HG_T"); return e ? std::max(0, std::min(16, std::atoi(e))) : 4; }();
 
     // Precompute selected indices per token. For T >= pool size, one task per
     // token (scoring + selection). For small T (decode / MTP verify) the
@@ -1514,6 +1521,70 @@ void Transformer::attention_qsa(int layer, const float* q, const float* iq, int 
                 std::fill(oh, oh + hd, 0.f);
             }
             float* ybase = out + (size_t)(kvh * G + h0) * hd;
+            float wbuf[16];
+            for (int idx = 0; idx < nsel; idx++) {
+                if (pf && idx + pf < nsel) {
+                    const int jp = sel[idx + pf];
+                    const int8_t* vpn = &kv_.v8[(base + jp) * hd];
+                    __builtin_prefetch(vpn, 0, 1);
+                    __builtin_prefetch(vpn + 64, 0, 1);
+                    __builtin_prefetch(vpn + 128, 0, 1);
+                    __builtin_prefetch(vpn + 192, 0, 1);
+                    __builtin_prefetch(&kv_.vs[(base + jp) * nb], 0, 1);
+                }
+                const int j = sel[idx];
+                const int8_t* vp = &kv_.v8[(base + j) * hd];
+                const float* vs = &kv_.vs[(base + j) * nb];
+                for (int h = 0; h < gh; h++) wbuf[h] = sc[(size_t)h * nsel + idx];
+                axpy_i8_blocks_multi(ybase, hd, wbuf, vp, vs, hd / nb, hd, gh);
+            }
+        });
+    } else if (i8 && kv_.nb > 1 && T > 1 && T * KVH < pool_.size() && group <= 16 && group > 1 && g_qsa_hg_t > 0) {
+        // Small-T verify (T*KVH < pool): the per-head fallback below gives T*H tasks but reads every
+        // selected K/V row once per HEAD (8x per KV head).  At long context at_core is bandwidth-bound
+        // on that redundancy.  Head-subgroup across tokens: one task per (token, KV head, subgroup of
+        // HG heads).  Bit-exact: each output head is accumulated by one thread over the full index
+        // range in order and heads are independent (identical to the per-head path / T=1 QSA_HG path).
+        const int G = group;
+        const int HG = std::min(G, g_qsa_hg_t);
+        const int ngroups = (G + HG - 1) / HG;
+        const int ntg = T * KVH * ngroups;
+        const int pf = g_qsa_pf;
+        pool_.run(ntg, [&](int task) {
+            const int t = task / (KVH * ngroups), rr = task % (KVH * ngroups);
+            const int kvh = rr / ngroups, gi = rr % ngroups;
+            const int h0 = gi * HG, gh = std::min(HG, G - h0);
+            const std::vector<int>& sel = sel_all[t];
+            const int nsel = (int)sel.size();
+            const size_t base = ((size_t)layer * KVH + kvh) * kv_.max_seq;
+            static thread_local std::vector<float> scg;
+            scg.resize((size_t)gh * nsel);
+            float* sc = scg.data();
+            const int nb = kv_.nb;
+            const float* qbase = q + ((size_t)t * H + kvh * G + h0) * hd;
+            float dout[16];
+            for (int idx = 0; idx < nsel; idx++) {
+                if (pf && idx + pf < nsel) {
+                    const int jp = sel[idx + pf];
+                    const int8_t* kpn = &kv_.k8[(base + jp) * hd];
+                    __builtin_prefetch(kpn, 0, 1);
+                    __builtin_prefetch(kpn + 64, 0, 1);
+                    __builtin_prefetch(kpn + 128, 0, 1);
+                    __builtin_prefetch(kpn + 192, 0, 1);
+                    __builtin_prefetch(&kv_.ks[(base + jp) * nb], 0, 1);
+                }
+                const int j = sel[idx];
+                const int8_t* kp = &kv_.k8[(base + j) * hd];
+                const float* ksc = &kv_.ks[(base + j) * nb];
+                dot_f32_i8_blocks_multi(qbase, hd, kp, ksc, hd / nb, hd, gh, dout);
+                for (int h = 0; h < gh; h++) sc[(size_t)h * nsel + idx] = dout[h] * scale;
+            }
+            for (int h = 0; h < gh; h++) softmax_inplace(sc + (size_t)h * nsel, nsel);
+            for (int h = 0; h < gh; h++) {
+                float* oh = out + ((size_t)t * H + kvh * G + h0 + h) * hd;
+                std::fill(oh, oh + hd, 0.f);
+            }
+            float* ybase = out + ((size_t)t * H + kvh * G + h0) * hd;
             float wbuf[16];
             for (int idx = 0; idx < nsel; idx++) {
                 if (pf && idx + pf < nsel) {
