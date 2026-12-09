@@ -119,7 +119,7 @@ private:
     std::atomic<uint64_t>& word_;
     std::atomic<const FnRef*>& fn_;
     std::atomic<int>& done_;
-    // LB_PIN=c0,c1,c2,... pins pool thread i to CPU c[i % len] (Linux only; default: no pinning, the scheduler decides)
+    // VELTRA_PIN=c0,c1,c2,... (ranges such as 0-11 are allowed) pins pool thread i to CPU c[i % len] (Linux only; default: no pinning, the scheduler decides)
     std::vector<int> pin_;
     void parse_pin() {
         const char* e = lb::env_get("PIN");
@@ -129,7 +129,13 @@ private:
         while (p < t.size()) {
             size_t q = t.find(',', p);
             if (q == std::string::npos) q = t.size();
-            if (q > p) pin_.push_back(std::atoi(t.substr(p, q - p).c_str()));
+            if (q > p) {   // "3" or a range "0-11"
+                const std::string tok = t.substr(p, q - p);
+                const size_t dash = tok.find('-', 1);
+                const int lo = std::atoi(tok.c_str());
+                const int hi = dash == std::string::npos ? lo : std::atoi(tok.c_str() + dash + 1);
+                for (int c = lo; c <= std::max(lo, std::min(hi, lo + 4095)); c++) pin_.push_back(c);
+            }
             p = q + 1;
         }
     }

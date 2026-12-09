@@ -1050,7 +1050,7 @@ int cmd_convert(const std::vector<std::string>& args) {
             return kModelProblem;
         }
         if (gguf.empty()) {
-            fail("Qwen4 needs --gguf <Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf> (from unsloth/Qwen4-35B-A3B-GGUF; the second part next to it): its routed experts are copied from that file. See docs/CONVERSION.md.");
+            fail("Qwen4 needs --gguf <Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf> (the unsloth UD-Q2_K_XL GGUF; the second part next to it): its routed experts are copied from that file. See docs/CONVERSION.md.");
             return kUsage;
         }
     } else if (shards == 0) { fail("no *.safetensors files in " + src + " (the download is incomplete?)"); return kModelProblem; }
