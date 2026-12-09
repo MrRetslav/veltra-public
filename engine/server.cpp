@@ -144,6 +144,8 @@ struct Options {
     float rest_min_gain = 1.30f;   // --rest-min-gain X
     bool mtp = false;       // --mtp [0|1]: native MTP drafts for greedy requests (models with an MTP block; request field "mtp" overrides)
     int mtp_k = 0;          // --mtp-k N (1..7; 0 = preset default: 6 for --apex-turbo, else 2)
+    bool adaptive_draft = false;   // --adaptive-draft [0|1]: MTP draft length chosen per pass by Early-Stop (p1 < 0.50 or chain prob < 0.30) + Deep-Push (up to 14); greedy requests only
+    std::string profile_drafter;   // --profile-drafter PATH: append one JSONL line per MTP draft step (offline analysis)
     int search_n = 1;       // --search-n N: default test-time search width (request field "search_n" overrides; 1 = off)
     int lookup_n = 0;       // --lookup-n K: prompt-lookup (n-gram) drafting with up to K tokens per verify pass (0 = engine default)
     int prefill_chunk = 0;  // --prefill-chunk N: tokens per prefill forward (0 = default 64)
@@ -434,6 +436,8 @@ ChatRequest parse_chat(const Json& root, const Server& srv) {
     cr.gen.spec.mtp = opt_bool(root, "mtp").value_or(srv.opt.mtp);   // MTP self-disables for sampling requests and models without an MTP block (SpecDecoder)
     const int def_mtp_k = srv.opt.mtp_k > 0 ? srv.opt.mtp_k : (srv.opt.apex_turbo ? 6 : 2);
     cr.gen.spec.mtp_k = static_cast<int>(opt_int(root, "mtp_k", 1, 7).value_or(def_mtp_k));
+    cr.gen.spec.adaptive_draft = srv.opt.adaptive_draft;   // server-wide; acts only on greedy MTP requests
+    cr.gen.spec.profile_drafter = srv.opt.profile_drafter;
     cr.gen.n_threads = static_cast<int>(opt_int(root, "n_threads", 0, kMaxThreads).value_or(srv.opt.threads));
     if (srv.opt.lookup_n > 0) {
         cr.gen.spec.ngram = true;
@@ -2661,6 +2665,7 @@ void route(Server& srv, sock_t c, const lbhttp::Request& req) {
                       ",\"apex_mode\":" + q(apex_mode) +
                       ",\"mtp_enabled\":" + (srv.opt.mtp ? "true" : "false") +
                       ",\"mtp_k\":" + itos(srv.opt.mtp_k > 0 ? srv.opt.mtp_k : 6) +
+                      ",\"adaptive_draft\":" + (srv.opt.adaptive_draft ? "true" : "false") +
                       ",\"dn_f16\":" + (dn_f16 ? "true" : "false") +
                       ",\"cpu_isa\":" + q(isa) +
                       ",\"active_p_cores\":" + itos(active_p) +
@@ -2896,6 +2901,8 @@ void usage(std::FILE* f) {
                  "  --no-spec    disable self-speculative decoding unless a request sets \"speculative\"\n"
                  "  --mtp [0|1]  native MTP drafts (Qwen3.6 MTP block) for greedy requests; lossless, byte-accounted; request field \"mtp\" overrides\n"
                  "  --mtp-k N    maximum MTP drafts per verify pass (1..7; default 2, or 6 with --apex-turbo)\n"
+                 "  --adaptive-draft [0|1]  choose the MTP draft length per pass (Early-Stop / Deep-Push, up to 14); --mtp-k is then the base length (env VELTRA_ADAPT_*)\n"
+                 "  --profile-drafter PATH  append per-draft-step JSONL telemetry for --mtp runs\n"
                  "  --pareto-max CPU speed preset for MoE models (top-6 experts, screened head, 512-token prefill, prompt lookup); trades a\n"
                  "               little quality for speed. Flags given explicitly win. Off by default.\n"
                  "  --apex       APEX, fastest setting for Qwen3-30B-A3B: --pareto-max with top-5 experts, EAGLE-3 drafter and copy drafts.\n"
@@ -3041,6 +3048,13 @@ ArgResult parse_args(int argc, char** argv, Options& o, std::string& err) {
             const char* v = next();
             if (!v) return ArgResult::Error;
             if (!parse_int_arg(v, 1, 7, o.mtp_k)) { err = "--mtp-k must be 1..7"; return ArgResult::Error; }
+        } else if (a == "--adaptive-draft") {   // bare flag = on; optional 0/1 value
+            o.adaptive_draft = true;
+            if (i + 1 < argc && (std::string(argv[i + 1]) == "0" || std::string(argv[i + 1]) == "1")) o.adaptive_draft = argv[++i][0] == '1';
+        } else if (a == "--profile-drafter") {
+            const char* v = next();
+            if (!v) return ArgResult::Error;
+            o.profile_drafter = v;
         } else if (a == "--apex-dtc") {   // diff-tracking copy drafts (apex_dtc.h); bare flag = on, optional 0/1; explicit value wins over the preset
             bool on = true;
             if (i + 1 < argc && (std::string(argv[i + 1]) == "0" || std::string(argv[i + 1]) == "1")) on = argv[++i][0] == '1';

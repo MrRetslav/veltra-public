@@ -281,16 +281,16 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
     // confidence p (within the draft vocabulary) picks a bucket whose online acceptance c(p) is calibrated on EVERY step, verified or not
     // (shadow: the true next token is known after the pass). Then k = argmax over {0..kcap} of expected tokens / verify cost, with
     // expected tokens = 1 + c1 + c1*c2 + ...; speculative recursive drafts beyond the 1st are only computed when they could win.
-    static constexpr int kMtpMax = 7;
-    double mcost[kMtpMax + 1] = {1.0, 1.25, 1.45, 1.68, 1.90, 2.15, 2.40, 2.65};
+    static constexpr int kMtpMax = 14;
+    double mcost[kMtpMax + 1] = {1.0, 1.25, 1.45, 1.68, 1.90, 2.15, 2.40, 2.65, 2.90, 3.15, 3.40, 3.65, 3.90, 4.15, 4.40};
     if (lb::env_get("MTP_MCOST_HYB") && std::atoi(lb::env_get("MTP_MCOST_HYB")) != 0) {
-        const double hyb[kMtpMax + 1] = {1.0, 1.18, 1.32, 1.45, 1.56, 1.66, 1.75, 1.84};
+        const double hyb[kMtpMax + 1] = {1.0, 1.18, 1.32, 1.45, 1.56, 1.66, 1.75, 1.84, 1.93, 2.02, 2.11, 2.20, 2.29, 2.38, 2.47};
         for (int j = 0; j <= kMtpMax; j++) mcost[j] = hyb[j];
     }
     // Measured Qwen4 verify-pass costs (ms/pass relative to T=1): T=2 1.33x, T=3 1.70x, T=4 1.94x, T=5 2.30x.
     // The Qwen3.6 default (1.25/1.45/1.68/1.90) is too optimistic for T>=3, so the accountant over-verifies.
     if (lb::env_get("MTP_MCOST_Q4") && std::atoi(lb::env_get("MTP_MCOST_Q4")) != 0) {
-        const double q4[kMtpMax + 1] = {1.0, 1.33, 1.70, 1.94, 2.30, 2.58, 2.84, 3.08};
+        const double q4[kMtpMax + 1] = {1.0, 1.33, 1.70, 1.94, 2.30, 2.58, 2.84, 3.08, 3.32, 3.56, 3.80, 4.04, 4.28, 4.52, 4.76};
         for (int j = 0; j <= kMtpMax; j++) mcost[j] = q4[j];
     }
     ApexChain lchain;                         // VELTRA_MTP_LONG: longest-suffix copy proposals (shadow-calibrated on every pass)
@@ -302,7 +302,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
     double mcal[kMtpMax][kMtpB], mcaln[kMtpMax][kMtpB];
     for (int j = 0; j < kMtpMax; j++) for (int b = 0; b < kMtpB; b++) {
         static constexpr double pr[kMtpB] = {0.2, 0.4, 0.6, 0.77, 0.9, 0.97};
-        static constexpr double dec[kMtpMax] = {1.0, 0.94, 0.92, 0.90, 0.88, 0.86, 0.84};
+        static constexpr double dec[kMtpMax] = {1.0, 0.94, 0.92, 0.90, 0.88, 0.86, 0.84, 0.82, 0.80, 0.78, 0.76, 0.74, 0.72, 0.70};
         mcal[j][b] = pr[b] * dec[j];
         mcaln[j][b] = 2;
     }
@@ -313,7 +313,8 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
         mcal[j][b] += ((hit ? 1.0 : 0.0) - mcal[j][b]) / mcaln[j][b];
     };
     double mdc = 0.05, mbase = 40.0;
-    int md[kMtpMax] = {-1, -1, -1, -1, -1, -1, -1}, mb[kMtpMax] = {};   // drafts computed this step (verified or not) and their confidence buckets
+    int md[kMtpMax], mb[kMtpMax] = {};   // drafts computed this step (verified or not) and their confidence buckets
+    for (int j = 0; j < kMtpMax; j++) md[j] = -1;
     float mp[kMtpMax] = {};
     static const int mtp_ngram_mode = lb::env_get("MTP_NGRAM") ? std::atoi(lb::env_get("MTP_NGRAM")) : 0;
     static const int mtp_ngram_match = lb::env_get("MTP_NGRAM_MATCH") ? std::atoi(lb::env_get("MTP_NGRAM_MATCH")) : 0;   // min suffix-match length for a long n-gram draft (0 = off)
@@ -339,7 +340,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
     static const int rest_maxk = lb::env_get("REST_MAXK") ? std::clamp(std::atoi(lb::env_get("REST_MAXK")), 1, kRestMaxChain) : 2;
     const int rest_k = std::clamp(so.rest_k, 1, rest_maxk);
     static const bool rest_trace = lb::env_get("REST_TRACE") != nullptr;
-    const int kmax_total = std::max({so.k_max, mtp_on ? std::max(std::min(so.mtp_k, kMtpMax), 6) : 0, 1});
+    const int kmax_total = std::max({so.k_max, mtp_on ? std::max(std::min(so.mtp_k, kMtpMax), so.adaptive_draft ? kMtpMax : 6) : 0, 1});
     const ApexChainOpts& aco = apex_chain_opts();
     // H4: only plain greedy prompt-lookup speculation (not REST / MTP / neural drafts, not sampling)
     const bool lookup_greedy = so.enabled && so.ngram && !so.neural && !rest_on && !mtp_on && screen_ok;
@@ -348,7 +349,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
     std::unique_ptr<ApexDtc> dtc;   // LB_APEX_DTC=1: diff-tracking copy drafts (apex_dtc.h); null = the plain copy drafts
     if (chain_on && apex_dtc_wanted() && apex_dtc_tok().piece && apex_dtc_tok().encode) dtc = std::make_unique<ApexDtc>((size_t)P);
     std::vector<int> dtc_buf;
-    std::vector<float> logits((size_t)(std::max({kmax_total, chain_on ? aco.kmax : 0, (mtp_on && ml_on) ? ml_max : 0}) + 1) * V);
+    std::vector<float> logits((size_t)(std::max({kmax_total, chain_on ? aco.kmax : 0, (mtp_on && ml_on) ? ml_max : 0}) + 2) * V);
     std::vector<float> p, q;
     st.finish_reason = "length";
     EagleGate egate;
@@ -444,6 +445,21 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
     double ta_jacc_sum = 0.0, ta_duniq_alt_sum = 0.0, ta_duniq_chain_sum = 0.0, ta_uniq_base_sum = 0.0;
     long md_passes = 0, md_d1_hit = 0, md_d2_try = 0, md_d2_hit = 0, md_d3_try = 0, md_d3_hit = 0, md_miss_r2 = 0, md_miss_tot = 0;
     double md_pred_acc = 0.0, md_actual_acc = 0.0, md_k_sum = 0.0;
+    static const float adapt_stop = lb::env_get("ADAPT_STOP") ? (float)std::atof(lb::env_get("ADAPT_STOP")) : 0.50f;
+    static const float adapt_cum = lb::env_get("ADAPT_CUM") ? (float)std::atof(lb::env_get("ADAPT_CUM")) : 0.30f;
+    static const float adapt_push = lb::env_get("ADAPT_PUSH") ? (float)std::atof(lb::env_get("ADAPT_PUSH")) : 0.88f;
+    static const float adapt_margin = lb::env_get("ADAPT_MARGIN") ? (float)std::atof(lb::env_get("ADAPT_MARGIN")) : 0.40f;
+    static const int adapt_kbase_env = lb::env_get("ADAPT_KBASE") ? std::atoi(lb::env_get("ADAPT_KBASE")) : -1;
+    static const int adapt_kmax = lb::env_get("ADAPT_KMAX") ? std::clamp(std::atoi(lb::env_get("ADAPT_KMAX")), 1, kMtpMax) : 14;
+    static const int adapt_ngram = lb::env_get("ADAPT_NGRAM") ? std::atoi(lb::env_get("ADAPT_NGRAM")) : 0;
+    struct ProfFile {
+        FILE* f = nullptr;
+        explicit ProfFile(const std::string& path) {
+            if (!path.empty()) { f = std::fopen(path.c_str(), "a"); if (f) std::setvbuf(f, nullptr, _IOLBF, 0); }
+        }
+        ~ProfFile() { if (f) std::fclose(f); }
+    } prof_file(so.profile_drafter);
+    long prof_pass_idx = 0;
     dg_reset();
     bool done = false;
     while (!done && st.generated_tokens < opt.max_new_tokens) {
@@ -457,9 +473,10 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
         std::vector<std::vector<float>> qd;  // draft distributions (sampling mode, neural drafts only)
         int d1_alt1 = -1, d1_alt2 = -1;
         float p1_alt1 = 0.f;
-        int md_alt[kMtpMax] = {-1,-1,-1,-1,-1,-1,-1};
+        int md_alt[kMtpMax];
+        for (int j = 0; j < kMtpMax; j++) md_alt[j] = -1;
         float mp_alt[kMtpMax] = {}, md_reach[kMtpMax] = {};
-        int m_ng = 0;
+        int m_ng = 0, m_mtp_k = 0;
         int src = 0;                // REST: 1 = session match, 2 = static index
         RestDraft rd;
         const int krest = std::max(0, std::min(rest_k, std::min(room - 1, opt.max_new_tokens - st.generated_tokens - 1)));   // REST has its own cost gate: the adaptive K does not cap it
@@ -496,7 +513,8 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
         ApexChain::Prop lprop;   // VELTRA_MTP_LONG proposal of this pass (m = 0: none)
         bool l_used = false;
         if (mtp_on) {
-            const int kcap_lim = mtp_fixed >= 0 ? std::min(so.mtp_k, mtp_fixed) : so.mtp_k;
+            const int adapt_kbase = adapt_kbase_env >= 0 ? adapt_kbase_env : std::max(1, so.mtp_k);
+            const int kcap_lim = (so.adaptive_draft && mtp_fixed < 0) ? adapt_kmax : (mtp_fixed >= 0 ? std::min(so.mtp_k, mtp_fixed) : so.mtp_k);
             const int kcap = std::max(0, std::min({kcap_lim, kMtpMax, kmax_total, room - 1, opt.max_new_tokens - st.generated_tokens - 1}));
             const int kcap_ext = std::max(0, std::min({std::max(so.mtp_k, 5), 6, room - 1, opt.max_new_tokens - st.generated_tokens - 1}));
             for (int j = 0; j < kMtpMax; j++) md[j] = -1;
@@ -523,7 +541,50 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
                             ng_fast = true;
                         }
                     }
-                    if (!ng_fast) {
+                    if (so.adaptive_draft && mtp_fixed < 0) {
+                        double cum = (double)mp[0];
+                        float prev_p1 = mp[0];
+                        float prev_dp = mp[0] - mp_alt[0];
+                        if (prev_p1 < adapt_stop || cum < adapt_cum) {
+                            k = 0;
+                            st.adaptive_stop_passes++;
+                        } else {
+                            k = 1;
+                            for (int j = 1; j < kcap; j++) {
+                                if (j >= adapt_kbase && !(prev_p1 >= adapt_push && prev_dp >= adapt_margin)) break;
+                                float* next_h = (j + 1 < kcap) ? mhout.data() : nullptr;
+                                md[j] = m_.mtp_step(mhout.data(), &md[j - 1], 1, n + j - 1, mtp_rn ? 2 : 0, true, next_h);
+                                mp[j] = m_.mtp_last_p(); mb[j] = mtp_bucket(mp[j]);
+                                md_alt[j] = m_.mtp_alt_id(0); mp_alt[j] = m_.mtp_alt_p(0);
+                                md_reach[j] = (float)cum;
+                                const float dp = mp[j] - mp_alt[j];
+                                cum *= (double)mp[j];
+                                if (mp[j] < adapt_stop || cum < adapt_cum) { st.adaptive_stop_passes++; break; }
+                                if (j >= adapt_kbase) {
+                                    if (!(mp[j] >= adapt_push && dp >= adapt_margin)) break;
+                                    if (j == adapt_kbase) st.adaptive_push_passes++;
+                                }
+                                k = j + 1;
+                                prev_p1 = mp[j];
+                                prev_dp = dp;
+                            }
+                        }
+                        for (int j = 0; j < k; j++) drafts.push_back(md[j]);
+                        m_mtp_k = k;
+                        if (adapt_ngram >= 1 && k < kcap) {
+                            if (mtp_ngram_mode == 0) ngram_.index_upto(ctx, ctx.size() - 1);
+                            std::vector<int> tmp_ctx = ctx;
+                            tmp_ctx.insert(tmp_ctx.end(), drafts.begin(), drafts.end());
+                            const int avail = std::min(8, kcap - k);
+                            if (avail >= 2) {
+                                std::vector<int> ext = ngram_.propose(tmp_ctx, avail, false);
+                                if ((int)ext.size() >= 2) {
+                                    for (int t : ext) drafts.push_back(t);
+                                    m_ng = (int)ext.size();
+                                }
+                            }
+                        }
+                    } else if (!ng_fast) {
                         const double c1 = mcal[0][mb[0]];
                         double best = mtp_gate;
                         if ((1.0 + c1) / mcost[1] > best) { best = (1.0 + c1) / mcost[1]; k = 1; }
@@ -770,7 +831,9 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
             m_.set_tree_capture(false);
         }
         const double verify_ms = secs(t_f0, Clock::now()) * 1000.0;
-        if (rest_on) cost_model.observe(Kd + 1, secs(t_f0, Clock::now()) * 1000.0, (double)m_.unique_experts_last());
+        const int u_exp_last = m_.unique_experts_last();
+        st.unique_experts_total += (long long)u_exp_last;
+        if (rest_on) cost_model.observe(Kd + 1, verify_ms, (double)u_exp_last);
         if (calib_on) calib.observe(Kd + 1, verify_ms);   // APEX RC1: online cost update
         st.verify_passes++;
         st.drafted += Kd;
@@ -835,7 +898,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
             }
         }
         st.accepted += accepted;
-        st.ngram_accepted += std::min(accepted, m_ng);
+        st.ngram_accepted += (so.adaptive_draft && m_ng > 0) ? std::max(0, accepted - m_mtp_k) : std::min(accepted, m_ng);
         if (mtp_drift && mtp_on && Kd >= 1 && !emit.empty()) {
             md_passes++;
             md_k_sum += Kd;
@@ -903,6 +966,30 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
             if (mtp_trace) std::fprintf(stderr, "MTP_TRACE n=%d k=%d acc=%d d=%d,%d,%d p=%.2f,%.2f,%.2f emit0=%d ms=%.1f c1=%.2f c2=%.2f c3=%.2f dc=%.3f\n",
                                         n, Kd, accepted, md[0], md[1], md[2], mp[0], md[1] >= 0 ? mp[1] : 0.f, md[2] >= 0 ? mp[2] : 0.f, emit[0], verify_ms,
                                         md[0] >= 0 ? mcal[0][mb[0]] : 0.0, md[1] >= 0 ? mcal[1][mb[1]] : 0.0, md[2] >= 0 ? mcal[2][mb[2]] : 0.0, mdc);
+            if (prof_file.f) {
+                prof_pass_idx++;
+                int ng_len = 0, ng_hit = -1;
+                if (!emit.empty()) {
+                    ngram_.index_upto(ctx, ctx.size() - 1);
+                    std::vector<int> tmp_ctx = ctx;
+                    for (int j = 0; j < Kd; j++) tmp_ctx.push_back(drafts[j]);
+                    std::vector<int> ext = ngram_.propose(tmp_ctx, 4, false);
+                    ng_len = (int)ext.size();
+                    if (ng_len >= 2 && accepted == Kd) ng_hit = (ext[0] == emit.back()) ? 1 : 0;
+                }
+                double cum_p = 1.0;
+                for (int j = 0; j < Kd && j < kMtpMax; j++) {
+                    const float p1 = mp[j];
+                    const float p2 = mp_alt[j];
+                    const float dp = p1 - p2;
+                    cum_p *= (double)p1;
+                    const int acc_j = (j < accepted) ? 1 : 0;
+                    const int prior_ok = (j <= accepted) ? 1 : 0;
+                    std::fprintf(prof_file.f,
+                                 "{\"pass\":%ld,\"pos\":%d,\"j\":%d,\"kd\":%d,\"p1\":%.5f,\"p2\":%.5f,\"dp\":%.5f,\"cum\":%.6f,\"acc\":%d,\"prior_ok\":%d,\"u_exp\":%d,\"ms\":%.2f,\"ng_len\":%d,\"ng_hit\":%d}\n",
+                                 prof_pass_idx, n, j + 1, Kd, p1, p2, dp, cum_p, acc_j, prior_ok, u_exp_last, verify_ms, ng_len, ng_hit);
+                }
+            }
         }
         if (src == 2) st.rest_accepted += accepted;
         if (src && rest_trace) {   // LB_REST_TRACE=1: one line per executed REST pass (offline calibration of the table probabilities)

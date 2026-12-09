@@ -71,6 +71,8 @@ struct SpecOptions {
     float rest_min_gain = 1.30f;   // draft only when the calibrated expected speedup of the verify pass is >= this
     bool mtp = false;          // native MTP drafts (Qwen3.6 MTP block; greedy requests only, lossless): replaces the n-gram / neural / REST stages
     int mtp_k = 2;             // maximum MTP drafts per verify pass (verify T <= 4 when --mtp-k 3); the byte accountant picks 0..mtp_k per pass
+    std::string profile_drafter;   // --profile-drafter PATH: log per-draft-step JSONL telemetry
+    bool adaptive_draft = false;   // --adaptive-draft: model-agnostic dynamic Early-Stop + Deep-Push
 };
 
 inline float ModelConfig::attention_scale() const { return attn_scale > 0.f ? attn_scale : 1.0f / std::sqrt((float)head_dim); }
@@ -104,8 +106,10 @@ struct GenStats {
     double rest_draft_s = 0;                                 // time spent drafting (session + static lookups) while REST is on
     int head_screened = 0, head_full = 0;                   // single-token heads served by the 4-bit screened head (--screen-head) / by the full head while screening was enabled
     int cached_tokens = 0;                                  // prompt tokens served from the prefix KV cache (prefill skipped)
-    int mtp_drafted[7] = {0, 0, 0, 0, 0, 0, 0}, mtp_accepted[7] = {0, 0, 0, 0, 0, 0, 0};  // MTP: drafts verified / accepted per chain position (position j counts only after j-1 was accepted)
+    int mtp_drafted[14] = {}, mtp_accepted[14] = {};  // MTP: drafts verified / accepted per chain position (position j counts only after j-1 was accepted)
     double mtp_s = 0;                                       // time in MTP steps (prompt + decode)
+    long long unique_experts_total = 0;                     // total unique MoE experts loaded across decode verify passes
+    int adaptive_push_passes = 0, adaptive_stop_passes = 0; // --adaptive-draft telemetry
     std::string finish_reason;                              // "stop" | "length" | "cancelled"
     // test-time search (search_branches == 0: off). generated_tokens / tokens_per_s describe the returned (winning) answer.
     int search_branches = 0, search_valid = 0, search_pruned = 0, search_winner = 0;
