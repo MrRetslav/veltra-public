@@ -2,9 +2,10 @@
 """Streaming exporter: Qwen/Qwen4-35B-A3B -> Veltra `.vlt` / `.lbt` per docs/qwen4_35b_contract.md.
 
 Sources:
-  - Routed experts (layers 0..39): from unsloth UD-Q2_K_XL GGUF `00001-of-00002.gguf`:
-      IQ3_XXS / IQ4_XS / Q4_K copied BIT-EXACT via gguf_qk2.pack_any;
-      IQ3_S (24 down_exps tensors) dequantized via gguf.quants.dequantize and quantized to Q4_K via libq4k_quant.so
+  - Routed experts (layers 0..39): from an unsloth Qwen4 GGUF (`UD-Q2_K_XL`, `UD-Q4_K_XL`, ...):
+      Q2_K / Q3_K / Q4_K / IQ2_XS / IQ3_XXS / IQ4_XS are copied BIT-EXACT via gguf_qk2.pack_any;
+      any other expert type (IQ3_S in UD-Q2_K_XL, Q5_K/Q6_K in UD-Q4_K_XL, its Q5_K MTP block, Q8_0, BF16, ...)
+      is dequantized via gguf.quants.dequantize and quantized to Q4_K via libq4k_quant.so,
       so EVERY routed expert across all 40 layers keeps is_qk()==true for apex_moe_flow & BMASS.
   - MTP block (`mtp.*`): experts Q4_K (verified from GGUF blk.40 or HF shard 31) + dense n4 + norms F32 + hc_mixer.
   - Dense weights (layers 0..39, embed_tokens, untied lm_head, hc_mixer, ple projections, idx.qk): HF BF16 shards 31..33
@@ -183,7 +184,7 @@ class GgufExperts:
         qt = t.tensor_type.name
         cols, rows, E = (int(x) for x in t.shape)
         bs, ts = self.gguf.GGML_QUANT_SIZES[t.tensor_type]
-        assert bs == qk.QK_K, (qt, bs)
+        assert cols % bs == 0, (qt, cols, bs)
         bpr = cols // bs * ts
         assert int(t.n_bytes) == E * rows * bpr, (t.name, int(t.n_bytes), E * rows * bpr)
         return t, qt, rows, cols, bpr, E
@@ -353,14 +354,17 @@ def job_expert_q4(gg: GgufExperts, q4kq: Q4KQuantizer, layer: int, e: int):
     out = []
     for proj in PROJ:
         a, qt, rows, cols = gg.raw(layer, proj, e)
-        if qt == "IQ3_S":
-            w = gg.gguf.quants.dequantize(a, getattr(gg.gguf.GGMLQuantizationType, "IQ3_S"))
-            buf = q4kq.encode_qk(w)
-            out.append((f"blk.{layer}.e{e}.{proj}.q4k", buf, lbt.U8, (rows, cols // 256 * 148), "Q4_K"))
-        else:
-            assert qt in qk.SUFFIX, (layer, proj, qt)
+        if qt in qk.SUFFIX:
+            # The engine's .qk types are copied bit-exact.
             buf = qk.pack_any(a, qt)
             out.append((f"blk.{layer}.e{e}.{proj}.{qk.SUFFIX[qt]}", buf, lbt.U8, (rows, cols // qk.QK_K * qk.QK_BYTES[qt]), qt))
+        else:
+            # IQ3_S (UD-Q2_K_XL), Q5_K/Q6_K and the MTP block in UD-Q4_K_XL,
+            # BF16/Q8_0: dequantize and re-quantize to Q4_K, the largest .qk
+            # expert format.
+            w = gg.gguf.quants.dequantize(a, getattr(gg.gguf.GGMLQuantizationType, qt))
+            buf = q4kq.encode_qk(w)
+            out.append((f"blk.{layer}.e{e}.{proj}.q4k", buf, lbt.U8, (rows, cols // 256 * 148), "Q4_K"))
     return out
 
 
@@ -398,14 +402,26 @@ def check_order_l0(gg: GgufExperts, index_path: str):
 
 
 def verify_q4k_quant(gg: GgufExperts, q4kq: Q4KQuantizer):
-    a, qt, rows, cols = gg.raw(0, "down", 0)
-    assert qt == "IQ3_S", qt
-    ref = gg.dequant(0, "down", 0)
-    buf = q4kq.encode_qk(ref)
-    got = k1.unpack_qk(buf, "Q4_K", rows, cols)
-    cc = float(np.corrcoef(ref.ravel(), got.ravel())[0, 1])
-    log(f"libq4k_quant verify on blk.0.e0.down (IQ3_S -> Q4_K): corr={cc:.6f}")
-    assert cc > 0.995, cc
+    # UD-Q2_K_XL has IQ3_S down tensors; UD-Q4_K_XL carries mixed Q4_K/Q5_K/Q6_K
+    # experts and a Q5_K MTP block.  Verify the first expert that actually needs
+    # requantizing.
+    for layer in (0, 40):
+        try:
+            a, qt, rows, cols = gg.raw(layer, "down", 0)
+        except KeyError:
+            continue
+        if qt in qk.SUFFIX:
+            continue
+        ref = gg.dequant(layer, "down", 0)
+        buf = q4kq.encode_qk(ref)
+        got = k1.unpack_qk(buf, "Q4_K", rows, cols)
+        cc = float(np.corrcoef(ref.ravel(), got.ravel())[0, 1])
+        rrmse = float(np.sqrt(np.mean((ref - got) ** 2)) / (np.sqrt(np.mean(ref ** 2)) + 1e-12))
+        log(f"libq4k_quant verify on blk.{layer}.e0.down ({qt} -> Q4_K): corr={cc:.6f}, relative RMSE={rrmse:.6f}")
+        assert cc > 0.995, cc
+        assert rrmse < 0.1, rrmse
+        return
+    log("libq4k_quant verify skipped: sampled experts are already .qk types")
 
 
 def read_chat_meta(meta_dir, tc):
@@ -837,11 +853,11 @@ def export(args):
 
 
 def main():
-    p = argparse.ArgumentParser(description="Qwen/Qwen4-35B-A3B (Hugging Face checkpoint + unsloth UD-Q2_K_XL GGUF) -> Veltra .vlt; see docs/qwen4_35b_contract.md")
+    p = argparse.ArgumentParser(description="Qwen/Qwen4-35B-A3B (Hugging Face checkpoint + unsloth Qwen4 GGUF) -> Veltra .vlt; see docs/qwen4_35b_contract.md")
     p.add_argument("--meta-dir", required=True, help="folder with config.json, model.safetensors.index.json, tokenizer.json, tokenizer_config.json (and chat_template.jinja); "
                    "shards found here are used instead of being downloaded and are never deleted")
     p.add_argument("--tmp-dl", default="", help="scratch folder for shards the script downloads (default: <out folder>/qwen4_tmp); PLE shards it downloaded are deleted after use")
-    p.add_argument("--gguf", required=True, help="first part of the unsloth GGUF: Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf (from unsloth/Qwen4-35B-A3B-GGUF, folder UD-Q2_K_XL; the second part must be next to it)")
+    p.add_argument("--gguf", required=True, help="first part of an unsloth Qwen4 GGUF (UD-Q2_K_XL or UD-Q4_K_XL; both parts in the same folder); unsupported expert types are requantized to Q4_K")
     p.add_argument("--gguf-py", default="", help="llama.cpp/gguf-py folder if the gguf package is not installed")
     p.add_argument("--q4k-so", default="", help="libq4k_quant.so; default: built from engine/q4k_quant.cpp with $CXX (c++)")
     p.add_argument("--out", required=True, help="output model file (.vlt)")

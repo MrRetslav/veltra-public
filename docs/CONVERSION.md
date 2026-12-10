@@ -13,7 +13,7 @@ veltra convert <hf_dir> -o models/<name>.vlt [--gguf FILE] [--gguf-py DIR] [--th
 | `qwen3` | Qwen3-0.6B, 1.7B, 4B, 8B (dense) | built into `veltra`, no Python | nothing else | Linux, Windows | yes: used by `veltra setup` for the catalog models |
 | `qwen3_moe` | Qwen3-30B-A3B-Instruct-2507 | `python/export_qwen3_moe_stream.py` (nibble INT4 experts, `n4`) | Python with `numpy`, `torch` | Linux, macOS (Windows untested) | routing and the shared code path are tested; **a full 30B conversion was not run for this document** |
 | `qwen3_5_moe` | Qwen3.6-35B-A3B | `python/export_qwen36_stream.py` | Python with `numpy`, `torch`, `gguf`; the unsloth `UD-Q2_K_XL` GGUF | Linux (tested); macOS and Windows untested | plumbing run end-to-end on 1 layer (below); a full conversion was not re-run for this document |
-| `qwen4_moe` | Qwen4-35B-A3B | `python/export_qwen4_stream.py` | Python with `numpy`, `torch`, `gguf`; a C++ compiler (`c++`); the unsloth `UD-Q2_K_XL` GGUF (both parts); network access to Hugging Face | Linux only | **partly**: 1-layer run of the real converter byte-identical to the development build's file, plus routing, the Q4_K helper build and the parity gates on a tiny model; the full conversion needs about 75 GiB of downloads and was not run for this release (below) |
+| `qwen4_moe` | Qwen4-35B-A3B | `python/export_qwen4_stream.py` | Python with `numpy`, `torch`, `gguf`; a C++ compiler (`c++`); an unsloth Qwen4 GGUF (both parts; `UD-Q2_K_XL` or `UD-Q4_K_XL`); network access to Hugging Face | Linux only | **partly**: 1-layer run of the real converter byte-identical to the development build's file, plus routing, the Q4_K helper build and the parity gates on a tiny model; a full Q4_K_XL conversion completed successfully with this tree (details below) |
 
 Anything else ends with exit code 5 and the list of supported types. Exit codes: 0 ok, 1 error, 2 usage, 5 model problem (unsupported type, missing files, not enough disk).
 
@@ -93,21 +93,33 @@ The tensor layout is [qwen4_35b_contract.md](qwen4_35b_contract.md).
 ```sh
 pip install numpy torch gguf huggingface_hub
 hf download Qwen/Qwen4-35B-A3B --include "*.json" "*.jinja" --local-dir hf/qwen4-35b-a3b
-hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q2_K_XL/*" --local-dir gguf   # both parts, 15.05 + 10.73 GiB
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q2_K_XL/*" --local-dir gguf   # both parts, 15.05 + 10.73 GB
 veltra convert hf/qwen4-35b-a3b --gguf gguf/UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf -o models/qwen4-35b-a3b.vlt --threads 8
 veltra run models/qwen4-35b-a3b.vlt --verbose
 ```
 
+For higher-quality expert blocks, use `UD-Q4_K_XL` instead: **24.72 GB + 11.52 GB
+(23.02 + 10.73 GiB)**. Its experts are mixed: Q4_K blocks are copied bit-exact, while
+Q5_K/Q6_K and the Q5_K MTP experts are requantized to Q4_K. The resulting file is larger
+(~39 GiB) and slower per token, but keeps more expert precision.
+
+```sh
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "UD-Q4_K_XL/*" --local-dir gguf
+veltra convert hf/qwen4-35b-a3b \
+  --gguf gguf/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf \
+  -o models/qwen4-35b-a3b-q4k.vlt --threads 8
+```
+
 What the converter does (`python/export_qwen4_stream.py`):
 
-- **Routed experts** come from the GGUF: IQ3_XXS, IQ4_XS and Q4_K tensors are copied bit-exact; the 24 `down` tensors that are IQ3_S are re-quantised to Q4_K (with a small C++ helper that it compiles
-  with `c++`, or `-- --q4k-so FILE`), so every expert of all 40 layers is a Q4_K-family tensor the APEX kernels can use.
+- **Routed experts** come from the GGUF: Q2_K / Q3_K / Q4_K / IQ2_XS / IQ3_XXS / IQ4_XS tensors are copied bit-exact. Any other type (IQ3_S `down` tensors in UD-Q2_K_XL, Q5_K/Q6_K and the Q5_K MTP block in UD-Q4_K_XL, Q8_0, BF16, ...) is dequantized and re-quantized to Q4_K with a small C++ helper that it compiles
+  with `c++` (or `-- --q4k-so FILE`), so every expert of all 40 layers is a Q4_K-family tensor the APEX kernels can use.
 - **Dense weights** (attention, DeltaNet, embeddings, head, hyper-connection mixers) come from the Hugging Face BF16 shards, converted to 4-bit `.n4`. Shards 31-33 are downloaded whole into
   `<output folder>/qwen4_tmp`; the others are read with HTTP range requests. `VELTRA_QWEN4_BASE_URL` points the downloads at a mirror. A shard that is already in `<hf_dir>` or `qwen4_tmp` is used as it is.
 - **PLE table** (the 20B n-gram embedding): downloaded one Hugging Face shard at a time, quantised per row to INT8 with an F16 scale (about 20.8 GiB), and the shard it downloaded is deleted again.
 - **MTP block**: included.
 
-The output is about 35 GiB (the file used for all Qwen4 numbers is 37.54 GB = 34.96 GiB). `veltra convert` checks 36 GiB free in the output folder; the scratch folder comes on top. Extra converter flags go after `--`
+The UD-Q2_K_XL output is about 35 GiB (the file used for all Qwen4 numbers is 37.54 GB = 34.96 GiB); UD-Q4_K_XL produces about 39 GiB. `veltra convert` checks 40 GiB free in the output folder; the scratch folder comes on top. Extra converter flags go after `--`
 (`--expert-window N`, `--clips-n4 LIST`, `--tmp-dl DIR`, `--q4k-so FILE`; `python python/export_qwen4_stream.py --help`).
 
 **What was and was not verified for this release.** The converter was ported from the development build that produced the 37.54 GB file and was generalised (no fixed server paths; folders and the GGUF are
@@ -119,8 +131,17 @@ arguments). Checked: `veltra convert` accepts `qwen4_moe`, rejects a folder with
 that `veltra` re-opened as `arch qwen4, 1 layers, 811 tensors`. **All 811 tensors** (embeddings, head, hyper-connection mixer, layer 0 with its 256 experts) are byte-identical to the same tensors of the
 37.54 GB file of the development build. `--max-layers N` is a debug switch: it skips the MTP block and the PLE table, so its output opens but does not run.
 
-**Not run:** the full 35B conversion (about 75 GiB of downloads). Layers 1-39, the MTP block and the 20B PLE table were therefore not compared with the development build's file, and the full-run time and peak memory
-are not claimed. If you run it, the output should have `arch qwen4`, 40 layers and about 35 GiB.
+**Full UD-Q4_K_XL run (Linux, 10 December 2026):** the full 40-layer conversion was run on this
+tree with the real UD-Q4_K_XL GGUF and real Hugging Face shards. It produced **39.05 GiB,
+40 layers, 32,857 tensors, 31,488 Q4_K expert tensors** in **43.5 min** with **3.97 GiB peak
+RSS**. The converter reopened the result as `arch qwen4, 40 layers, hybrid DeltaNet +
+attention`; a 256-token code prompt produced a coherent answer. The Q5_K → Q4_K verifier
+reported correlation `0.997551`; the verifier now also enforces relative RMSE below 0.1.
+
+**Not run:** the full UD-Q2_K_XL conversion (about 75 GiB of downloads). Its layers 1-39,
+MTP block and 20B PLE table were therefore not compared with the development build's file;
+only its 1-layer smoke test is counted above. The full UD-Q4_K_XL run is the completed run
+described in the previous paragraph.
 
 ## Troubleshooting
 

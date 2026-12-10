@@ -990,8 +990,9 @@ const char* kConvertHelp =
     "    qwen3_moe    Qwen3-30B-A3B family: python/export_qwen3_moe_stream.py (nibble INT4 experts)\n"
     "    qwen3_5_moe  Qwen3.6-35B-A3B: python/export_qwen36_stream.py; needs --gguf (the unsloth UD-Q2_K_XL GGUF supplies the routed experts); tested on Linux only\n"
     "    qwen4_moe    Qwen4-35B-A3B: python/export_qwen4_stream.py; <hf_dir> only needs config.json, model.safetensors.index.json and the tokenizer files; --gguf is the FIRST part\n"
-    "                 of the unsloth UD-Q2_K_XL GGUF (the second part next to it); the dense and PLE shards are downloaded from Hugging Face (VELTRA_QWEN4_BASE_URL\n"
-    "                 picks a mirror) into <output folder>/qwen4_tmp; needs a C++ compiler for the Q4_K helper; Linux only; the output is about 35 GiB\n"
+    "                 of an unsloth UD-Q2_K_XL or UD-Q4_K_XL GGUF (the second part next to it); the dense and PLE shards are downloaded from Hugging Face\n"
+    "                 (VELTRA_QWEN4_BASE_URL picks a mirror) into <output folder>/qwen4_tmp; needs a C++ compiler for the Q4_K helper; Linux only;\n"
+    "                 the output is about 35 GiB (UD-Q2_K_XL) or 39 GiB (UD-Q4_K_XL)\n"
     "  The MoE converters need python3 with numpy and torch (and the gguf package for Qwen3.6/Qwen4, or --gguf-py DIR with the gguf-py folder of llama.cpp).\n"
     "  Install: pip install numpy torch gguf. VELTRA_PYTHON picks the interpreter.\n"
     "  .vlt is the current file name; .lbt is the old name of the same format (the engine reads both). --force skips the free-disk check.\n"
@@ -1050,7 +1051,7 @@ int cmd_convert(const std::vector<std::string>& args) {
             return kModelProblem;
         }
         if (gguf.empty()) {
-            fail("Qwen4 needs --gguf <Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf> (the unsloth UD-Q2_K_XL GGUF; the second part next to it): its routed experts are copied from that file. See docs/CONVERSION.md.");
+            fail("Qwen4 needs --gguf <Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf or Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf> (the unsloth GGUF; the second part next to it): its routed experts are copied or requantized from that file. See docs/CONVERSION.md.");
             return kUsage;
         }
     } else if (shards == 0) { fail("no *.safetensors files in " + src + " (the download is incomplete?)"); return kModelProblem; }
@@ -1064,7 +1065,7 @@ int cmd_convert(const std::vector<std::string>& args) {
     if (outdir.empty()) outdir = ".";
     fs::create_directories(outdir, ec);
     uint64_t need = static_cast<uint64_t>(in_bytes * 0.30) + (1ull << 30);
-    if (kind == cfg::ConvertKind::Qwen4) need = 36ull << 30;   // measured output 34.96 GiB; the scratch shards (<output folder>/qwen4_tmp) come on top
+    if (kind == cfg::ConvertKind::Qwen4) need = 40ull << 30;   // UD-Q2_K_XL: 34.96 GiB, UD-Q4_K_XL: 39.05 GiB; scratch shards (<output folder>/qwen4_tmp) come on top
     if (kind == cfg::ConvertKind::HybridMoe && !gguf.empty()) {   // the routed experts come from the GGUF as they are: the output is about the size of the GGUF
         const uint64_t gb = static_cast<uint64_t>(fs::file_size(gguf, ec));
         if (!ec && gb > 0) need = static_cast<uint64_t>(gb * 1.10) + (1ull << 30);
