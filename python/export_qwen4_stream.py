@@ -4,7 +4,7 @@
 Sources:
   - Routed experts (layers 0..39): from an unsloth Qwen4 GGUF (`UD-Q2_K_XL`, `UD-Q4_K_XL`, ...):
       Q2_K / Q3_K / Q4_K / IQ2_XS / IQ3_XXS / IQ4_XS are copied BIT-EXACT via gguf_qk2.pack_any;
-      any other expert type (IQ3_S in UD-Q2_K_XL, Q5_K/Q6_K in UD-Q4_K_XL, its BF16 MTP block, Q8_0, ...)
+      any other expert type (IQ3_S in UD-Q2_K_XL, Q5_K/Q6_K in UD-Q4_K_XL, its Q5_K MTP block, Q8_0, BF16, ...)
       is dequantized via gguf.quants.dequantize and quantized to Q4_K via libq4k_quant.so,
       so EVERY routed expert across all 40 layers keeps is_qk()==true for apex_moe_flow & BMASS.
   - MTP block (`mtp.*`): experts Q4_K (verified from GGUF blk.40 or HF shard 31) + dense n4 + norms F32 + hc_mixer.
@@ -184,7 +184,7 @@ class GgufExperts:
         qt = t.tensor_type.name
         cols, rows, E = (int(x) for x in t.shape)
         bs, ts = self.gguf.GGML_QUANT_SIZES[t.tensor_type]
-        assert bs == qk.QK_K, (qt, bs)
+        assert cols % bs == 0, (qt, cols, bs)
         bpr = cols // bs * ts
         assert int(t.n_bytes) == E * rows * bpr, (t.name, int(t.n_bytes), E * rows * bpr)
         return t, qt, rows, cols, bpr, E
@@ -359,8 +359,9 @@ def job_expert_q4(gg: GgufExperts, q4kq: Q4KQuantizer, layer: int, e: int):
             buf = qk.pack_any(a, qt)
             out.append((f"blk.{layer}.e{e}.{proj}.{qk.SUFFIX[qt]}", buf, lbt.U8, (rows, cols // qk.QK_K * qk.QK_BYTES[qt]), qt))
         else:
-            # IQ3_S (UD-Q2_K_XL) and BF16 (the Q4_K_XL MTP block): dequantize
-            # and re-quantize to Q4_K, the largest .qk expert format.
+            # IQ3_S (UD-Q2_K_XL), Q5_K/Q6_K and the MTP block in UD-Q4_K_XL,
+            # BF16/Q8_0: dequantize and re-quantize to Q4_K, the largest .qk
+            # expert format.
             w = gg.gguf.quants.dequantize(a, getattr(gg.gguf.GGMLQuantizationType, qt))
             buf = q4kq.encode_qk(w)
             out.append((f"blk.{layer}.e{e}.{proj}.q4k", buf, lbt.U8, (rows, cols // 256 * 148), "Q4_K"))
@@ -401,8 +402,9 @@ def check_order_l0(gg: GgufExperts, index_path: str):
 
 
 def verify_q4k_quant(gg: GgufExperts, q4kq: Q4KQuantizer):
-    # UD-Q2_K_XL has IQ3_S down tensors; UD-Q4_K_XL carries Q4_K experts and a
-    # BF16 MTP block.  Verify the first expert that actually needs requantizing.
+    # UD-Q2_K_XL has IQ3_S down tensors; UD-Q4_K_XL carries mixed Q4_K/Q5_K/Q6_K
+    # experts and a Q5_K MTP block.  Verify the first expert that actually needs
+    # requantizing.
     for layer in (0, 40):
         try:
             a, qt, rows, cols = gg.raw(layer, "down", 0)
@@ -414,8 +416,10 @@ def verify_q4k_quant(gg: GgufExperts, q4kq: Q4KQuantizer):
         buf = q4kq.encode_qk(ref)
         got = k1.unpack_qk(buf, "Q4_K", rows, cols)
         cc = float(np.corrcoef(ref.ravel(), got.ravel())[0, 1])
-        log(f"libq4k_quant verify on blk.{layer}.e0.down ({qt} -> Q4_K): corr={cc:.6f}")
+        rrmse = float(np.sqrt(np.mean((ref - got) ** 2)) / (np.sqrt(np.mean(ref ** 2)) + 1e-12))
+        log(f"libq4k_quant verify on blk.{layer}.e0.down ({qt} -> Q4_K): corr={cc:.6f}, relative RMSE={rrmse:.6f}")
         assert cc > 0.995, cc
+        assert rrmse < 0.1, rrmse
         return
     log("libq4k_quant verify skipped: sampled experts are already .qk types")
 
