@@ -22,7 +22,7 @@ bool apex_quant_row(const float* x, int n, int8_t* q, int16_t* b, float* s) {
 }
 
 namespace {
-constexpr int kApexT = 16;   // flow path: forwards of fewer than 16 tokens (decode and verify)
+constexpr int kApexT = 32;   // flow path: forwards of fewer than 16 tokens (decode and verify)
 
 struct ApexSlots {           // the E activation slots an expert's matrix is multiplied with
     const int8_t* q = nullptr;
@@ -252,7 +252,13 @@ void apex_moe_flow(ApexFlow& F, const ApexExpert* ex, int nex, const float* h, i
     F.q.resize(qt); F.b.resize(bt); F.dq.resize(dqt); F.db.resize(dbt); F.yg.resize(ygt); F.yu.resize(yut); F.yd.resize(ydt);
     F.order.resize(nex);
     for (int j = 0; j < nex; j++) F.order[j] = j;
-    if (ntok > 1) std::stable_sort(F.order.begin(), F.order.end(), [&](int a, int b) { return ex[a].nt > ex[b].nt; });
+    // Default: process experts in their natural index (address) order so the concurrent reads across
+    // threads stay clustered in the expert tensor (DRAM row-buffer locality; moe ~108 -> ~103 ms at
+    // T=16). Bit-exact: the per-token combine always sums experts in ascending index order
+    // (transformer.cpp combine_fn), so the computation order cannot change any floating-point result.
+    // VELTRA_MOE_LPT=1 restores the old longest-task-first order (A/B / rollback).
+    static const bool lpt_order = lb::env_get("MOE_LPT") && std::atoi(lb::env_get("MOE_LPT")) != 0;
+    if (ntok > 1 && lpt_order) std::stable_sort(F.order.begin(), F.order.end(), [&](int a, int b) { return ex[a].nt > ex[b].nt; });
     const bool serial_prep = ntok == 1;
     if (serial_prep) hp.run(h, 0);
     F.prep_next.store(0, std::memory_order_relaxed); F.prep_done.store(serial_prep ? ntok : 0, std::memory_order_relaxed);

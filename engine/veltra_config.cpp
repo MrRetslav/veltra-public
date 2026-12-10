@@ -317,6 +317,7 @@ Launch build_launch(const LaunchInputs& in) {
     add_model_defaults(in.model, seen, &fam);
     for (const std::string& a : fam.args) out.args.push_back(a);
     for (const std::string& n : fam.notes) out.notes.push_back(n);
+    for (const auto& e : fam.env) out.env.push_back(e);
     return out;
 }
 
@@ -347,26 +348,42 @@ FitReport check_model_fit(uint64_t model_bytes, uint64_t avail_ram, uint64_t tot
 }
 
 void add_model_defaults(const ModelFacts& f, const std::vector<std::string>& user_args, Launch* out) {
-    if (model_family(f) != "hybrid-moe-mtp" || f.arch != "qwen3") return;   // only the architecture this release runs (Qwen3.6); Qwen4 is not in this tree
+    if (model_family(f) != "hybrid-moe-mtp") return;
+    const bool q36 = f.arch == "qwen3", q4 = f.arch == "qwen4";   // the architectures this tree runs with a native MTP block: Qwen3.6 and Qwen4
+    if (!q36 && !q4) return;
     const std::string label = f.name.empty() ? f.arch : f.name;
-    // --apex-exact alone keeps the top-6 experts of --pareto-max; the measured lossless setting of this model is native top-8 routing
-    if (has_flag(user_args, "--apex-exact") && !has_flag(user_args, "--moe-k")) {
+    // --apex-exact alone keeps the top-6 experts of --pareto-max; the measured lossless setting of Qwen3.6 is native top-8 routing
+    if (q36 && has_flag(user_args, "--apex-exact") && !has_flag(user_args, "--moe-k")) {
         out->args.push_back("--moe-k");
         out->args.push_back("8");
         out->notes.push_back("model " + label + ": --apex-exact runs native top-8 routing (--moe-k 8); pass --moe-k 6 for the faster top-6 setting");
+    }
+    // Qwen4: sparse outlier residual instead of the second int8 activation plane (passes the 8k-token KL gate at c=5; c=6 does not). Environment: a variable that is set wins.
+    if (q4) {
+        out->env.push_back({"VELTRA_OUTL", "5"});
+        out->env.push_back({"VELTRA_MTP_MCOST_Q4", "1"});   // measured verify-pass cost table of Qwen4 for the draft-length accountant
+        out->notes.push_back("model " + label + ": VELTRA_OUTL=5 (sparse outlier residual, exact quality gate passed); set VELTRA_OUTL=0 to turn it off");
     }
     for (size_t i = 0; i + 1 < user_args.size(); i++)
         if (user_args[i] == "--mtp" && user_args[i + 1] == "0") return;      // the user switched MTP off: leave it alone
     std::string added;
     if (!has_flag(user_args, "--mtp")) { out->args.push_back("--mtp"); out->args.push_back("1"); added += " --mtp 1"; }
-    if (!has_flag(user_args, "--mtp-k") && !has_flag(user_args, "--apex-turbo")) { out->args.push_back("--mtp-k"); out->args.push_back("6"); added += " --mtp-k 6"; }
-    if (!added.empty()) out->notes.push_back("model " + label + " has a native MTP block:" + added + " (same tokens as without MTP; --mtp 0 turns it off)");
+    if (!has_flag(user_args, "--mtp-k") && !has_flag(user_args, "--apex-turbo")) {
+        const char* k = q4 ? "1" : "6";   // with --adaptive-draft this is the base length; the draft head's confidence pushes it beyond or stops early
+        out->args.push_back("--mtp-k"); out->args.push_back(k); added += std::string(" --mtp-k ") + k;
+    }
+    // Qwen3.6 in exact (top-8) mode: --adaptive-draft measured about 5% slower than fixed --mtp-k 6 (docs/BENCHMARKS.md), so it is not added there
+    if (!has_flag(user_args, "--adaptive-draft") && !(q36 && has_flag(user_args, "--apex-exact"))) { out->args.push_back("--adaptive-draft"); added += " --adaptive-draft"; }
+    // n-gram extension of the draft chain: a measured win on Qwen4 (+7.8%), slower on Qwen3.6
+    out->env.push_back({"VELTRA_ADAPT_NGRAM", q4 ? "1" : "0"});
+    if (!added.empty()) out->notes.push_back("model " + label + " has a native MTP block:" + added + " (same tokens as without MTP; --mtp 0 turns it off, --adaptive-draft 0 uses fixed draft lengths)");
 }
 
 ConvertKind convert_kind(const std::string& model_type) {
     if (model_type == "qwen3") return ConvertKind::Dense;
     if (model_type == "qwen3_moe") return ConvertKind::Moe;
     if (model_type == "qwen3_5_moe") return ConvertKind::HybridMoe;
+    if (model_type == "qwen4_moe") return ConvertKind::Qwen4;
     return ConvertKind::Unsupported;
 }
 

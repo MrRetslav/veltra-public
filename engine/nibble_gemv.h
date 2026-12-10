@@ -16,7 +16,10 @@
 
 namespace lb {
 
+// Sparse outlier residual (VELTRA_OUTL): per slot (= token) ascending column index / residual value lists, applied inside the AVX2 maddubs kernel while the weight tile is in L1
+struct NibOl { const int32_t* idx; const float* val; const int* cnt; const float* inv; int cap; int nslots; };
 struct NibView {
+    const NibOl* ol = nullptr; int ol_t0 = 0;   // ol_t0 = index of this view's first tile within the full matrix (split-K sub views)
     int rows = 0, ntile = 0;
     const uint8_t* w = nullptr;   // n4 tensor data, 64-byte aligned
     const float* gs = nullptr;    // f32 HALF group scales 0.5*gs, layout [row_block][tile][64 rows] (rows >= `rows` are 0)

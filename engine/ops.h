@@ -26,6 +26,19 @@ float dot_f32_i8_blocks(const float* x, const int8_t* q, const float* sc, int bl
 // y[i] += w * sc[i / block] * q[i]
 void axpy_i8_blocks(float* y, float w, const int8_t* q, const float* sc, int block, int n);
 
+// GQA multi-head AXPY: one int8 row `q` (block-quantised by `sc`) is applied to
+// G contiguous output rows `ybase + h*hd`, with per-head weight `w[h]`.
+// Arithmetic per head is identical to calling axpy_i8_blocks() G times, but the
+// row is loaded/dequantised once instead of G times.
+void axpy_i8_blocks_multi(float* ybase, int hd, const float* w, const int8_t* q,
+                          const float* sc, int block, int n, int G);
+
+// GQA multi-head dot: one int8 K row is dequantised once and dotted against G
+// query heads `xbase + h*xstride`.  Per-head result is bit-identical to
+// dot_f32_i8_blocks(xbase + h*xstride, q, sc, block, n).
+void dot_f32_i8_blocks_multi(const float* xbase, int xstride, const int8_t* q,
+                             const float* sc, int block, int n, int G, float* out);
+
 // Exact-head screening kernel: out[r*np + p] = sum_i xu[p][i] * w[r][i] (xu = uint8 activation planes, w = int8 rows,
 // row stride H). Integer arithmetic, exact; AVX-512 VNNI when available, AVX2 / scalar otherwise.
 void head_dots_i8(const int8_t* w, int rows, int H, const uint8_t* xu, int np, int32_t* out);

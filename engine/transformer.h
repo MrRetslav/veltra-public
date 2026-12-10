@@ -35,6 +35,40 @@ struct LayerWeights {
     bool shared = false;                   // shared expert + sigmoid gate
     LbLinear sh_gate_w, sh_up, sh_down;
     const uint16_t* sh_router = nullptr;   // [H] f16
+    // Qwen4 extensions
+    struct HcWeights {
+        std::vector<float> norm;
+        LbLinear down, up;
+        const uint16_t* inject = nullptr;  // [hc_count][hc_count * H] f16
+        bool valid() const { return !norm.empty(); }
+    } attn_hc, mlp_hc;
+    struct PleWeights {
+        bool valid = false;
+        int ngram_size = 0, heads_per_ngram = 0, ngram_heads = 0, head_dim = 0, conv_k = 4, dilation = 3, state_len = 9;
+        std::vector<int64_t> mult, offsets, vocab_sizes;
+        const TensorRef* emb = nullptr;
+        const TensorRef* emb_scale = nullptr;
+        LbLinear key_proj, value_proj;
+        std::vector<float> norm_key, norm_query, norm_conv, conv_t;   // conv_t: [conv_k][hc_count * H]
+    } ple;
+    struct QsaWeights {
+        bool valid = false;
+        LbLinear qk;
+        std::vector<float> q_norm, k_norm;
+    } qsa;
+};
+
+struct PleLayerState {
+    std::vector<int> ctx_tok[2];
+    AlignedVec<float> conv[2];
+    int cur = 0;
+    std::vector<int> ltok;
+    AlignedVec<float> lconv;
+};
+
+struct QsaLayerCache {
+    std::vector<float> raw_k;    // [max_seq][ihd]
+    std::vector<float> comp_k;   // [max_seq / compress_ratio][ihd]
 };
 
 // Per-sequence recurrent state of the DeltaNet layers (hybrid models). Double-buffered per layer: a forward reads buffer `cur` and writes the other one,
@@ -115,6 +149,20 @@ struct KvCache {
     size_t bytes() const;
 };
 
+// Live per-sequence state of a hybrid model (independent streams): its own KV cache, DeltaNet recurrent
+// state, PLE conv/context state and QSA compressed-key cache, plus the DeltaNet commit bookkeeping.
+// forward_seq() swaps this in around forward(), so N streams can be prefilled/decoded one at a time.
+struct HybridSeqState {
+    KvCache kv;
+    std::vector<DnLayerState> dn;
+    std::vector<PleLayerState> ple;
+    std::vector<QsaLayerCache> qsa;
+    int dn_pos = 0;
+    bool dn_pending = false;
+    int dn_pend_start = 0, dn_pend_T = 0;
+    bool dn_logged = false;
+};
+
 // Snapshot of a hybrid model's per-sequence state at token position `pos` (prefix cache): the committed DeltaNet state (S + conv per DeltaNet layer) and a
 // copy of the KV positions [0, pos) of every KV layer (full-attention layers + the MTP layer). Restoring it makes forward(start = pos) valid again.
 struct HybSnapshot {
@@ -124,6 +172,10 @@ struct HybSnapshot {
     bool dn_f16 = false;
     std::vector<AlignedVec<float>> S, conv;      // per layer (empty for full-attention layers)
     std::vector<AlignedVec<uint16_t>> S16;       // per layer when dn_f16 = true
+    std::vector<std::vector<int>> ple_tok;
+    std::vector<AlignedVec<float>> ple_conv;
+    std::vector<std::vector<float>> qsa_raw_k, qsa_comp_k;
+    int qsa_ihd = 0;
     std::vector<int8_t> k8, v8;                  // [layer*kv_head][pos][head_dim] (compact: stride pos, not max_seq)
     std::vector<float> ks, vs, kf, vf;
     size_t bytes() const {
@@ -131,6 +183,10 @@ struct HybSnapshot {
         for (const auto& v : S) n += v.size() * 4;
         for (const auto& v : S16) n += v.size() * 2;
         for (const auto& v : conv) n += v.size() * 4;
+        for (const auto& v : ple_tok) n += v.size() * sizeof(int);
+        for (const auto& v : ple_conv) n += v.size() * 4;
+        for (const auto& v : qsa_raw_k) n += v.size() * 4;
+        for (const auto& v : qsa_comp_k) n += v.size() * 4;
         return n;
     }
 };
@@ -162,6 +218,7 @@ struct BatchOpts {
     bool screen_ok = false;   // allow the probabilistic 4-bit screened head when exactly one logits row is requested
     int fast = -1;            // -1 = prefill-sized forwards (T >= 64) use the weight-stationary K-quant kernel / tile scales (float order != T=1), 0 = never (bit-identical to B=1), 1 = always
     bool count_experts = false;   // accumulate unique-expert statistics (T <= 256)
+    int* greedy_argmax = nullptr; // optional [T]: greedy rows get their exact argmax id written here instead of T*V logits (screened head)
 };
 
 class Transformer {
@@ -205,6 +262,20 @@ public:
     // Run T tokens at positions [start, start+T). Writes K/V for those positions (all non-skipped layers).
     // logits: [(T - logits_from)][vocab]. Does not modify kv().len (caller manages commits).
     void forward(const int* tokens, int T, int start, const ForwardOpts& o, float* logits);
+    bool dn_batch_selftest(std::string* why);   // bit-exactness of hyb_deltanet_batch vs hyb_deltanet (T=1..8)
+    // Independent hybrid streams: allocate a zeroed per-sequence state, run forward() with it swapped in,
+    // and a token-exact self-test of prefill+decode through forward_seq vs the global single-stream path.
+    HybridSeqState new_seq_state(int max_seq);
+    void forward_seq(HybridSeqState& s, const int* tokens, int T, int start, const ForwardOpts& o, float* logits);
+    // Packed prefill of several prompts in one weight pass (bit-identical to one forward_seq per prompt).
+    bool prefill_packed(const int* const* toks, const int* lens, int nj, HybridSeqState* const* sts, std::string* why = nullptr);
+    bool prefill_pack_selftest(std::string* why, const std::vector<std::vector<int>>& prompts);
+    // Weight-stationary batched decode of T independent hybrid streams (one token each). seqs[t] is the
+    // stream whose KV/DeltaNet/PLE state item t advances; items[t].pos is that token's absolute position.
+    void forward_batch_hybrid(const BatchItem* items, int T, HybridSeqState* const* seqs, const BatchOpts& o, float* logits);
+    bool seq_selftest(std::string* why);
+    bool seq_selftest(std::string* why, const std::vector<int>& prompt, int steps);
+    bool hybrid_batch_selftest(std::string* why);   // batched decode of N streams vs sequential forward_seq (token-exact)
 
     // Benchmark / parity hooks (lb_gen --bench-head / --head-parity): run only the output head on given post-norm hidden vectors.
     void head_only(const float* hidden, int Tl, float* logits) { lm_head(hidden, Tl, logits); }
@@ -297,7 +368,9 @@ public:
     void set_tree_capture(bool on) { tree_capture_ = on; if (!on) tree_tok_mask_.clear(); }
     const std::vector<uint64_t>& tree_tok_mask() const { return tree_tok_mask_; }
     void set_verify_reach(const float* reach, int n) { if (reach && n > 0) verify_reach_.assign(reach, reach + n); else verify_reach_.clear(); }
-    const float* resid_buf() const { return x_.data(); }    // pre output-norm hidden rows (residual stream) of every token of the last forward()
+    const float* resid_buf() const { return cfg_.has_hc() ? hyper_x_.data() : x_.data(); }    // pre output-norm hidden rows of every token of the last forward()
+    int resid_dim() const { return cfg_.has_hc() ? cfg_.hc_count * cfg_.hidden_size : cfg_.hidden_size; }
+    const std::vector<float>& mtp_last_logits_debug() const { return mtp_tmp_; }
 
 private:
     void lm_head(const float* hidden, int Tl, float* logits);
@@ -341,8 +414,9 @@ private:
     void load_mtp();
     int mtp_draft_argmax(const float* x);
     int mtp_l_ = -1;                       // MTP layer index in layers_ (-1 = no MTP block)
-    LbLinear mtp_fc_;
-    std::vector<float> mtp_pre_emb_, mtp_pre_hid_, mtp_norm_, mtp_cat_, mtp_tmp_;
+    LbLinear mtp_fc_, mtp_fc_emb_, mtp_fc_hid_;
+    LayerWeights::HcWeights hc_mixer_, mtp_hc_mixer_;
+    std::vector<float> mtp_pre_emb_, mtp_pre_hid_, mtp_norm_, mtp_cat_, mtp_tmp_, mtp_in_;
     std::vector<int> mtp_extra_;
     std::vector<uint8_t> mtp_extra_seen_;
     struct MtpBest { float v; int id; float s; };   // per chunk: best score, its id, sum of exp(score - v)
@@ -356,11 +430,24 @@ private:
     void hyb_begin(int start, int T, const ForwardOpts& o);          // commit / roll back the pending DeltaNet chain so that the state is at `start`
     void hyb_commit(int n);                                         // keep the first n tokens of the pending chain (n == pend_T: just swap the buffers)
     void hyb_mixer(int layer, int T, int start, bool use_res);      // h_ (normed) -> x_ += mixer output, for a DeltaNet or a gated full-attention layer
-    void hyb_deltanet(int layer, int T, bool use_res);              // h_ -> o_
-    void hyb_attention(int layer, int T, int start, bool use_res);  // h_ -> o_
+    void hyb_deltanet(int layer, int T, bool use_res, DnLayerState* st_in = nullptr,
+                      const float* h_in = nullptr, float* out = nullptr);  // h_ -> o_; st_in = per-stream state (default dn_[layer])
+    void hyb_deltanet_batch(int layer, int T, DnLayerState* const* st, bool use_res);  // batched decode: row t advances st[t]
+    void hyb_attention(int layer, int T, int start, bool use_res, const float* h_in = nullptr, float* out = nullptr,
+                       KvCache* const* kvs = nullptr, const int* poss = nullptr);  // h_ -> o_; kvs/poss = per-row KV slices (batched decode)
     void hyb_shared_expert(const LayerWeights& w, int T, bool use_res);   // o_ += sigmoid(h_ . sh_router) * shared_expert(h_)
+    void hyb_hc_pre(const LayerWeights::HcWeights& hc, const float* hyper, int T, bool use_res, float* mixed_out, float* inj_out);
+    void hyb_hc_inject(float* hyper, const float* sub_out, const float* inj, int T);
+    void hyb_ple(int l, const int* tokens, int T, bool use_res, float* hyper = nullptr, PleLayerState* ple = nullptr);
+    void attention_qsa(int layer, const float* q, const float* iq, int T, int start, float* out);
     bool hybrid_ = false;
     std::vector<DnLayerState> dn_;                                  // indexed by layer (empty for full-attention layers)
+    std::vector<PleLayerState> ple_st_;
+    std::vector<QsaLayerCache> qsa_kv_;
+    std::vector<float> hyper_x_, hc_inj_, hc_norm_buf_, hc_d_buf_, hc_u_buf_;
+    std::vector<float> ple_emb_buf_, ple_key_, ple_val_, ple_q_, ple_gv_, ple_gvn_, ple_conv_out_;
+    std::vector<float> qsa_qk_, qsa_iq_;
+    std::vector<float> qsa_ps_acc_, qsa_ps_m_, qsa_ps_e_;            // flash-decoding slice partials (long-context T=1)
     int dn_pos_ = 0;                                                // tokens consumed by the committed state
     bool dn_pending_ = false;
     int dn_pend_start_ = 0, dn_pend_T_ = 0;
@@ -450,5 +537,23 @@ private:
 // and the always-kept ids (all ids < n_first, the model's eos ids and the special ids 151643..151699 so generation can terminate).
 bool load_id_list_file(const std::string& path, std::vector<int>* ids, std::string* err);
 std::vector<int> head_vocab_ids(const ModelConfig& cfg, int n_first, const std::vector<int>& extra);
+
+// One independent stream of a batched generation (engine/hybrid_forward.cpp, hybrid_generate_batch).
+struct HybridBatchJob {
+    const std::vector<int>* prompt = nullptr;
+    const GenOptions* opt = nullptr;
+    std::function<bool(int)> on_token;   // raw generated token; return false to cancel
+    std::function<void()> on_done;       // optional: called as soon as this stream finished (stats are final)
+    GenStats stats;
+};
+// Mid-batch admission: appends up to `active`-aware extra jobs to `jobs` and returns how many it added.
+// The callback may append at most (cap - active) entries, where cap is the caller's batch limit.
+using HybridAdmitFn = std::function<int(std::vector<HybridBatchJob>& jobs, int active)>;
+// Prefill + batched decode of N independent hybrid streams. Returns false (no work done) when the
+// batch is not eligible (non-hybrid, QSA context, test-time search, empty prompt). When `admit` is set,
+// new streams are pulled into the running batch as slots free up (each one prefilled like the initial
+// batch, so its tokens stay identical to the single-stream path).
+bool hybrid_generate_batch(Transformer& model, const ModelConfig& cfg, std::vector<HybridBatchJob>& jobs,
+                           const HybridAdmitFn& admit = nullptr);
 
 }  // namespace lb

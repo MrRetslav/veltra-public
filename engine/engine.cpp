@@ -177,6 +177,73 @@ public:
         return st;
     }
 
+    // Batched generation: decode the eligible requests together (hybrid continuous batching); run the rest
+    // through the normal generate() so sampling/search/prefix-cache behaviour is unchanged for them.
+    void generate_batch(std::vector<BatchGenItem>& items, const BatchAdmitFn& admit) override {
+        if (items.empty()) return;
+        if (!cfg_.hybrid()) { for (auto& it : items) it.stats = generate(*it.prompt, *it.opt, it.cb); return; }
+        const int qsa_thr = cfg_.has_qsa() ? (cfg_.indexer_budget / std::max(1, cfg_.indexer_compress_ratio) + 1) * std::max(1, cfg_.indexer_compress_ratio) : (1 << 30);
+        // Greedy only: the single-stream sampled path consumes its RNG stream through the n-gram lookahead before
+        // it draws the real token, so a batched sampler would not reproduce the same tokens. Sampled requests keep
+        // the exact single-stream path.
+        auto eligible = [&](const BatchGenItem& it) {
+            return it.prompt && it.opt && !it.prompt->empty() && it.opt->search.n <= 1 &&
+                   it.opt->sampling.temperature <= 0.f &&
+                   (int)it.prompt->size() + std::max(0, it.opt->max_new_tokens) + 2 <= qsa_thr;
+        };
+        std::vector<size_t> bat, seq;
+        for (size_t i = 0; i < items.size(); i++) (eligible(items[i]) ? bat : seq).push_back(i);
+        for (size_t i : seq) items[i].stats = generate(*items[i].prompt, *items[i].opt, items[i].cb);
+        if (bat.size() < 2) {   // batched T=1 is slower than the single-stream path (per-row overhead, no weight sharing)
+            for (size_t i : bat) items[i].stats = generate(*items[i].prompt, *items[i].opt, items[i].cb);
+            return;
+        }
+        std::vector<HybridBatchJob> hb;
+        std::vector<std::unique_ptr<Detok>> det;
+        std::vector<size_t> it_index;   // hb[k] <-> items[it_index[k]] (grows when a mid-batch stream is admitted)
+        hb.reserve(bat.size()); det.reserve(bat.size()); it_index.reserve(bat.size());
+        auto add_item = [&](size_t i) {
+            BatchGenItem& it = items[i];
+            det.push_back(std::make_unique<Detok>(*tok_, true));
+            Detok* d = det.back().get();
+            HybridBatchJob j;
+            j.prompt = it.prompt;
+            j.opt = it.opt;
+            TokenCallback cb = it.cb;   // copy: `items` may reallocate when new requests are admitted
+            j.on_token = [cb, d](int tok) { return cb ? cb(tok, d->push(tok)) : true; };
+            hb.push_back(std::move(j));
+            const size_t hbk = hb.size() - 1;
+            it_index.push_back(i);
+            // Per-stream completion: hand the final stats to the caller now, so a short request can reply
+            // while the rest of the batch keeps decoding.
+            hb[hbk].on_done = [&items, &hb, hbk, i] {
+                const GenStats s = hb[hbk].stats;
+                items[i].stats = s;
+                if (items[i].on_done) items[i].on_done(s);
+            };
+        };
+        for (size_t i : bat) add_item(i);
+        HybridAdmitFn hadmit;
+        if (admit) {
+            hadmit = [&](std::vector<HybridBatchJob>& /*jobs*/, int active) -> int {
+                const size_t before = items.size();
+                const int added = admit(items, active);
+                if (added <= 0) return 0;
+                int n_hy = 0;
+                for (size_t i = before; i < items.size(); i++) {
+                    if (eligible(items[i])) { add_item(i); n_hy++; }
+                    else items[i].stats = generate(*items[i].prompt, *items[i].opt, items[i].cb);   // rare newcomer: exact single-stream path
+                }
+                return n_hy;
+            };
+        }
+        if (hybrid_generate_batch(*model_, cfg_, hb, hadmit)) {
+            for (size_t k = 0; k < hb.size(); k++) items[it_index[k]].stats = hb[k].stats;
+        } else {
+            for (size_t k = 0; k < hb.size(); k++) items[it_index[k]].stats = generate(*items[it_index[k]].prompt, *items[it_index[k]].opt, items[it_index[k]].cb);
+        }
+    }
+
     // generate() always starts from the prompt, so a reset only has to drop the cached prefixes when the cache is off
     // (the prefix cache stays valid: it is keyed by the exact token ids of the previous prompts).
     void reset() override {

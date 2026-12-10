@@ -61,6 +61,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <condition_variable>
+#include <deque>
 #include <ctime>
 #include <exception>
 #include <memory>
@@ -74,6 +76,7 @@
 
 #include "backend.h"
 #include "cluster.h"
+#include "cpu_topology.h"
 #include "engine.h"
 #include "http.h"
 #include <filesystem>
@@ -132,6 +135,7 @@ struct Options {
     bool cuda_selftest = false;   // --cuda-selftest: check every CUDA kernel against the CPU reference, then exit
     std::string models_dir;   // --models-dir DIR (default: <exe dir>/models for veltra.exe, ./models otherwise)
     int threads = 0;        // compute threads per generation; 0 = engine default
+    int batch_sched = 0;    // --batch-sched N: decode up to N concurrent chat requests together (0 = off)
     int ctx = 0;            // --ctx N: context to allocate; 0 = the UI setting ("ctx" in /api/ui-state), else the engine default
     bool no_spec = false;   // default for requests that do not send "speculative"
     bool rest = false;      // --rest [idx]: static REST draft index + calibrated gate (greedy requests only, opt-in)
@@ -140,6 +144,8 @@ struct Options {
     float rest_min_gain = 1.30f;   // --rest-min-gain X
     bool mtp = false;       // --mtp [0|1]: native MTP drafts for greedy requests (models with an MTP block; request field "mtp" overrides)
     int mtp_k = 0;          // --mtp-k N (1..7; 0 = preset default: 6 for --apex-turbo, else 2)
+    bool adaptive_draft = false;   // --adaptive-draft [0|1]: MTP draft length chosen per pass by Early-Stop (p1 < 0.50 or chain prob < 0.30) + Deep-Push (up to 14); greedy requests only
+    std::string profile_drafter;   // --profile-drafter PATH: append one JSONL line per MTP draft step (offline analysis)
     int search_n = 1;       // --search-n N: default test-time search width (request field "search_n" overrides; 1 = off)
     int lookup_n = 0;       // --lookup-n K: prompt-lookup (n-gram) drafting with up to K tokens per verify pass (0 = engine default)
     int prefill_chunk = 0;  // --prefill-chunk N: tokens per prefill forward (0 = default 64)
@@ -162,6 +168,31 @@ struct Options {
 // --require-token (set once before listening): when non-empty even loopback peers must send X-Veltra-Token == it.
 std::string g_require_token;
 struct Server;
+// ---- continuous batching (--batch-sched N): one worker decodes up to N chat requests together ----
+struct BatchJob {
+    std::vector<int> prompt;
+    lb::GenOptions opt;
+    lb::TokenCallback cb;
+    lb::GenStats stats;
+    std::atomic<bool> cancel{false};
+    bool done = false, ok = true;
+    std::string error;
+};
+
+struct BatchSched {
+    Server* srv = nullptr;
+    int max_batch = 4;
+    std::mutex mu;
+    std::condition_variable cv, done_cv;
+    std::deque<std::shared_ptr<BatchJob>> q;
+    std::thread worker;
+    std::atomic<bool> stop{false};
+    BatchSched(Server* s, int n) : srv(s), max_batch(std::max(1, n)) { worker = std::thread([this] { run(); }); }
+    ~BatchSched() { stop = true; cv.notify_all(); if (worker.joinable()) worker.join(); }
+    void submit(const std::shared_ptr<BatchJob>& j) { { std::lock_guard<std::mutex> lk(mu); q.push_back(j); } cv.notify_one(); }
+    void run();
+};
+
 std::atomic<Server*> g_server{nullptr};   // for veltra_request_unload() (the desktop app's tray menu)
 
 struct Server {
@@ -191,14 +222,33 @@ struct Server {
     std::atomic<int> connections{0};
     std::atomic<int> queued{0};
     std::atomic<bool> busy{false};
+    std::atomic<int> gen_active{0};   // live generations/batch passes; guards load/unload across the batch worker's gen_mu yield
     std::atomic<uint64_t> requests{0};
     std::atomic<uint64_t> gens_completed{0};
     std::atomic<uint64_t> gens_cancelled{0};
     std::atomic<uint64_t> tokens_out{0};
+    std::atomic<uint64_t> batch_passes{0}, batch_rows{0};   // --batch-sched: weight passes and stream-rows decoded
+    std::atomic<double> last_tok_s{0.0};
+    std::atomic<double> decode_s_sum{0.0};
     std::atomic<uint64_t> id_counter{0};
     std::atomic<bool> bench_running{false};  // POST /api/benchmarks/run: one at a time (409 otherwise)
     std::mutex bench_file_mu;                // serialises read-modify-write of --bench-json
+    std::unique_ptr<BatchSched> sched;       // --batch-sched: the batch worker (owns nothing; runs under gen_mu)
 };
+
+std::atomic<bool> g_stop_server{false};
+std::atomic<sock_t> g_listen_sock{lbhttp::kBadSock};
+#if defined(_WIN32)
+static BOOL WINAPI veltra_ctrl_handler(DWORD ctrl_type) {
+    if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_BREAK_EVENT || ctrl_type == CTRL_CLOSE_EVENT || ctrl_type == CTRL_SHUTDOWN_EVENT) {
+        g_stop_server.store(true);
+        const sock_t ls = g_listen_sock.exchange(lbhttp::kBadSock);
+        if (ls != lbhttp::kBadSock) closesocket(ls);
+        return TRUE;
+    }
+    return FALSE;
+}
+#endif
 
 void log(const std::string& msg) { std::fprintf(stderr, "[veltra-server] %s\n", msg.c_str()); }
 
@@ -386,6 +436,8 @@ ChatRequest parse_chat(const Json& root, const Server& srv) {
     cr.gen.spec.mtp = opt_bool(root, "mtp").value_or(srv.opt.mtp);   // MTP self-disables for sampling requests and models without an MTP block (SpecDecoder)
     const int def_mtp_k = srv.opt.mtp_k > 0 ? srv.opt.mtp_k : (srv.opt.apex_turbo ? 6 : 2);
     cr.gen.spec.mtp_k = static_cast<int>(opt_int(root, "mtp_k", 1, 7).value_or(def_mtp_k));
+    cr.gen.spec.adaptive_draft = srv.opt.adaptive_draft;   // server-wide; acts only on greedy MTP requests
+    cr.gen.spec.profile_drafter = srv.opt.profile_drafter;
     cr.gen.n_threads = static_cast<int>(opt_int(root, "n_threads", 0, kMaxThreads).value_or(srv.opt.threads));
     if (srv.opt.lookup_n > 0) {
         cr.gen.spec.ngram = true;
@@ -641,8 +693,9 @@ private:
     bool stop_hit_ = false;
 };
 
-// Runs one generation (the caller holds the engine lock) and writes the reply.
-void generate_and_reply(Server& srv, sock_t c, const ChatRequest& cr, const std::vector<int>& prompt) {
+// Runs one generation (the caller holds the engine lock, or has released it when use_sched) and writes the reply.
+void generate_and_reply(Server& srv, sock_t c, const ChatRequest& cr, const std::vector<int>& prompt, bool use_sched = false,
+                        std::unique_lock<std::timed_mutex>* gen_lock = nullptr) {
     const int prompt_tokens = static_cast<int>(prompt.size());
     Reply reply(srv, c, cr.stream, cr.stops);
     if (cr.stream && !reply.start_stream()) {
@@ -654,14 +707,31 @@ void generate_and_reply(Server& srv, sock_t c, const ChatRequest& cr, const std:
     lb::GenStats st;
     bool failed = false;
     std::string failure;
-    lb::GenOptions gen = cr.gen;
-    if (gen.search.n > 1) gen.search.keep_going = [c]() { return !lbhttp::peer_gone(c); };
-    try {
-        st = srv.engine->generate(prompt, gen,
-                                  [&reply](int /*token*/, const std::string& piece) { return reply.on_token(piece); });
-    } catch (const std::exception& e) {
-        failed = true;
-        failure = e.what();
+    if (use_sched && srv.sched) {
+        auto job = std::make_shared<BatchJob>();
+        job->prompt = prompt;
+        job->opt = cr.gen;
+        job->cb = [&reply](int /*token*/, const std::string& piece) { return reply.on_token(piece); };
+        srv.sched->submit(job);          // while still holding gen_mu, so the worker's batch sees this job
+        if (gen_lock) gen_lock->unlock();
+        std::unique_lock<std::mutex> lk(srv.sched->mu);
+        while (!job->done) {
+            srv.sched->done_cv.wait_for(lk, std::chrono::milliseconds(50));
+            if (!job->done && lbhttp::peer_gone(c)) job->cancel = true;
+        }
+        lk.unlock();
+        if (!job->ok) { failed = true; failure = job->error; }
+        else st = job->stats;
+    } else {
+        lb::GenOptions gen = cr.gen;
+        if (gen.search.n > 1) gen.search.keep_going = [c]() { return !lbhttp::peer_gone(c); };
+        try {
+            st = srv.engine->generate(prompt, gen,
+                                      [&reply](int /*token*/, const std::string& piece) { return reply.on_token(piece); });
+        } catch (const std::exception& e) {
+            failed = true;
+            failure = e.what();
+        }
     }
     srv.tokens_out += static_cast<uint64_t>(reply.tokens());
 
@@ -677,7 +747,7 @@ void generate_and_reply(Server& srv, sock_t c, const ChatRequest& cr, const std:
         net_log("client disconnected after " + itos(reply.tokens()) + " tokens; generation cancelled (" + reply.gone_why() + ")");
         return;
     }
-    if (st.finish_reason == "cancelled" && gen.search.n > 1) {
+    if (st.finish_reason == "cancelled" && cr.gen.search.n > 1) {
         srv.gens_cancelled++;
         net_log("client disconnected during test-time search; all branches cancelled");
         return;
@@ -693,6 +763,11 @@ void generate_and_reply(Server& srv, sock_t c, const ChatRequest& cr, const std:
     const int completion = st.generated_tokens > 0 ? st.generated_tokens : reply.tokens();
     const std::string usage = usage_json(prompt_tokens, completion);
     const std::string timings = timings_json(st, prompt_tokens, completion, srv.isa);
+    if (st.tokens_per_s > 0.0) srv.last_tok_s.store(st.tokens_per_s, std::memory_order_relaxed);
+    if (st.decode_s > 0.0) {
+        double prev = srv.decode_s_sum.load(std::memory_order_relaxed);
+        while (!srv.decode_s_sum.compare_exchange_weak(prev, prev + st.decode_s, std::memory_order_relaxed)) {}
+    }
 
     const bool ok = cr.stream
                         ? reply.finish_stream(finish, usage, timings)
@@ -772,7 +847,11 @@ void handle_chat(Server& srv, sock_t c, const lbhttp::Request& req) {
         return;
     }
 
-    generate_and_reply(srv, c, cr, prompt);
+    if (srv.sched && cr.gen.search.n <= 1) {
+        generate_and_reply(srv, c, cr, prompt, true, &lock);   // enqueues under gen_mu, then releases it
+    } else {
+        generate_and_reply(srv, c, cr, prompt, false);
+    }
 }
 
 // Strict decimal in [0, 999999999] from a string_view (no sign, no spaces).
@@ -1281,6 +1360,9 @@ std::string load_model_holding_gen(Server& srv, const std::string& path) {   // 
 
 std::string load_model_locked(Server& srv, const std::string& path) {
     std::lock_guard<std::timed_mutex> gen(srv.gen_mu);
+    // The batch worker yields gen_mu between decode steps so queued requests can enqueue; a model swap must never
+    // slip into that window while a generation is running.
+    if (srv.gen_active.load() > 0 || srv.busy.load()) return "the model is busy; try again when the answer is finished";
     return load_model_holding_gen(srv, path);
 }
 
@@ -1289,6 +1371,7 @@ int unload_model(Server& srv) {
     if (srv.loading.load()) return 1;
     std::unique_lock<std::timed_mutex> gen(srv.gen_mu, std::defer_lock);
     if (!gen.try_lock_for(std::chrono::milliseconds(300))) return 1;
+    if (srv.gen_active.load() > 0 || srv.busy.load()) return 1;   // batch worker yields gen_mu between steps; never unload under a live generation
     std::lock_guard<std::mutex> lk(srv.info_mu);
     if (!srv.engine) return 2;
     srv.parked_path = srv.model_path;
@@ -1312,6 +1395,112 @@ void reload_parked(Server& srv) {
     } catch (const std::exception& ex) {
         log(std::string("reload failed: ") + ex.what());
     }
+}
+
+void BatchSched::run() {
+    while (!stop.load()) {
+        std::vector<std::shared_ptr<BatchJob>> batch;
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&] { return stop.load() || !q.empty(); });
+            if (stop.load()) break;
+            // Coalescing window: gather a burst of requests into one weight pass. A lone request waits a
+            // little longer (a burst that started at the same time is still arriving), an already-queued
+            // group goes almost straight through.
+            const int have = (int)q.size();
+            static const int win_lone = lb::env_get("BATCH_WINDOW_MS") ? std::atoi(lb::env_get("BATCH_WINDOW_MS")) : 20;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(have >= 2 ? 2 : win_lone);
+            while ((int)q.size() < max_batch) {
+                if (cv.wait_until(lk, deadline) == std::cv_status::timeout) break;
+                if (stop.load()) break;
+            }
+            while (!q.empty() && (int)batch.size() < max_batch) { batch.push_back(std::move(q.front())); q.pop_front(); }
+        }
+        if (batch.empty()) continue;
+        std::unique_lock<std::timed_mutex> lock(srv->gen_mu, std::defer_lock);
+        bool got = false;
+        while (!stop.load()) if (lock.try_lock_for(std::chrono::milliseconds(50))) { got = true; break; }
+        if (!got) {
+            for (auto& j : batch) { j->ok = false; j->error = "server stopping"; }
+        } else {
+            if (!srv->engine) reload_parked(*srv);
+            if (srv->engine) {
+                srv->busy = true;
+                // Per-stream completion: mark the job done the moment its stream finishes (stats final), so a short
+                // request in a mixed batch replies while the rest keeps decoding.
+                auto make_item = [this](const std::shared_ptr<BatchJob>& j) {
+                    lb::BatchGenItem it;
+                    it.prompt = &j->prompt;
+                    it.opt = &j->opt;
+                    auto jj = j;
+                    it.cb = [jj](int tok, const std::string& piece) {
+                        if (jj->cancel.load()) return false;
+                        return jj->cb ? jj->cb(tok, piece) : true;
+                    };
+                    it.on_done = [this, jj](const lb::GenStats& s) {
+                        jj->stats = s;
+                        { std::lock_guard<std::mutex> lk(mu); jj->done = true; }
+                        done_cv.notify_all();
+                    };
+                    return it;
+                };
+                std::vector<lb::BatchGenItem> items;
+                items.reserve(batch.size());
+                for (size_t k = 0; k < batch.size(); k++) items.push_back(make_item(batch[k]));
+                // Mid-batch admission: when a stream finishes, a request that arrived during this batch takes its
+                // slot instead of waiting for the next weight pass. The worker holds gen_mu, so hand it back for a
+                // moment to let waiting requests enqueue (they need it to encode). The engine is not used during the
+                // pause: batch state lives in per-stream HybridSeqState, and load/unload is rejected while busy.
+                auto admit = [&](std::vector<lb::BatchGenItem>& its, int active) -> int {
+                    const int cap = max_batch - active;
+                    if (cap <= 0) return 0;
+                    lock.unlock();
+                    if (srv->queued.load() > 0) std::this_thread::sleep_for(std::chrono::microseconds(500));
+                    else std::this_thread::yield();
+                    lock.lock();
+                    std::vector<std::shared_ptr<BatchJob>> more;
+                    {
+                        std::lock_guard<std::mutex> lk(mu);
+                        while (!q.empty() && (int)more.size() < cap) {
+                            if (!(q.front()->opt.sampling.temperature <= 0.f)) break;   // sampled: keep the exact single-stream path
+                            more.push_back(std::move(q.front()));
+                            q.pop_front();
+                        }
+                    }
+                    for (auto& j : more) {
+                        its.push_back(make_item(j));
+                        batch.push_back(j);
+                    }
+                    srv->batch_rows += more.size();
+                    return (int)more.size();
+                };
+                srv->gen_active++;
+                try {
+                    srv->batch_passes++;
+                    srv->batch_rows += batch.size();
+                    srv->engine->generate_batch(items, admit);
+                    for (size_t k = 0; k < batch.size(); k++) batch[k]->stats = items[k].stats;
+                } catch (const std::exception& e) {
+                    for (auto& j : batch) { j->ok = false; j->error = e.what(); }
+                }
+                srv->gen_active--;
+                srv->busy = false;
+                srv->last_used_ms = steady_ms();
+            } else {
+                for (auto& j : batch) { j->ok = false; j->error = "no model loaded"; }
+            }
+            lock.unlock();
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (auto& j : batch) j->done = true;
+        }
+        done_cv.notify_all();
+    }
+    std::lock_guard<std::mutex> lk(mu);
+    for (auto& j : q) j->done = true;
+    q.clear();
+    done_cv.notify_all();
 }
 
 void handle_model_unload(Server& srv, sock_t c, const lbhttp::Request& req) {
@@ -2099,7 +2288,7 @@ void start_idle_unloader(Server& srv) {
         for (;;) {
             std::this_thread::sleep_for(std::chrono::milliseconds(std::min<int64_t>(5000, minute_ms)));
             const int m = s->idle_unload_min.load();
-            if (m <= 0 || s->busy.load() || s->bench_running.load() || steady_ms() - s->last_used_ms.load() < m * minute_ms) continue;
+            if (m <= 0 || s->busy.load() || s->gen_active.load() || s->bench_running.load() || steady_ms() - s->last_used_ms.load() < m * minute_ms) continue;
             if (unload_model(*s) == 0) log("model released after " + itos(m) + " min without requests");
         }
     }).detach();
@@ -2390,6 +2579,12 @@ void handle_bench_local_run(Server& srv, sock_t c, const lbhttp::Request& req) {
 }
 
 
+// Capture CPU topology once before ThreadPool pins worker 0 (which narrows the process affinity mask).
+const veltra::CpuTopology& cached_topology() {
+    static const veltra::CpuTopology t = veltra::detect_topology();
+    return t;
+}
+
 void route(Server& srv, sock_t c, const lbhttp::Request& req) {
     const std::string& m = req.method;
     const std::string& p = req.path;
@@ -2425,6 +2620,61 @@ void route(Server& srv, sock_t c, const lbhttp::Request& req) {
                       ",\"generations_completed\":" + itos(static_cast<long long>(srv.gens_completed.load())) +
                       ",\"generations_cancelled\":" + itos(static_cast<long long>(srv.gens_cancelled.load())) +
                       ",\"tokens_generated\":" + itos(static_cast<long long>(srv.tokens_out.load())) +
+                      ",\"batch_passes\":" + itos(static_cast<long long>(srv.batch_passes.load())) +
+                      ",\"batch_rows\":" + itos(static_cast<long long>(srv.batch_rows.load())) +
+                      ",\"max_context\":" + itos(mctx) + "}");
+        return;
+    }
+    if (p == "/v1/veltra/info") {
+        if (m != "GET") {
+            send_json(c, 405, error_json({405, "invalid_request_error", "use GET", ""}), "Allow: GET, OPTIONS\r\n");
+            return;
+        }
+        std::string mid, isa, mpath, arch = "Qwen4-35B-A3B", quant = "q4_35b_qk";
+        int mctx = 0;
+        bool loaded = false;
+        {
+            std::lock_guard<std::mutex> lk(srv.info_mu);
+            mid = srv.model_id; isa = srv.isa; mpath = srv.model_path; mctx = srv.max_ctx;
+            loaded = srv.engine != nullptr;
+            if (srv.engine) {
+                const std::string& ea = srv.engine->config().arch;
+                arch = (ea == "qwen4") ? "Qwen4-35B-A3B" : (ea.empty() ? "Qwen4-35B-A3B" : ea);
+            }
+        }
+        if (isa.empty()) isa = lb::isa_name(lb::best_isa());
+        if (!mpath.empty()) quant = model_id_from_path(mpath);
+        const char* apex_mode = srv.opt.apex_turbo ? "apex-turbo"
+                              : (srv.opt.apex == lb::ApexMode::Exact ? "apex-exact"
+                              : (srv.opt.apex == lb::ApexMode::Fast ? "apex" : "off"));
+        const veltra::CpuTopology& topo = cached_topology();
+        const int active_p = srv.opt.threads > 0 ? srv.opt.threads : (topo.p_cores > 0 ? topo.p_cores : (topo.physical > 0 ? topo.physical : 1));
+        const bool dn_f16 = !lb::env_get("DN_F16") || std::atoi(lb::env_get("DN_F16")) != 0;
+        const double dsum = srv.decode_s_sum.load(std::memory_order_relaxed);
+        const uint64_t tout = srv.tokens_out.load(std::memory_order_relaxed);
+        const double avg_tok_s = dsum > 0.0 ? static_cast<double>(tout) / dsum : 0.0;
+#ifdef VELTRA_VERSION
+        const char* ver = VELTRA_VERSION;
+#else
+        const char* ver = "0.3.0-qwen4";
+#endif
+        send_json(c, 200,
+                  "{\"engine_version\":" + q(ver) +
+                      ",\"model_arch\":" + q(arch) +
+                      ",\"quant\":" + q(quant) +
+                      ",\"apex_mode\":" + q(apex_mode) +
+                      ",\"mtp_enabled\":" + (srv.opt.mtp ? "true" : "false") +
+                      ",\"mtp_k\":" + itos(srv.opt.mtp_k > 0 ? srv.opt.mtp_k : 6) +
+                      ",\"adaptive_draft\":" + (srv.opt.adaptive_draft ? "true" : "false") +
+                      ",\"dn_f16\":" + (dn_f16 ? "true" : "false") +
+                      ",\"cpu_isa\":" + q(isa) +
+                      ",\"active_p_cores\":" + itos(active_p) +
+                      ",\"total_p_cores\":" + itos(topo.p_cores) +
+                      ",\"hybrid_cpu\":" + (topo.hybrid ? "true" : "false") +
+                      ",\"live_tok_s\":" + num(srv.last_tok_s.load(std::memory_order_relaxed)) +
+                      ",\"avg_tok_s\":" + num(avg_tok_s) +
+                      ",\"model_loaded\":" + (loaded ? "true" : "false") +
+                      ",\"model\":" + q(mid) +
                       ",\"max_context\":" + itos(mctx) + "}");
         return;
     }
@@ -2651,6 +2901,8 @@ void usage(std::FILE* f) {
                  "  --no-spec    disable self-speculative decoding unless a request sets \"speculative\"\n"
                  "  --mtp [0|1]  native MTP drafts (Qwen3.6 MTP block) for greedy requests; lossless, byte-accounted; request field \"mtp\" overrides\n"
                  "  --mtp-k N    maximum MTP drafts per verify pass (1..7; default 2, or 6 with --apex-turbo)\n"
+                 "  --adaptive-draft [0|1]  choose the MTP draft length per pass (Early-Stop / Deep-Push, up to 14); --mtp-k is then the base length (env VELTRA_ADAPT_*)\n"
+                 "  --profile-drafter PATH  append per-draft-step JSONL telemetry for --mtp runs\n"
                  "  --pareto-max CPU speed preset for MoE models (top-6 experts, screened head, 512-token prefill, prompt lookup); trades a\n"
                  "               little quality for speed. Flags given explicitly win. Off by default.\n"
                  "  --apex       APEX, fastest setting for Qwen3-30B-A3B: --pareto-max with top-5 experts, EAGLE-3 drafter and copy drafts.\n"
@@ -2783,6 +3035,10 @@ ArgResult parse_args(int argc, char** argv, Options& o, std::string& err) {
                 err = "--threads must be 0.." + itos(kMaxThreads);
                 return ArgResult::Error;
             }
+        } else if (a == "--batch-sched") {
+            const char* v = next();
+            if (!v) return ArgResult::Error;
+            if (!parse_int_arg(v, 0, 64, o.batch_sched)) { err = "--batch-sched must be 0..64"; return ArgResult::Error; }
         } else if (a == "--no-spec") {
             o.no_spec = true;
         } else if (a == "--mtp") {   // bare flag = on; optional 0/1 value
@@ -2792,6 +3048,13 @@ ArgResult parse_args(int argc, char** argv, Options& o, std::string& err) {
             const char* v = next();
             if (!v) return ArgResult::Error;
             if (!parse_int_arg(v, 1, 7, o.mtp_k)) { err = "--mtp-k must be 1..7"; return ArgResult::Error; }
+        } else if (a == "--adaptive-draft") {   // bare flag = on; optional 0/1 value
+            o.adaptive_draft = true;
+            if (i + 1 < argc && (std::string(argv[i + 1]) == "0" || std::string(argv[i + 1]) == "1")) o.adaptive_draft = argv[++i][0] == '1';
+        } else if (a == "--profile-drafter") {
+            const char* v = next();
+            if (!v) return ArgResult::Error;
+            o.profile_drafter = v;
         } else if (a == "--apex-dtc") {   // diff-tracking copy drafts (apex_dtc.h); bare flag = on, optional 0/1; explicit value wins over the preset
             bool on = true;
             if (i + 1 < argc && (std::string(argv[i + 1]) == "0" || std::string(argv[i + 1]) == "1")) on = argv[++i][0] == '1';
@@ -2907,13 +3170,10 @@ ArgResult parse_args(int argc, char** argv, Options& o, std::string& err) {
             if (!v) return ArgResult::Error;
             (a == "--bench-json" ? o.bench_json : o.web_dir) = v;
         } else if (a == "--ui") {
-            const char* v = next();
-            if (!v) return ArgResult::Error;
-            if (std::string(v) != "hub" && std::string(v) != "desktop") {
-                err = "--ui must be hub or desktop";
-                return ArgResult::Error;
+            if (i + 1 < argc && (std::string(argv[i + 1]) == "hub" || std::string(argv[i + 1]) == "desktop")) {
+                o.ui_desktop = std::string(argv[++i]) == "desktop";
             }
-            o.ui_desktop = std::string(v) == "desktop";
+            o.open_browser = true;
         } else if (a == "--relay") {
             o.relay = true;
         } else if (a == "--relay-only") {
@@ -2965,6 +3225,7 @@ void veltra_set_listen_callback(void (*cb)(int port, void* user), void* user) {
 }
 
 int veltra_server_main(int argc, char** argv) {
+    (void)cached_topology();
     Options opt;
     std::string err;
     switch (parse_args(argc, argv, opt, err)) {
@@ -3106,14 +3367,22 @@ int veltra_server_main(int argc, char** argv) {
     }
     srv->started_epoch = static_cast<int64_t>(std::time(nullptr));
     g_server = srv.get();
+    if (opt.batch_sched > 0) {
+        srv->sched = std::make_unique<BatchSched>(srv.get(), opt.batch_sched);
+        std::fprintf(stderr, "veltra-server: batch scheduler on (up to %d streams per weight pass)\n", opt.batch_sched);
+    }
     start_idle_unloader(*srv);
 
+#if defined(_WIN32)
+    SetConsoleCtrlHandler(veltra_ctrl_handler, TRUE);
+#endif
     int bound = 0;
     const sock_t listener = lbhttp::listen_tcp(opt.host, opt.port, &bound, &err);
     if (listener == lbhttp::kBadSock) {
         std::fprintf(stderr, "veltra-server: %s\n", err.c_str());
         return 1;
     }
+    g_listen_sock.store(listener);
     g_require_token = opt.require_token;
     {
         Server* host_srv = srv.get();   // lives for the whole process
@@ -3144,8 +3413,12 @@ int veltra_server_main(int argc, char** argv) {
     }
 
     Server* s = srv.get();  // lives for the whole process
-    for (;;) {
+    while (!g_stop_server.load()) {
         const sock_t c = lbhttp::accept_client(listener);
+        if (g_stop_server.load()) {
+            if (c != lbhttp::kBadSock) lbhttp::graceful_close(c, false);
+            break;
+        }
         if (c == lbhttp::kBadSock) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
@@ -3174,6 +3447,18 @@ int veltra_server_main(int argc, char** argv) {
             lbhttp::graceful_close(c, false);
         }
     }
+    log("shutting down cleanly");
+    g_server.store(nullptr);
+    unload_model(*s);
+    const sock_t ls = g_listen_sock.exchange(lbhttp::kBadSock);
+    if (ls != lbhttp::kBadSock) {
+#if defined(_WIN32)
+        closesocket(ls);
+#else
+        close(ls);
+#endif
+    }
+    return 0;
 }
 
 #if !defined(VELTRA_DESKTOP)

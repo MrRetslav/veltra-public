@@ -214,8 +214,8 @@ int main(int argc, char** argv) {
     for (int i = 1; i + 1 < argc + 1; i++) {
         std::string k = argv[i];
         if (k.rfind("--", 0) != 0) continue;
-        if (k == "--bench-draft" || k == "--bench-batch" || k == "--help" || k == "--apex-tune" || k == "--apex-info" || k == "--seq-logits") { a[k] = "1"; continue; }
-        if (k == "--int8-head" || k == "--exact-head" || k == "--screen-head" || k == "--apex" || k == "--apex-exact" || k == "--apex-turbo" || k == "--apex-dtc" || k == "--pareto-max") {  // bare flag = on; optional 0/1 value
+        if (k == "--bench-draft" || k == "--bench-batch" || k == "--help" || k == "--apex-tune" || k == "--apex-info" || k == "--seq-logits" || k == "--dn-batch-selftest" || k == "--seq-selftest" || k == "--hybrid-batch-selftest" || k == "--bench-hybrid-batch" || k == "--batch-gen-hybrid" || k == "--dump-tokens" || k == "--prefill-pack-selftest") { a[k] = "1"; continue; }
+        if (k == "--int8-head" || k == "--exact-head" || k == "--screen-head" || k == "--apex" || k == "--apex-exact" || k == "--apex-turbo" || k == "--apex-dtc" || k == "--pareto-max" || k == "--adaptive-draft") {  // bare flag = on; optional 0/1 value
             if (i + 1 < argc && (std::string(argv[i + 1]) == "0" || std::string(argv[i + 1]) == "1" || (k == "--screen-head" && std::string(argv[i + 1]) == "2"))) a[k] = argv[++i]; else a[k] = "1";
             continue;
         }
@@ -355,6 +355,48 @@ int main(int argc, char** argv) {
             model.shadow_full = std::atoi(a["--shadow-full"].c_str());
         }
         if (a.count("--shadow-variants")) return run_shadow_probe(model, cfg, a);
+        if (a.count("--dn-batch-selftest")) {   // bit-exactness of the batched DeltaNet decode layer (T=1..8)
+            std::string why;
+            const bool ok = model.dn_batch_selftest(&why);
+            std::printf("{\"dn_batch_selftest\":%s,\"why\":\"%s\"}\n", ok ? "true" : "false", why.c_str());
+            return ok ? 0 : 1;
+        }
+        if (a.count("--seq-selftest")) {   // per-stream HybridSeqState prefill+decode vs the global path
+            std::string why;
+            bool ok;
+            if (a.count("--prompt-files")) {   // same check on a real prompt: --prompt-files F --n STEPS
+                std::vector<int> pr; std::string e;
+                if (!lb::load_id_list_file(a["--prompt-files"], &pr, &e)) { std::fprintf(stderr, "%s\n", e.c_str()); return 2; }
+                ok = model.seq_selftest(&why, pr, std::atoi(get("--n", "16").c_str()));
+            } else ok = model.seq_selftest(&why);
+            std::printf("{\"seq_selftest\":%s,\"why\":\"%s\"}\n", ok ? "true" : "false", why.c_str());
+            return ok ? 0 : 1;
+        }
+        if (a.count("--prefill-pack-selftest")) {   // packed prefill of N prompts vs one forward_seq each
+            std::vector<std::vector<int>> pr;
+            if (a.count("--prompt-files")) {
+                std::string all = a["--prompt-files"], e;
+                size_t p0 = 0;
+                while (p0 < all.size()) {
+                    size_t p1 = all.find(',', p0);
+                    if (p1 == std::string::npos) p1 = all.size();
+                    std::vector<int> one;
+                    if (!lb::load_id_list_file(all.substr(p0, p1 - p0), &one, &e)) { std::fprintf(stderr, "%s\n", e.c_str()); return 2; }
+                    pr.push_back(std::move(one));
+                    p0 = p1 + 1;
+                }
+            }
+            std::string why;
+            const bool ok = model.prefill_pack_selftest(&why, pr);
+            std::printf("{\"prefill_pack_selftest\":%s,\"streams\":%d,\"why\":\"%s\"}\n", ok ? "true" : "false", (int)pr.size(), why.c_str());
+            return ok ? 0 : 1;
+        }
+        if (a.count("--hybrid-batch-selftest")) {   // batched decode of N streams vs sequential forward_seq
+            std::string why;
+            const bool ok = model.hybrid_batch_selftest(&why);
+            std::printf("{\"hybrid_batch_selftest\":%s,\"why\":\"%s\"}\n", ok ? "true" : "false", why.c_str());
+            return ok ? 0 : 1;
+        }
         if (a.count("--budget-fit")) return run_budget_probe(model, cfg, a);   // LBT-50: per-layer output-sensitive expert budget (engine/budget_probe.cpp)
         if (a.count("--teal-sparsity")) {
             const TensorRef* tj = f.find("tokenizer.json");
@@ -562,6 +604,111 @@ int main(int argc, char** argv) {
             std::printf("}}}\n");
             return rows == argmax_same ? 0 : 3;
         }
+        if (a.count("--batch-gen-hybrid")) {  // full multi-stream generation: variable-length completion + stop, greedy
+            using C = std::chrono::steady_clock;
+            const int V = cfg.vocab_size;
+            const int max_new = a.count("--n") ? std::atoi(a["--n"].c_str()) : 64;
+            std::vector<std::vector<int>> prompts;
+            if (a.count("--prompt-files")) {
+                std::string q = a["--prompt-files"]; size_t p0 = 0;
+                while (p0 <= q.size()) {
+                    size_t p1 = q.find(',', p0); if (p1 == std::string::npos) p1 = q.size();
+                    std::string f = q.substr(p0, p1 - p0);
+                    if (!f.empty()) { std::vector<int> ids1; std::string e; if (!lb::load_id_list_file(f, &ids1, &e)) { std::fprintf(stderr, "%s\n", e.c_str()); return 2; } prompts.push_back(std::move(ids1)); }
+                    if (p1 == q.size()) break; p0 = p1 + 1;
+                }
+            }
+            if (prompts.empty()) { const int B = a.count("--batch") ? std::atoi(a["--batch"].c_str()) : 4; for (int b = 0; b < B; b++) prompts.push_back(ids); }
+            const int N = (int)prompts.size();
+            int Lmax = 1; for (auto& p : prompts) Lmax = std::max(Lmax, (int)p.size());
+            const int max_seq = Lmax + max_new + 8;
+            std::vector<float> lg((size_t)V);
+            auto amax = [&](const float* p) { int b = 0; for (int i = 1; i < V; i++) if (p[i] > p[b]) b = i; return b; };
+            std::vector<std::vector<int>> out(N);
+            std::vector<lb::GenOptions> opts(N);
+            std::vector<lb::HybridBatchJob> jobs(N);
+            for (int n = 0; n < N; n++) {
+                opts[n].max_new_tokens = max_new;
+                jobs[n].prompt = &prompts[n];
+                jobs[n].opt = &opts[n];
+                jobs[n].on_token = [&out, n](int t) { out[n].push_back(t); return true; };
+            }
+            const auto t0 = C::now();
+            const bool okc = lb::hybrid_generate_batch(model, cfg, jobs);
+            const double sec = std::chrono::duration<double>(C::now() - t0).count();
+            int total = 0, steps = 0; for (auto& v : out) { total += (int)v.size(); steps = std::max(steps, (int)v.size()); }
+            if (!okc) { std::fprintf(stderr, "--batch-gen-hybrid: batch not eligible\n"); return 2; }
+            bool exact = true; std::string why = "ok";
+            if (a.count("--verify")) {
+                for (int n = 0; n < N; n++) {
+                    // Reference = the single-stream structure: prefill P-1 tokens, then the last prompt token and every
+                    // generated token as its own 1-token forward (exactly what SpecDecoder does for the live path).
+                    HybridSeqState v = model.new_seq_state(max_seq);
+                    const int P = (int)prompts[n].size();
+                    if (P > 1) { ForwardOpts pfo; pfo.logits_from = 1 << 30; model.forward_seq(v, prompts[n].data(), P - 1, 0, pfo, nullptr); }
+                    int c = prompts[n][P - 1];
+                    std::vector<int> vo;
+                    for (int s = 0; s < (int)out[n].size(); s++) {
+                        ForwardOpts dfo; dfo.logits_from = 0;
+                        model.forward_seq(v, &c, 1, P - 1 + s, dfo, lg.data());
+                        c = amax(lg.data());
+                        vo.push_back(c);
+                    }
+                    if (vo != out[n]) { exact = false; why = "stream " + std::to_string(n) + " differs"; break; }
+                }
+            }
+            if (a.count("--dump-tokens")) { for (int n = 0; n < N; n++) { std::printf("TOK %d:", n); for (int t : out[n]) std::printf(" %d", t); std::printf("\n"); } }
+            std::printf("{\"batch_gen_hybrid\":{\"streams\":%d,\"tokens\":%d,\"steps\":%d,\"agg_tok_s\":%.1f,\"exact\":%s,\"why\":\"%s\"}}\n",
+                        N, total, steps, sec > 0 ? total / sec : 0.0, exact ? "true" : "false", why.c_str());
+            return 0;
+        }
+        if (a.count("--bench-hybrid-batch")) {  // aggregate decode tok/s for N independent streams (continuous batching)
+            using C = std::chrono::steady_clock;
+            const int V = cfg.vocab_size;
+            const int L = a.count("--prompt-len") ? std::min<int>(std::atoi(a["--prompt-len"].c_str()), (int)ids.size()) : (int)ids.size();
+            const int STEPS = a.count("--steps") ? std::atoi(a["--steps"].c_str()) : 16;
+            std::vector<int> sl = {1, 2, 4, 8};
+            if (a.count("--streams")) { sl.clear(); std::string q = a["--streams"]; size_t p0 = 0; while (p0 < q.size()) { size_t p1 = q.find(',', p0); if (p1 == std::string::npos) p1 = q.size(); sl.push_back(std::atoi(q.substr(p0, p1 - p0).c_str())); p0 = p1 + 1; } }
+            const int max_seq = L + 2 + STEPS * 3 + 16;
+            std::vector<float> lg((size_t)V), lgb;
+            auto amax = [&](const float* p) { int b = 0; for (int i = 1; i < V; i++) if (p[i] > p[b]) b = i; return b; };
+            std::printf("{\"hybrid_batch_tok_s\":{");
+            bool first = true;
+            for (int N : sl) {
+                std::vector<HybridSeqState> st(N);
+                std::vector<int> cur(N);
+                for (int n = 0; n < N; n++) {
+                    st[n] = model.new_seq_state(max_seq);
+                    ForwardOpts pfo; pfo.logits_from = L - 1;
+                    model.forward_seq(st[n], ids.data(), L, 0, pfo, lg.data());
+                    cur[n] = amax(lg.data());
+                }
+                lgb.assign((size_t)N * V, 0.f);
+                std::vector<HybridSeqState*> ptrs(N);
+                for (int n = 0; n < N; n++) ptrs[n] = &st[n];
+                auto step = [&](int s) {
+                    std::vector<BatchItem> items(N);
+                    for (int n = 0; n < N; n++) { items[n].token = cur[n]; items[n].pos = L + s; items[n].slice = -1; }
+                    BatchOpts bo; bo.logits_from = 0; bo.greedy = false; bo.screen_ok = false; bo.fast = 0;
+                    model.forward_batch_hybrid(items.data(), N, ptrs.data(), bo, lgb.data());
+                    for (int n = 0; n < N; n++) cur[n] = amax(&lgb[(size_t)n * V]);
+                };
+                int gstep = 0;
+                for (int s = 0; s < 2; s++) step(gstep++);   // warmup
+                std::vector<double> tps;
+                for (int rep = 0; rep < 3; rep++) {
+                    auto t0 = C::now();
+                    for (int s = 0; s < STEPS; s++) step(gstep++);
+                    const double sec = std::chrono::duration<double>(C::now() - t0).count();
+                    tps.push_back((double)N * STEPS / sec);
+                }
+                std::sort(tps.begin(), tps.end());
+                std::printf("%s\"%d\":%.1f", first ? "" : ",", N, tps[1]);
+                first = false;
+            }
+            std::printf("}}\n");
+            return 0;
+        }
         if (a.count("--bench-batch")) {  // ms per forward for a batch of T tokens (speculative verify cost)
             using C = std::chrono::steady_clock;
             std::vector<float> lg((size_t)16 * cfg.vocab_size);
@@ -657,6 +804,8 @@ int main(int argc, char** argv) {
         o.spec.adaptive = get("--adaptive", "1") == "1";
         o.spec.mtp = get("--mtp", "0") != "0";   // --mtp 1: native MTP drafts (greedy, models with an MTP block); works with --spec 0 too
         o.spec.mtp_k = std::atoi(get("--mtp-k", apex_turbo ? "6" : "2").c_str());
+        o.spec.profile_drafter = get("--profile-drafter", "");
+        o.spec.adaptive_draft = get("--adaptive-draft", "0") != "0";
         if (o.spec.mtp && !model.mtp_available()) std::fprintf(stderr, "mtp: model has no usable MTP block, plain decoding\n");
         if (get("--rest", "0") != "0") {   // --rest IDX_PATH (or "session" = session lookup + cost gate only) [--rest-k N] [--rest-min-gain X]
             o.spec.rest = true;
@@ -685,9 +834,10 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < out.size(); i++) std::printf("%s%d", i ? "," : "", out[i]);
         std::printf("],\"isa\":\"%s\",\"threads\":%d,\"kv_bytes\":%zu,\"stats\":{\"prompt_tokens\":%d,\"generated_tokens\":%d,\"prefill_s\":%.5f,"
                     "\"decode_s\":%.5f,\"tokens_per_s\":%.3f,\"drafted\":%d,\"accepted\":%d,\"verify_passes\":%d,\"ngram_drafted\":%d,"
-                    "\"ngram_accepted\":%d,\"finish_reason\":\"%s\"}}\n",
+                    "\"ngram_accepted\":%d,\"unique_experts_total\":%lld,\"adaptive_push_passes\":%d,\"adaptive_stop_passes\":%d,\"finish_reason\":\"%s\"}}\n",
                     isa_name(isa), model.n_threads(), model.kv().bytes(), st.prompt_tokens, st.generated_tokens, st.prefill_s, st.decode_s,
-                    st.tokens_per_s, st.drafted, st.accepted, st.verify_passes, st.ngram_drafted, st.ngram_accepted, st.finish_reason.c_str());
+                    st.tokens_per_s, st.drafted, st.accepted, st.verify_passes, st.ngram_drafted, st.ngram_accepted,
+                    st.unique_experts_total, st.adaptive_push_passes, st.adaptive_stop_passes, st.finish_reason.c_str());
         if (o.spec.mtp) std::fprintf(stderr, "MTP_STATS {\"d1\":%d,\"a1\":%d,\"d2\":%d,\"a2\":%d,\"d3\":%d,\"a3\":%d,\"d4\":%d,\"a4\":%d,\"d5\":%d,\"a5\":%d,\"d6\":%d,\"a6\":%d,\"d7\":%d,\"a7\":%d,\"passes\":%d,\"generated\":%d,\"mtp_s\":%.4f,\"prefill_s\":%.4f,\"tok_s\":%.3f}\n",
                                      st.mtp_drafted[0], st.mtp_accepted[0], st.mtp_drafted[1], st.mtp_accepted[1], st.mtp_drafted[2], st.mtp_accepted[2], st.mtp_drafted[3], st.mtp_accepted[3], st.mtp_drafted[4], st.mtp_accepted[4], st.mtp_drafted[5], st.mtp_accepted[5], st.mtp_drafted[6], st.mtp_accepted[6], st.verify_passes, st.generated_tokens, st.mtp_s, st.prefill_s, st.tokens_per_s);
         if (o.spec.rest) std::fprintf(stderr, "REST_STATS {\"lookups\":%d,\"hits\":%d,\"static_passes\":%d,\"static_drafted\":%d,\"static_accepted\":%d,\"draft_s\":%.6f,\"passes\":%d,\"generated\":%d}\n",

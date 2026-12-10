@@ -33,6 +33,18 @@ struct ModelConfig {
     bool attn_output_gate = false;       // q_proj has 2x rows: [q | gate] per head, attention output * sigmoid(gate)
     int lin_k_heads = 0, lin_v_heads = 0, lin_k_dim = 0, lin_v_dim = 0, lin_conv = 4;   // DeltaNet geometry
     int shared_expert_inter = 0;         // > 0: every MoE layer adds sigmoid(x . sh_gate) * shared_expert(x)
+    // Qwen4-35B-A3B extensions (docs/qwen4_35b_contract.md; all default 0/false so older models are untouched)
+    int hc_count = 0, hc_lowrank = 0;    // 4-stream Gated Residual (hyper-connections)
+    bool dn_gate_sigmoid = false;        // DeltaNet RMSNormGated uses sigmoid(z) instead of silu(z)
+    std::vector<int> ple_layer_ids;      // 1-indexed layers carrying PLE N-gram embedding (e.g. [2] -> blk.1)
+    int ngram_size = 0, heads_per_ngram = 0, ple_embed_dim = 0, ple_conv_kernel_size = 4, ple_eos_token_id = -1;
+    int indexer_n_heads = 0, indexer_kv_heads = 0, indexer_head_dim = 0, indexer_compress_ratio = 4, indexer_budget = 0;
+    bool has_hc() const { return hc_count > 0; }
+    bool has_qsa() const { return indexer_budget > 0 && indexer_n_heads > 0; }
+    bool has_ple_at(int layer_idx) const {
+        for (int id : ple_layer_ids) if (id == layer_idx + 1) return true;
+        return false;
+    }
     bool hybrid() const { return !layer_full.empty(); }
     int num_full_layers() const { if (layer_full.empty()) return num_layers; int n = 0; for (auto f : layer_full) n += f; return n; }
 };
@@ -59,6 +71,8 @@ struct SpecOptions {
     float rest_min_gain = 1.30f;   // draft only when the calibrated expected speedup of the verify pass is >= this
     bool mtp = false;          // native MTP drafts (Qwen3.6 MTP block; greedy requests only, lossless): replaces the n-gram / neural / REST stages
     int mtp_k = 2;             // maximum MTP drafts per verify pass (verify T <= 4 when --mtp-k 3); the byte accountant picks 0..mtp_k per pass
+    std::string profile_drafter;   // --profile-drafter PATH: log per-draft-step JSONL telemetry
+    bool adaptive_draft = false;   // --adaptive-draft: model-agnostic dynamic Early-Stop + Deep-Push
 };
 
 inline float ModelConfig::attention_scale() const { return attn_scale > 0.f ? attn_scale : 1.0f / std::sqrt((float)head_dim); }
@@ -92,8 +106,10 @@ struct GenStats {
     double rest_draft_s = 0;                                 // time spent drafting (session + static lookups) while REST is on
     int head_screened = 0, head_full = 0;                   // single-token heads served by the 4-bit screened head (--screen-head) / by the full head while screening was enabled
     int cached_tokens = 0;                                  // prompt tokens served from the prefix KV cache (prefill skipped)
-    int mtp_drafted[7] = {0, 0, 0, 0, 0, 0, 0}, mtp_accepted[7] = {0, 0, 0, 0, 0, 0, 0};  // MTP: drafts verified / accepted per chain position (position j counts only after j-1 was accepted)
+    int mtp_drafted[14] = {}, mtp_accepted[14] = {};  // MTP: drafts verified / accepted per chain position (position j counts only after j-1 was accepted)
     double mtp_s = 0;                                       // time in MTP steps (prompt + decode)
+    long long unique_experts_total = 0;                     // total unique MoE experts loaded across decode verify passes
+    int adaptive_push_passes = 0, adaptive_stop_passes = 0; // --adaptive-draft telemetry
     std::string finish_reason;                              // "stop" | "length" | "cancelled"
     // test-time search (search_branches == 0: off). generated_tokens / tokens_per_s describe the returned (winning) answer.
     int search_branches = 0, search_valid = 0, search_pruned = 0, search_winner = 0;
@@ -145,6 +161,15 @@ inline EngineOptions& engine_default_options() { static EngineOptions o; return 
 
 struct BatchPoint { int batch = 0, steps = 0; double step_ms_median = 0, agg_tok_s = 0; };   // one batch size of Engine::batch_probe
 
+// One request in a batched generation (Engine::generate_batch). prompt/opt must outlive the call.
+struct BatchGenItem {
+    const std::vector<int>* prompt = nullptr;
+    const GenOptions* opt = nullptr;
+    TokenCallback cb;
+    std::function<void(const GenStats&)> on_done;   // called when this item finished (stats are final); may be empty
+    GenStats stats;
+};
+
 class Engine {
 public:
     virtual ~Engine() = default;
@@ -176,6 +201,14 @@ public:
         (void)prompts; (void)batches; (void)steps; (void)keep_going; (void)out;
         if (why) *why = "batched decode is niet beschikbaar in deze engine";
         return false;
+    }
+    // Runs several requests, decoding the eligible ones together (weight-stationary batched decode).
+    // Default: sequential generate() per item. Fills item.stats; never throws for one item's error.
+    // Mid-batch admission: pull up to (cap - active) further items into the running batch. Items appended to
+    // `items` must stay valid until generate_batch returns; their stats/on_done are used like the initial ones.
+    using BatchAdmitFn = std::function<int(std::vector<BatchGenItem>& items, int active)>;
+    virtual void generate_batch(std::vector<BatchGenItem>& items, const BatchAdmitFn& admit = nullptr) {
+        for (auto& it : items) it.stats = generate(*it.prompt, *it.opt, it.cb);
     }
 };
 

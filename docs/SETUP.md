@@ -64,8 +64,7 @@ no model is then chosen and the smoke test is skipped). `--models-dir DIR` sets 
 | model | how |
 |---|---|
 | Qwen3-0.6B / 1.7B / 4B / 8B | `veltra setup` downloads the official checkpoint from Hugging Face (size and SHA-256 are checked, downloads resume) and converts it on your machine |
-| Qwen3-30B-A3B, Qwen3.6-35B-A3B | convert them yourself: [CONVERSION.md](CONVERSION.md). This repository does not ship or link a ready-made `.vlt` for them |
-| Qwen4-35B-A3B | not in this release |
+| Qwen3-30B-A3B, Qwen3.6-35B-A3B, Qwen4-35B-A3B | convert them yourself: [CONVERSION.md](CONVERSION.md). This repository does not ship or link a ready-made `.vlt` for them |
 
 Some Hugging Face repositories need a login; set `HF_TOKEN` or put the token in `hf_token.txt` in the data folder. It is never stored in config.json.
 

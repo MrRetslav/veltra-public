@@ -29,7 +29,11 @@ public:
     // Index the whole context (call once per generation with the prompt).
     void reset() { map3_.clear(); map4_.clear(); indexed_ = 0; }
     // Propose up to max_len continuation tokens for the suffix of ctx; empty if no match.
-    std::vector<int> propose(const std::vector<int>& ctx, int max_len, bool allow3);
+    // min_match > 0: only propose when the suffix match is at least this many tokens long (the index
+    // stores 3/4-grams; the true length is measured backwards from the match).  Used to avoid a long
+    // verify pass on prose, where a 4-gram match does not imply a reliable continuation.
+    std::vector<int> propose(const std::vector<int>& ctx, int max_len, bool allow3, int min_match = 0);
+    int last_period() const { return period_; }   // S - e of the match used by the last propose() (0 = none)
     // Make all grams that END at positions <= limit available for later lookups.
     void index_upto(const std::vector<int>& ctx, size_t limit);
 private:
@@ -40,6 +44,7 @@ private:
     }
     std::unordered_map<uint64_t, int> map3_, map4_;   // gram hash -> end index (next token position)
     size_t indexed_ = 0;                              // grams ending at e <= indexed_ are inserted
+    int period_ = 0;                                  // S - e of the last returned match
 };
 
 struct SpecResult {

@@ -341,29 +341,48 @@ void test_model_awareness(Check& check) {
 
     cfg::Launch l;
     cfg::add_model_defaults(q36, {}, &l);
-    check(l.args == std::vector<std::string>({"--mtp", "1", "--mtp-k", "6"}) && l.notes.size() == 1, "defaults: hybrid MoE with MTP gets --mtp 1 --mtp-k 6");
+    auto envv = [](const cfg::Launch& x, const char* k) { for (const auto& kv : x.env) if (kv.first == k) return kv.second; return std::string("<unset>"); };
+    check(l.args == std::vector<std::string>({"--mtp", "1", "--mtp-k", "6", "--adaptive-draft"}) && l.notes.size() == 1, "defaults: Qwen3.6 gets --mtp 1 --mtp-k 6 --adaptive-draft");
+    check(envv(l, "VELTRA_ADAPT_NGRAM") == "0" && envv(l, "VELTRA_OUTL") == "<unset>", "defaults: Qwen3.6 runs ADAPT_NGRAM=0 and no outlier residual");
     cfg::Launch l2;
     cfg::add_model_defaults(q36, {"--mtp", "0"}, &l2);
     check(l2.args.empty() && l2.notes.empty(), "defaults: a user --mtp 0 switches the model defaults off");
     cfg::Launch l3;
     cfg::add_model_defaults(q36, {"--mtp", "1", "--mtp-k", "3"}, &l3);
-    check(l3.args.empty() && l3.notes.empty(), "defaults: a user --mtp-k is never overridden");
+    check(l3.args == std::vector<std::string>({"--adaptive-draft"}), "defaults: a user --mtp-k is never overridden");
+    cfg::Launch l3b;
+    cfg::add_model_defaults(q36, {"--adaptive-draft", "0"}, &l3b);
+    check(l3b.args == std::vector<std::string>({"--mtp", "1", "--mtp-k", "6"}), "defaults: a user --adaptive-draft 0 is never overridden");
     cfg::Launch l4;
     cfg::add_model_defaults(q36, {"--apex-turbo"}, &l4);
-    check(l4.args == std::vector<std::string>({"--mtp", "1"}), "defaults: --apex-turbo keeps its own mtp-k");
+    check(l4.args == std::vector<std::string>({"--mtp", "1", "--adaptive-draft"}), "defaults: --apex-turbo keeps its own mtp-k");
     cfg::Launch l7;
     cfg::add_model_defaults(q36, {"--apex-exact"}, &l7);
-    check(l7.args == std::vector<std::string>({"--moe-k", "8", "--mtp", "1", "--mtp-k", "6"}), "defaults: --apex-exact on Qwen3.6 means native top-8 routing");
+    check(l7.args == std::vector<std::string>({"--moe-k", "8", "--mtp", "1", "--mtp-k", "6"}), "defaults: --apex-exact on Qwen3.6 means native top-8 routing and no --adaptive-draft (5% slower there)");
+    cfg::Launch l7b;
+    cfg::add_model_defaults(q36, {"--apex-exact", "--adaptive-draft"}, &l7b);
+    check(!has(l7b.args, "--adaptive-draft") && has(l7b.args, "--mtp"), "defaults: an explicit --adaptive-draft is kept in exact mode");
     cfg::Launch l8;
     cfg::add_model_defaults(q36, {"--apex-exact", "--moe-k", "6", "--mtp", "0"}, &l8);
     check(l8.args.empty(), "defaults: an explicit --moe-k wins over the exact-mode default");
     cfg::Launch l9;
     cfg::add_model_defaults(q36, {"--apex"}, &l9);
     check(!has(l9.args, "--moe-k"), "defaults: --apex keeps its own expert count");
-    cfg::ModelFacts q4 = q36; q4.arch = "qwen4";   // the development-branch architecture: this release does not run it, so no defaults
+    cfg::ModelFacts q4 = q36; q4.arch = "qwen4";
     cfg::Launch l6;
     cfg::add_model_defaults(q4, {}, &l6);
-    check(l6.args.empty(), "defaults: an architecture this release does not run gets none");
+    check(l6.args == std::vector<std::string>({"--mtp", "1", "--mtp-k", "1", "--adaptive-draft"}), "defaults: Qwen4 gets --mtp 1 --mtp-k 1 --adaptive-draft");
+    check(envv(l6, "VELTRA_OUTL") == "5" && envv(l6, "VELTRA_ADAPT_NGRAM") == "1" && envv(l6, "VELTRA_MTP_MCOST_Q4") == "1", "defaults: Qwen4 runs OUTL=5, ADAPT_NGRAM=1 and the Qwen4 verify-cost table");
+    cfg::Launch l6b;
+    cfg::add_model_defaults(q4, {"--apex-exact"}, &l6b);
+    check(!has(l6b.args, "--moe-k") && has(l6b.args, "--adaptive-draft"), "defaults: --apex-exact on Qwen4 does not add --moe-k (the top-8 default is a Qwen3.6 measurement)");
+    cfg::Launch l6c;
+    cfg::add_model_defaults(q4, {"--mtp", "0"}, &l6c);
+    check(l6c.args.empty() && envv(l6c, "VELTRA_OUTL") == "5" && envv(l6c, "VELTRA_ADAPT_NGRAM") == "<unset>", "defaults: Qwen4 with --mtp 0 keeps only the outlier residual");
+    cfg::ModelFacts other = q36; other.arch = "llama";
+    cfg::Launch l6d;
+    cfg::add_model_defaults(other, {}, &l6d);
+    check(l6d.args.empty() && l6d.env.empty(), "defaults: an architecture this release does not know gets none");
     cfg::Launch l5;
     cfg::add_model_defaults(moe, {}, &l5);
     cfg::add_model_defaults(dense, {}, &l5);
@@ -388,7 +407,7 @@ void test_model_awareness(Check& check) {
     check(cfg::check_model_fit(12ull << 30, 8ull << 30, 16ull << 30).message.find("far slower") != std::string::npos, "fit: the paging warning explains the consequence");
 
     check(cfg::convert_kind("qwen3") == cfg::ConvertKind::Dense && cfg::convert_kind("qwen3_moe") == cfg::ConvertKind::Moe && cfg::convert_kind("qwen3_5_moe") == cfg::ConvertKind::HybridMoe &&
-          cfg::convert_kind("qwen4") == cfg::ConvertKind::Unsupported && cfg::convert_kind("") == cfg::ConvertKind::Unsupported && cfg::convert_kind("llama") == cfg::ConvertKind::Unsupported,
+          cfg::convert_kind("qwen4_moe") == cfg::ConvertKind::Qwen4 && cfg::convert_kind("qwen4") == cfg::ConvertKind::Unsupported && cfg::convert_kind("") == cfg::ConvertKind::Unsupported && cfg::convert_kind("llama") == cfg::ConvertKind::Unsupported,
           "convert: model_type picks the converter, anything else is unsupported");
 }
 

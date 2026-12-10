@@ -97,8 +97,19 @@ inline std::string apex_memory_check(const std::string& model_path, const std::s
     // + working memory: KV cache, activations, drafter state and buffers. Measured: --apex on Qwen3-30B-A3B (11.2 GiB file), 2,000-token
     // prompt + 128 new tokens, 4096 context: peak RSS 10.4 GiB (not every expert page is touched in one answer). The check asks for the
     // whole file + 0.5 GiB + 5 % so that a long session does not start paging; it does not block small models.
-    const uint64_t work = ((uint64_t)512 << 20) + model / 20;
-    const uint64_t need = model + drafter + work;
+    // For Qwen4 models with a cold mmap N-gram PLE table (~20 GiB, only ~2 KB/token touched), only the hot active working set (~file - 19 GiB) needs RAM.
+    uint64_t hot_model = model;
+    if (model > (22ULL << 30)) {
+        if (std::FILE* mf = std::fopen(model_path.c_str(), "rb")) {
+            char hdr[8192];
+            const size_t nr = std::fread(hdr, 1, sizeof(hdr) - 1, mf);
+            hdr[nr] = '\0';
+            std::fclose(mf);
+            if (std::strstr(hdr, "ple_layer_ids") != nullptr) hot_model = model - (19ULL << 30);
+        }
+    }
+    const uint64_t work = ((uint64_t)512 << 20) + hot_model / 20;
+    const uint64_t need = hot_model + drafter + work;
     if (avail >= need) return std::string();
     char b[512];
     std::snprintf(b, sizeof b,

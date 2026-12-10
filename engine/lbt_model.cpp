@@ -288,6 +288,16 @@ bool load_linear(const LbtFile& f, const std::string& name, LbLinear* out, std::
     if (f.has(name + ".iq3xxs")) return load_qk(f, name, QK_IQ3XXS, ".iq3xxs", out, err);
     if (f.has(name + ".iq4xs")) return load_qk(f, name, QK_IQ4XS, ".iq4xs", out, err);
     if (f.has(name + ".gp0_lut")) return load_grid(f, name, out, err);
+    if (f.has(name)) {
+        const TensorRef& t = f.get(name);
+        if (t.dtype == DT_F16 && t.ndim == 2) {
+            out->m = (int)t.shape[0];
+            out->n = (int)t.shape[1];
+            out->f16.w = (const uint16_t*)t.data;
+            if (f.has(name + ".bias")) out->bias = f.vec_f32(name + ".bias");
+            return true;
+        }
+    }
     if (!load_path(f, name + ".prim", &out->prim, err)) {
         if (err && err->empty()) *err = "no primary path for " + name;
         return false;
@@ -366,6 +376,13 @@ void ensure_isa(const LbLinear& w, Isa isa) {
     ensure_path(w.res);
 }
 
+// Scratch buffers are reused by every linear of every layer.  std::vector::resize() value-initialises
+// (zero-fills) the newly exposed tail, so the shrink/grow pattern between differently shaped linears
+// re-zeroed hundreds of KB on every call (measured: 50 us per hc.up).  These buffers are always fully
+// written before they are read, so growing without ever shrinking is safe and removes the zeroing.
+template <typename V>
+static inline void grow_only(V& v, size_t n) { if (v.size() < n) v.resize(n); }
+
 // Crest-factor threshold (amax/rms) above which a token's activations are quantised with TWO int8
 // planes (x ~= s1*q1 + (s1/254)*q2, ~15 bit effective). LLM activations carry massive outlier channels
 // that otherwise dominate the per-token int8 step; the second plane costs one extra multiply-free LUT pass.
@@ -382,8 +399,8 @@ static void binary_matvec_f32(const BinMatView& B, Isa isa, const float* x, int 
     int E = 0;
     PROF2_BEGIN(tp0);
     s.q.assign((size_t)2 * T * kp, 0);
-    s.luts.resize((size_t)2 * T * lutTok);
-    s.xs.resize((size_t)T * B.cols);
+    grow_only(s.luts, (size_t)2 * T * lutTok);
+    grow_only(s.xs, (size_t)T * B.cols);
     // pass A (cheap, serial): decide per token whether it needs the second int8 plane and assign plane slots
     int slot1[2 * kMaxBatch], slot2[2 * kMaxBatch];
     for (int t = 0; t < T; t++) {
@@ -421,7 +438,7 @@ static void binary_matvec_f32(const BinMatView& B, Isa isa, const float* x, int 
     int ksplit = 1;
     if (isa == Isa::Avx512 && nthr > 1 && nrb < par_min_rb) ksplit = std::min(num_k_chunks(B.cols), (2 * nthr + nrb - 1) / nrb);
     const int nkc = num_k_chunks(B.cols);
-    s.acc.resize((size_t)E * rp * ksplit);
+    grow_only(s.acc, (size_t)E * rp * ksplit);
     for (int e0 = 0; e0 < E; e0 += kMaxBatch) {
         int c = std::min(kMaxBatch, E - e0);
         const int8_t* L = &s.luts[(size_t)e0 * lutTok];
@@ -522,8 +539,8 @@ static void grid_forward_multi(const LbLinear* const* ws, int nw, Isa isa, const
     float slot_scale[2 * kMaxBatch];
     int slot1[kMaxBatch], slot2[kMaxBatch], E = 0;
     PROF2_BEGIN(tp0);
-    s.q.resize((size_t)2 * T * n);
-    s.xs.resize((size_t)T * n);
+    grow_only(s.q, (size_t)2 * T * n);
+    grow_only(s.xs, (size_t)T * n);
     for (int t = 0; t < T; t++) {
         float amax, ss;
         absmax_sumsq(x + (size_t)t * n, n, &amax, &ss);
@@ -535,8 +552,8 @@ static void grid_forward_multi(const LbLinear* const* ws, int nw, Isa isa, const
     size_t yoff[8];
     size_t ytot = 0;
     for (int i = 0; i < nw; i++) { yoff[i] = ytot; ytot += (size_t)E * pad_rows(ws[i]->m); }
-    s.luts.resize((size_t)E * ntile * kTileLutBytes);
-    s.yE.resize(ytot);
+    grow_only(s.luts, (size_t)E * ntile * kTileLutBytes);
+    grow_only(s.yE, ytot);
     // LUT slot layout: chunk c0 (first activation plane e0, size cs): [tile][e - e0][1024 B]
     auto build_slot = [&](int e, const int8_t* q) {
         const int e0 = e - e % kMaxBatch, cs = std::min(kMaxBatch, E - e0);
@@ -557,7 +574,7 @@ static void grid_forward_multi(const LbLinear* const* ws, int nw, Isa isa, const
             build_slot(slot2[t], q2);
         }
     };
-    if (pool && pool->size() > 1 && T > 1) pool->run(T, prep_token);
+    if (pool && pool->size() > 1 && T > 1 && (size_t)T * n >= 8192) pool->run(T, prep_token);
     else for (int t = 0; t < T; t++) prep_token(t);
     PROF2_END(tp0, 0);
     PROF2_BEGIN(tp1);
@@ -625,33 +642,35 @@ int sub_tokens() {
 
 static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, const float* x, int T, float* const* ys, LinearScratch& s, ThreadPool* pool) {
     const int n = ws[0]->n, ntile = ws[0]->n / kTileK;
+    static const int qpad_on = lb::env_get("QPAD") ? std::atoi(lb::env_get("QPAD")) : 1;
+    const size_t qs = (size_t)n + ((qpad_on && n % 1024 == 0) ? 64 : 0);   // slot stride of s.q: not a multiple of 4096 so the T slots of a tile spread over L1 sets
     const bool tile_act = g_nib_act_tile || s.tile_act;
     float slot_scale[2 * kMaxSub];
     int slot1[kMaxSub], slot2[kMaxSub], E = 0;
     PROF2_BEGIN(tp0);
-    s.q.resize((size_t)2 * T * n);
-    s.xs.resize((size_t)T * n);
+    grow_only(s.q, (size_t)2 * T * qs);
+    grow_only(s.xs, (size_t)T * n);
+    // Sparse outlier residual (VELTRA_OUTL=c): elements above c*rms are removed from the int8 plane (scale from the remaining max) and applied in float
+    // against the dequantised weight columns after the GEMM.  Replaces the second dense int8 GEMM plane (CREST) for tokens with <= olcap outliers.
+    static const float outl_c = lb::env_get("OUTL") ? (float)std::atof(lb::env_get("OUTL")) : 0.f;
+    bool outl_ok = outl_c > 0.f && !tile_act && isa == Isa::Avx2;
+    for (int i = 0; outl_ok && i < nw; i++) if (ws[i]->is_i3() || ws[i]->nib.ntile == 0) outl_ok = false;
+    const int olcap = std::max(16, n / 16);
+    if (outl_ok) { grow_only(s.ol_idx, (size_t)T * olcap); grow_only(s.ol_val, (size_t)T * olcap); grow_only(s.ol_n, (size_t)T); }
+    // Round 72: abs/crest scan, int8 quantisation and tile sums of every token run in ONE parallel region (was: serial absmax scan over all T tokens, then a
+    // second region for the quantisation).  Slot layout: slot1[t] = t, second planes (crest tokens, rare) are appended in token order -> per-slot data and
+    // arithmetic are unchanged, so results are bit-identical.
+    std::atomic<int> n_plane2{0};   // second-plane slots T, T+1, ... are handed out in arrival order (per-slot data/arithmetic does not depend on the slot number)
     if (tile_act) {
         for (int t = 0; t < T; t++) { slot1[t] = E++; slot2[t] = -1; }
     } else {
-        for (int t = 0; t < T; t++) {
-            float amax, ss;
-            absmax_sumsq(x + (size_t)t * n, n, &amax, &ss);
-            const float rms = std::sqrt(ss / (float)n);
-            slot1[t] = E++;
-            slot2[t] = -1;
-            if (g_two_plane_crest > 0.f && amax > g_two_plane_crest * rms && amax > 0.f) slot2[t] = E++;
-        }
+        for (int t = 0; t < T; t++) { slot1[t] = E++; slot2[t] = -1; }
     }
-    size_t yoff[8];
-    size_t ytot = 0;
-    for (int i = 0; i < nw; i++) { yoff[i] = ytot; ytot += (size_t)E * pad_rows(ws[i]->m); }
-    s.yE.resize(ytot);
-    s.acc.resize((size_t)E * ntile);
-    if (tile_act) s.z.resize((size_t)E * ntile);
+    grow_only(s.acc, (size_t)(tile_act ? E : 2 * T) * ntile);
+    if (tile_act) grow_only(s.z, (size_t)E * ntile);
     int32_t* A = s.acc.data();
     auto tile_sums = [&](int e) {
-        const int8_t* qe = &s.q[(size_t)e * n];
+        const int8_t* qe = &s.q[(size_t)e * qs];
         for (int tl = 0; tl < ntile; tl++) {
             int32_t a = 0;
             for (int c = 0; c < kTileK; c++) a += qe[tl * kTileK + c];
@@ -660,7 +679,7 @@ static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, con
     };
     auto prep_token = [&](int t) {
         const float* xt = x + (size_t)t * n;
-        int8_t* q1 = &s.q[(size_t)slot1[t] * n];
+        int8_t* q1 = &s.q[(size_t)slot1[t] * qs];
         if (tile_act) {
             float* sc = &s.z[(size_t)slot1[t] * ntile];
             for (int tl = 0; tl < ntile; tl++) {
@@ -671,18 +690,51 @@ static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, con
             slot_scale[slot1[t]] = 1.f;
             return;
         }
-        slot_scale[slot1[t]] = quantize_activations_i8(xt, n, n, q1);
+        float amax, ss;
+        absmax_sumsq(xt, n, &amax, &ss);
+        const float rms = std::sqrt(ss / (float)n);
+        if (outl_ok) {
+            s.ol_n[t] = 0;
+            float thr = outl_c * rms;
+            if (amax > thr && amax > 0.f) {
+                int32_t* oi = &s.ol_idx[(size_t)t * olcap]; float* ov = &s.ol_val[(size_t)t * olcap];
+                int cnt = 0; float a2 = 0.f, ss2 = 0.f;
+                for (int it = 0; it < 3; it++) {   // threshold refinement: rms of the REMAINING elements sets the next threshold (rows with a few massive activations)
+                    cnt = outlier_scan(xt, n, thr, olcap, oi, ov, &a2, &ss2);
+                    if (cnt < 0) break;
+                    const float thr2 = outl_c * std::sqrt(ss2 / (float)std::max(1, n - cnt));
+                    if (!(a2 > thr2 && thr2 < thr * 0.97f)) break;
+                    thr = thr2;
+                }
+                if (cnt >= 0) {
+                    const float sc = quantize_activations_i8_amax(xt, n, n, q1, a2);   // outliers saturate to +-127: the residual below is what the int8 plane misses
+                    slot_scale[slot1[t]] = sc;
+                    for (int c = 0; c < cnt; c++) ov[c] -= (float)q1[oi[c]] * sc;
+                    tile_sums(slot1[t]);
+                    s.ol_n[t] = cnt;
+                    return;
+                }
+            }
+        }
+        slot_scale[slot1[t]] = quantize_activations_i8_amax(xt, n, n, q1, amax);
         tile_sums(slot1[t]);
-        if (slot2[t] >= 0) {
+        if (g_two_plane_crest > 0.f && amax > g_two_plane_crest * rms && amax > 0.f) {
+            const int e2 = T + n_plane2.fetch_add(1, std::memory_order_relaxed);
+            slot2[t] = e2;
             float* xs = &s.xs[(size_t)t * n];
             for (int i = 0; i < n; i++) xs[i] = xt[i] - (float)q1[i] * slot_scale[slot1[t]];
-            int8_t* q2 = &s.q[(size_t)slot2[t] * n];
-            slot_scale[slot2[t]] = quantize_activations_i8(xs, n, n, q2);
-            tile_sums(slot2[t]);
+            int8_t* q2 = &s.q[(size_t)e2 * qs];
+            slot_scale[e2] = quantize_activations_i8(xs, n, n, q2);
+            tile_sums(e2);
         }
     };
-    if (pool && pool->size() > 1 && T > 1) pool->run(T, prep_token);
+    if (pool && pool->size() > 1 && T > 1 && (size_t)T * n >= 8192) pool->run(T, prep_token);
     else for (int t = 0; t < T; t++) prep_token(t);
+    if (!tile_act) E = T + n_plane2.load(std::memory_order_relaxed);
+    size_t yoff[8];
+    size_t ytot = 0;
+    for (int i = 0; i < nw; i++) { yoff[i] = ytot; ytot += (size_t)E * pad_rows(ws[i]->m); }
+    grow_only(s.yE, ytot);
     PROF2_END(tp0, 0);
     PROF2_BEGIN(tp1);
     NibView nv[8];
@@ -693,9 +745,88 @@ static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, con
         else { nv[i].rows = ws[i]->m; nv[i].ntile = ntile; nv[i].w = ws[i]->nib.w; nv[i].gs = ws[i]->nib.gs.empty() ? nullptr : ws[i]->nib.gs.data(); nv[i].gs16 = ws[i]->nib.gs16.empty() ? nullptr : ws[i]->nib.gs16.data(); }
         totrb += pad_rows(ws[i]->m) / kRowBlock;
     }
+    float ol_inv[kMaxSub];
+    NibOl olt{};
+    if (outl_ok) {
+        bool ol_any = false;
+        for (int t = 0; t < T; t++) { ol_any |= s.ol_n[t] > 0; ol_inv[t] = 1.f / slot_scale[slot1[t]]; }
+        if (ol_any) {
+            olt = NibOl{s.ol_idx.data(), s.ol_val.data(), s.ol_n.data(), ol_inv, olcap, T};
+            for (int i = 0; i < nw; i++) nv[i].ol = &olt;
+        }
+    }
     const int nthr = pool ? pool->size() : 1;
     bool all_nib = nw > 0;
-    for (int i = 0; i < nw; i++) if (ws[i]->is_i3()) all_nib = false;
+    for (int i = 0; i < nw; i++) if (ws[i]->is_i3() || ws[i]->nib.ntile == 0) all_nib = false;
+    // Split-K parallelism for low-row-count .n4 matrices (e.g. Qwen4 hc.down [256 x 8192]: only 4 row blocks across 12+ threads).
+    // The split shape is a function of the MATRIX ONLY (fixed virtual width), never of the runtime thread count:
+    // int8 activation quantization downstream turns any FP-reduction difference into discrete jumps, so a
+    // thread-count-dependent ksplit made 8T and 12T outputs diverge (max logit diff ~4).  With a fixed width,
+    // 1T / 8T / 12T are bit-identical while 12T keeps the same parallelism as before.
+    static const bool no_splitk = lb::env_get("NOSPLITK") != nullptr;
+    constexpr int kSplitWidth = 12;
+    if (!no_splitk && nw == 1 && all_nib && pool && kSplitWidth > totrb && totrb > 0 && ntile >= 16) {
+        const int ksplit = std::min({(kSplitWidth + totrb - 1) / totrb, 4, ntile / 4});
+        if (ksplit >= 2) {
+            const int m = ws[0]->m;
+            grow_only(s.split_y, (size_t)totrb * ksplit * E * kRowBlock);
+            auto ktask = [&](int ti) {
+                const int rb = ti / ksplit, ks = ti % ksplit;
+                const int t0 = (ks * ntile) / ksplit, t1 = ((ks + 1) * ntile) / ksplit, ntl = t1 - t0;
+                NibView sub;
+                sub.rows = std::min((int)kRowBlock, m - rb * kRowBlock);
+                sub.ntile = ntl;
+                sub.ol = nv[0].ol; sub.ol_t0 = t0;
+                sub.w = nv[0].w + ((size_t)rb * ntile + t0) * kNibTileBytes;
+                sub.gs = nv[0].gs ? nv[0].gs + ((size_t)rb * ntile + t0) * kRowBlock : nullptr;
+                sub.gs16 = nv[0].gs16 ? nv[0].gs16 + ((size_t)rb * ntile + t0) * kRowBlock : nullptr;
+                int32_t A_stk[2048];
+                float ss_stk[2048];
+                std::vector<int32_t> A_heap;
+                std::vector<float> ss_heap;
+                const size_t an = (size_t)E * ntl;
+                int32_t* Asub = an <= 2048 ? A_stk : (A_heap.resize(an), A_heap.data());
+                for (int e = 0; e < E; e++) std::memcpy(Asub + (size_t)e * ntl, A + (size_t)e * ntile + t0, (size_t)ntl * sizeof(int32_t));
+                float* ss_sub = nullptr;
+                if (tile_act) {
+                    ss_sub = an <= 2048 ? ss_stk : (ss_heap.resize(an), ss_heap.data());
+                    for (int e = 0; e < E; e++) std::memcpy(ss_sub + (size_t)e * ntl, &s.z[(size_t)e * ntile + t0], (size_t)ntl * sizeof(float));
+                }
+                float* partial = s.split_y.data() + (size_t)ti * E * kRowBlock;
+                nibble_gemm(isa, sub, s.q.data() + (size_t)t0 * kTileK, qs, Asub, E, partial, kRowBlock, 0, 1, ss_sub);
+            };
+            pool->run(totrb * ksplit, ktask);
+            for (int t = 0; t < T; t++) {
+                float* o = ys[0] + (size_t)t * m;
+                const float s1f = slot_scale[slot1[t]];
+                const float s2f = slot2[t] >= 0 ? slot_scale[slot2[t]] : 0.f;
+                for (int rb = 0; rb < totrb; rb++) {
+                    const int r0 = rb * kRowBlock, cnt = std::min((int)kRowBlock, m - r0);
+                    const size_t base = (size_t)rb * ksplit * E * kRowBlock;
+                    const float* p0 = s.split_y.data() + base + (size_t)slot1[t] * kRowBlock;
+                    if (slot2[t] < 0) {
+                        for (int r = 0; r < cnt; r++) {
+                            float acc = p0[r];
+                            for (int ks = 1; ks < ksplit; ks++) acc += p0[(size_t)ks * E * kRowBlock + r];
+                            o[r0 + r] = s1f * acc;
+                        }
+                    } else {
+                        const float* p2 = s.split_y.data() + base + (size_t)slot2[t] * kRowBlock;
+                        for (int r = 0; r < cnt; r++) {
+                            float a1 = p0[r], a2 = p2[r];
+                            for (int ks = 1; ks < ksplit; ks++) {
+                                const size_t ko = (size_t)ks * E * kRowBlock + r;
+                                a1 += p0[ko]; a2 += p2[ko];
+                            }
+                            o[r0 + r] = s1f * a1 + s2f * a2;
+                        }
+                    }
+                }
+            }
+            PROF2_END(tp1, 1);
+            return;
+        }
+    }
     static const int nib_static = lb::env_get("NIB_STATIC") ? std::atoi(lb::env_get("NIB_STATIC")) : 2;
     const bool use_rb_static = nib_static > 0 && pool && nthr > 1 && all_nib &&
                                (nib_static == 1 || totrb >= 4 * nthr);
@@ -711,7 +842,7 @@ static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, con
                 const int b0 = a - mat_b0[li], b1 = b - mat_b0[li];
                 const int m = ws[li]->m, rp = pad_rows(m);
                 float* yE = &s.yE[yoff[li]];
-                nibble_gemm(isa, nv[li], s.q.data(), (size_t)n, A, E, yE, (size_t)rp, b0, b1, tile_act ? s.z.data() : nullptr);
+                nibble_gemm(isa, nv[li], s.q.data(), qs, A, E, yE, (size_t)rp, b0, b1, tile_act ? s.z.data() : nullptr);
                 const int r0 = b0 * kRowBlock, r1 = std::min(m, b1 * kRowBlock);
                 for (int t = 0; t < T; t++) {
                     float* o = ys[li] + (size_t)t * m;
@@ -741,8 +872,8 @@ static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, con
         const int li = task_lin[ti], b0 = task_b0[ti], b1 = task_b1[ti];
         const int m = ws[li]->m, rp = pad_rows(m);
         float* yE = &s.yE[yoff[li]];
-        if (ws[li]->is_i3()) i3_gemm(isa, iv[li], s.q.data(), (size_t)n, A, E, yE, (size_t)rp, b0, b1, tile_act ? s.z.data() : nullptr);
-        else nibble_gemm(isa, nv[li], s.q.data(), (size_t)n, A, E, yE, (size_t)rp, b0, b1, tile_act ? s.z.data() : nullptr);
+        if (ws[li]->is_i3()) i3_gemm(isa, iv[li], s.q.data(), qs, A, E, yE, (size_t)rp, b0, b1, tile_act ? s.z.data() : nullptr);
+        else nibble_gemm(isa, nv[li], s.q.data(), qs, A, E, yE, (size_t)rp, b0, b1, tile_act ? s.z.data() : nullptr);
         const int r0 = b0 * kRowBlock, r1 = std::min(m, b1 * kRowBlock);
         for (int t = 0; t < T; t++) {
             float* o = ys[li] + (size_t)t * m;
@@ -856,10 +987,10 @@ static void qk_forward_jobs(const LinJob* jobs, int nj, Isa isa, LinearScratch& 
         }
         fbase += (size_t)jb.T;
     }
-    s.q.resize(qtot);
+    grow_only(s.q, qtot);
     s.b16.resize(btot);
     if (tile) s.ss.resize(sstot);
-    s.yE.resize(ytot);
+    grow_only(s.yE, ytot);
     int8_t* Q = s.q.data();
     int16_t* B = s.b16.data();
     if (g_pf_on) { g_pf[PF_LIN_LAYOUT] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pfl0).count(); g_pf[PF_LIN_TASKS] += 1; }
@@ -1014,9 +1145,9 @@ void linear_forward_jobs(const LinJob* jobs, int nj, Isa isa, LinearScratch& s, 
         }
         fbase += (size_t)jb.T;
     }
-    s.q.resize(qtot);
-    s.acc.resize(atot);
-    s.yE.resize(ytot);
+    grow_only(s.q, qtot);
+    grow_only(s.acc, atot);
+    grow_only(s.yE, ytot);
     int8_t* Q = s.q.data();
     int32_t* A = s.acc.data();
     const int nsub = (int)s.nsub.size();
@@ -1130,6 +1261,26 @@ void linear_forward(const LbLinear& w, Isa isa, const float* x, int T, float* y,
         LinJob jb;
         jb.nw = 1; jb.w[0] = &w; jb.x = x; jb.T = T; jb.y[0] = y;
         qk_forward_jobs(&jb, 1, isa, s, pool);
+        return;
+    }
+    if (w.is_f16()) {
+        const uint16_t* wp = w.f16.w;
+        const int m = w.m, n = w.n;
+        auto fn = [&](int r) {
+            const uint16_t* wr = wp + (size_t)r * n;
+            int t = 0;
+            for (; t + 4 <= T; t += 4) {
+                float s4[4];
+                dot_f16_x4(x + (size_t)t * n, (size_t)n, wr, n, s4);
+                for (int k = 0; k < 4; k++) y[(size_t)(t + k) * m + r] = s4[k];
+            }
+            for (; t < T; t++) y[(size_t)t * m + r] = dot_f16(x + (size_t)t * n, wr, n);
+        };
+        if (pool && pool->size() > 1 && m >= 16) pool->run(m, fn);
+        else for (int r = 0; r < m; r++) fn(r);
+        if (!w.bias.empty())
+            for (int t = 0; t < T; t++)
+                for (int i = 0; i < m; i++) y[(size_t)t * m + i] += w.bias[i];
         return;
     }
     ensure_isa(w, isa);

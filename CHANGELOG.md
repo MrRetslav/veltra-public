@@ -10,8 +10,15 @@
 - Model-aware defaults: Qwen3.6 (hybrid MoE with an MTP block) starts with `--mtp 1 --mtp-k 6`, and with `--apex-exact` also `--moe-k 8` (native top-8 routing). Explicit flags always win.
 - RAM fit check before start-up ("will page" / "tight").
 - Version string is now 0.3.0, matching the release notes.
+- **Qwen4-35B-A3B** (issue #5): the `qwen4` architecture (4-stream gated residual, PLE n-gram table, sparse attention, DeltaNet, MTP block), `veltra convert` for `model_type qwen4_moe`
+  (`python/export_qwen4_stream.py`; a 1-layer run is byte-identical to the development build's file, the full conversion was not run for this release; `-- --max-layers N` is a debug switch), and `docs/qwen4_35b_contract.md`.
+- `VELTRA_OUTL=c` sparse outlier residual in the AVX2 nibble kernel (default off; `veltra run` sets 5 for Qwen4), `QPAD`.
+- `--adaptive-draft` (MTP draft length per pass: early stop / deep push up to 14), `VELTRA_ADAPT_NGRAM`, `VELTRA_ADAPT_*`, `VELTRA_MTP_MCOST_Q4`, `--profile-drafter`.
+- Continuous batching for hybrid models (`--batch-sched N`, default off), batched f16 DeltaNet state, bit-exact decode speed-ups.
+- Model-aware defaults for Qwen4, and `--adaptive-draft` for Qwen4 and for Qwen3.6 except with `--apex-exact` (5% slower there); environment variables that are already set (`VELTRA_*` or `LB_*`) are never overridden.
 
 **Fixed**
+- `VELTRA_PIN` ranges such as `0-11` were read as CPU 0 (every thread on one core); they are now expanded.
 - `python/grid_lbt.py` was missing, so `nibble_lbt.py` and with it the Qwen3-30B-A3B and Qwen3.6 converters stopped with `ModuleNotFoundError`.
 - The converter dependency list: the MoE converters need `numpy` and `torch` (not the `safetensors` package); the Qwen3.6 converter no longer needs the POSIX-only `resource` module (it only logged peak memory), so native Windows is no longer blocked by it; not yet run on Windows.
 
@@ -20,8 +27,9 @@
 - README: quickstart, "How to run Qwen3.6-35B-A3B and Qwen4-35B-A3B" (issue #5), a hardware table, Qwen4 numbers labelled R&D, "lossless" always stated relative to something.
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md): stable results separated from R&D; new 162-real-task comparison with llama.cpp (2.99x top-8, 3.38x top-5, equal pass rates); harness in `benchmarks/tasktest/`.
 
-**Correction to 0.3.0:** the notes below name `NIB_MULTI=16`, `IQ3_IDX=2`, `QPAD` and `OUTL=5` as engine upgrades and give Qwen4-35B-A3B results. None of these names exist in this source tree and the `qwen4` architecture
-cannot be loaded by it; they come from the development build. They are listed in [TODO_PORT_TO_PUBLIC.md](TODO_PORT_TO_PUBLIC.md).
+**Correction to 0.3.0:** the notes below name `NIB_MULTI=16`, `IQ3_IDX=2`, `QPAD` and `OUTL=5` as engine upgrades and give Qwen4-35B-A3B results. When 0.3.0 was published none of these names existed in this source tree and
+the `qwen4` architecture could not be loaded by it. `QPAD`, `OUTL`, `IQ3_IDX` (compile-time, opt-in) and `qwen4` are now in the tree; `NIB_MULTI` is not. The Qwen4 numbers are R&D numbers that were not re-measured
+([TODO_PORT_TO_PUBLIC.md](TODO_PORT_TO_PUBLIC.md)). Measured on this tree, `--adaptive-draft` reproduces the non-drafting output exactly on both models but is not faster on Qwen3.6 in exact mode ([docs/BENCHMARKS.md](docs/BENCHMARKS.md)).
 
 ## 0.3.0: APEX (Hybrid DeltaNet + MoE — Qwen3.6-35B & Qwen4-35B)
 

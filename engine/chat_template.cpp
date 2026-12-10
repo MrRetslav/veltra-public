@@ -187,6 +187,12 @@ std::string render_chat_template(const std::string& arch, const std::vector<Chat
     if (arch == "qwen3") return render_qwen3(messages, add_generation_prompt, enable_thinking);
     // Qwen3.5 / Qwen3.6: same ChatML, but the generation prompt of the thinking mode already opens the think block (assistant, newline, <think>, newline)
     if (arch == "qwen35") return render_qwen3(messages, add_generation_prompt, enable_thinking) + (add_generation_prompt && enable_thinking ? "<think>\n" : "");
+    // Qwen4: thinking prompt ends with `<think>` (no trailing newline); non-thinking ends with `<think></think>` (no trailing newlines)
+    if (arch == "qwen4") {
+        std::string s = render_qwen3(messages, false, enable_thinking);
+        if (add_generation_prompt) s += enable_thinking ? "<|im_start|>assistant\n<think>" : "<|im_start|>assistant\n<think></think>";
+        return s;
+    }
     if (arch == "granite") return render_granite(messages, add_generation_prompt, enable_thinking);
     if (arch == "llama") return render_llama3(messages, add_generation_prompt);
     return render_qwen2(messages, add_generation_prompt);

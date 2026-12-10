@@ -140,7 +140,7 @@ FitReport check_model_fit(uint64_t model_bytes, uint64_t avail_ram, uint64_t tot
 void add_model_defaults(const ModelFacts& f, const std::vector<std::string>& user_args, Launch* out);
 
 // `veltra convert`: which converter a Hugging Face checkpoint needs, from config.json "model_type".
-enum class ConvertKind { Dense, Moe, HybridMoe, Unsupported };
+enum class ConvertKind { Dense, Moe, HybridMoe, Qwen4, Unsupported };
 ConvertKind convert_kind(const std::string& model_type);
 
 

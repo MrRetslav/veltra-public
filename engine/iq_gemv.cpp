@@ -188,6 +188,24 @@ IQ_AVX2 inline __m256i load_iq3xxs_grid(const uint8_t* q8) {
     const uint64_t w = ld64(q8);
     return _mm256_set_m128i(load4_iq3((uint32_t)(w >> 32)), load4_iq3((uint32_t)w));
 }
+// Decode-kernel variants (compile-time VELTRA_IQ3_IDX, default 0 = original): fewer scalar index-extraction instructions per 32 weights.
+//   1 = low 4 indices from one 32-bit register (shifts), high 4 indices as byte loads;  2 = all 8 indices as byte loads (movzx r32, byte [p+k]).
+IQ_AVX2 inline __m128i load4_iq3_b(const uint8_t* q) {
+    const __m128i a0 = _mm_cvtsi32_si128((int)iq3xxs_grid[q[0]]);
+    const __m128i a1 = _mm_cvtsi32_si128((int)iq3xxs_grid[q[1]]);
+    const __m128i a2 = _mm_cvtsi32_si128((int)iq3xxs_grid[q[2]]);
+    const __m128i a3 = _mm_cvtsi32_si128((int)iq3xxs_grid[q[3]]);
+    return _mm_unpacklo_epi64(_mm_unpacklo_epi32(a0, a1), _mm_unpacklo_epi32(a2, a3));
+}
+IQ_AVX2 inline __m256i load_iq3xxs_grid_dec(const uint8_t* q8) {
+#if defined(IQ3_IDX) && IQ3_IDX == 1
+    return _mm256_set_m128i(load4_iq3_b(q8 + 4), load4_iq3(ld32(q8)));
+#elif defined(IQ3_IDX) && IQ3_IDX == 2
+    return _mm256_set_m128i(load4_iq3_b(q8 + 4), load4_iq3_b(q8));
+#else
+    return load_iq3xxs_grid(q8);
+#endif
+}
 
 template <int TYPE, int TG>
 IQ_AVX2 static void iq_group(const uint8_t* wg, int nsb, const int8_t* const* ap, const float* const* sp, __m256 (*acc)[4]) {
@@ -239,7 +257,7 @@ IQ_AVX2 static void iq_group(const uint8_t* wg, int nsb, const int8_t* const* ap
                 const __m256i scxx = _mm256_broadcastsi128_si256(sc8);
 #pragma GCC unroll 8
                 for (int ib = 0; ib < 8; ib++) {
-                    const __m256i G = load_iq3xxs_grid(p + 2 + 8 * ib);
+                    const __m256i G = load_iq3xxs_grid_dec(p + 2 + 8 * ib);
                     const __m256i S = sign_mask_reg((ib >> 2) ? sp1 : sp0, g_sgn.v3[ib & 3], km, ones);
                     const __m256i sv = _mm256_shuffle_epi8(scxx, _mm256_load_si256((const __m256i*)g_scsel_s.v3[ib]));
                     for (int k = 0; k < TG; k++) {

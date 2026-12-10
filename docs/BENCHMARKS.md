@@ -65,10 +65,31 @@ What this does and does not show:
 - The run is reproducible: `python3 benchmarks/tasktest/run.py --selftest` checks the task set against reference solutions; `run.py NAME PORT` runs it against a server on `PORT`;
   `report.py` prints the table above. Linux and root are needed for the code sandbox (`unshare`, `setpriv`).
 
-## R&D results (not in this tree)
+## Re-measured on this tree: Qwen4, `--adaptive-draft` (9 December 2026)
 
-Qwen3.6 `--adaptive-draft` v2, Qwen4-35B-A3B, outlier residuals, 3-bit weights and other experiments are tracked in [TODO_PORT_TO_PUBLIC.md](../TODO_PORT_TO_PUBLIC.md) with their numbers, labelled as R&D.
-They are not part of any table on this page.
+Binary built from this repository (`feat/qwen4-adaptive-draft`), `taskset -c 0-11`, `VELTRA_PIN=0-11 VELTRA_DN_F16=1 VELTRA_DN_NT=0`, 4 chat prompts x 192 tokens, greedy, one run per row, the box otherwise idle but
+not benchmark-quiet (other servers resident). Small sample: differences under a few percent are noise. The reference of every MD5 check is the same configuration without drafting (`--mtp 0`).
+
+| model / config | mean tok/s | greedy MD5 vs `--mtp 0` |
+|---|---:|---|
+| Qwen4 `--apex --mtp 0` (`VELTRA_OUTL=5`, 9 threads) | 19.98 | reference |
+| Qwen4 `--mtp 1 --mtp-k 1` | 27.19 | 4/4 identical |
+| Qwen4 `--mtp 1 --mtp-k 1 --adaptive-draft` | 27.37 | 4/4 identical |
+| Qwen4 same + `VELTRA_ADAPT_NGRAM=1` | 27.71 | 4/4 identical |
+| Qwen3.6 `--apex-exact --moe-k 8 --mtp 0` (12 threads) | 22.52 | reference |
+| Qwen3.6 `--mtp 1 --mtp-k 6` | 39.27 / 38.56 / 38.38 (3 runs) | 4/4 identical |
+| Qwen3.6 `--mtp-k 6 --adaptive-draft` (`ADAPT_NGRAM=0`) | 36.23 / 36.47 / 36.99 (3 runs) | 4/4 identical |
+| Qwen3.6 `--mtp-k 6 --adaptive-draft` + `ADAPT_NGRAM=1` | 33.44 | 4/4 identical |
+
+What this says: all drafting variants reproduce the non-drafting output exactly. On Qwen3.6 in exact (top-8) mode `--adaptive-draft` was about 5% **slower** than fixed `--mtp-k 6` on these prompts, and the
+n-gram extension is slower still, which matches the R&D finding that `ADAPT_NGRAM=1` is a Qwen4 setting. On Qwen4 adaptive drafting is not distinguishable from plain MTP here. The absolute numbers are lower than the
+tables above (short prompts, shared box); compare rows within this table only. In `--apex` (top-5) mode on Qwen3.6, four alternating runs (same prompts, `--mtp-k 6`) gave fixed 37.93 (first run, cold page cache) / 42.67 and `--adaptive-draft` 42.08 / 42.34 tok/s, all with identical greedy output:
+no measurable difference, which is why `veltra run` adds `--adaptive-draft` there. In exact top-8 mode, where it was about 5% slower, `veltra run` does not add it (you can still pass `--adaptive-draft`).
+
+## R&D results (not re-measured on this tree)
+
+Qwen4 throughput (single-stream and batched), `--moe-k 4`, 3-bit weights and other experiments are tracked in [TODO_PORT_TO_PUBLIC.md](../TODO_PORT_TO_PUBLIC.md) with their numbers, labelled as R&D.
+They are not part of any table above this section.
 
 ## Qwen3-30B-A3B (APEX v0.2)
 
