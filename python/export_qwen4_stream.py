@@ -511,6 +511,16 @@ def export(args):
 
     tj_path, tc_blob, chat, eos = read_chat_meta(args.meta_dir, tc)
     clips = {"n4": tuple(float(x) for x in args.clips_n4.split(","))}
+    if args.mtp_fc == "f16":
+        BPW.setdefault("f16", 16.0)   # bit-rate accounting (drain_small_and_futs) reads BPW[fmt]
+
+    def f16_job(hf_name, base):
+        # MTP fusion projections in f16 instead of n4: these two fc tensors are the only ones
+        # with rel_mse ~0.22 under n4 (all other n4 buckets ~0.02) - 4 bits is too coarse for
+        # these outlier-heavy weights. f16 costs +2 x 8 MiB and measurably improves draft acceptance.
+        W = src.get(hf_name).numpy().astype(np.float16)
+        sn = float(np.float64(W.astype(np.float32) ** 2).sum())
+        return [(base, W, lbt.F16, W.shape)], ("f16", 0.0, sn)
 
     per_layer = 64 + E * 3
     max_tensors = 128 + L * per_layer + (E * 3 + 128)
@@ -659,8 +669,12 @@ def export(args):
         t0 = time.time()
         w.add_tensor("mtp.pre_fc_norm_embedding", one_plus(src, "mtp.pre_fc_norm_embedding.weight"), lbt.F32)
         w.add_tensor("mtp.pre_fc_norm_hidden", one_plus(src, "mtp.pre_fc_norm_hidden.weight"), lbt.F32)
-        f_emb = n4_job("mtp.fc_embedding.weight", "mtp.fc_emb")
-        f_hid = n4_job("mtp.fc_hidden.weight", "mtp.fc_hid")
+        if args.mtp_fc == "f16":
+            f_emb = pool.submit(f16_job, "mtp.fc_embedding.weight", "mtp.fc_emb")
+            f_hid = pool.submit(f16_job, "mtp.fc_hidden.weight", "mtp.fc_hid")
+        else:
+            f_emb = n4_job("mtp.fc_embedding.weight", "mtp.fc_emb")
+            f_hid = n4_job("mtp.fc_hidden.weight", "mtp.fc_hid")
         sm_mhm, futs_mhm = hc_plan("mtp.hyper_connection_mixer.", "mtp.hc_mixer.", False)
         sm_m0, futs_m0 = layer_plan("mtp.layers.0.", "mtp.blk.0.", True)
         drain_small_and_futs(sm_m0 + sm_mhm, futs_m0 + futs_mhm + [("mtp", "mtp.fc_emb", f_emb), ("mtp", "mtp.fc_hid", f_hid)])
@@ -865,6 +879,9 @@ def main():
     p.add_argument("--max-layers", type=int, default=0, help="debug: convert only the first N layers and skip the MTP block and the PLE table (the output opens but does not run)")
     p.add_argument("--expert-window", type=int, default=32)
     p.add_argument("--clips-n4", default=",".join(str(x) for x in DEFAULT_CLIPS_N4))
+    p.add_argument("--mtp-fc", choices=("n4", "f16"), default="n4",
+                   help="format of the two MTP fusion projections (mtp.fc_emb/fc_hid): n4 = default (4 bit); "
+                        "f16 = 16 bit (+29 MB), fixes their rel_mse ~0.22 and lifts MTP draft acceptance")
     args = p.parse_args()
     if not args.tmp_dl:
         args.tmp_dl = os.path.join(os.path.dirname(os.path.abspath(args.out)), "qwen4_tmp")
