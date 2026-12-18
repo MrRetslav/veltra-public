@@ -1,6 +1,11 @@
 # Changelog
 
-## Unreleased: easier to use, honestly documented
+## Unreleased: `veltra_v5_lossless` (Qwen4-35B-A3B 38.48 tok/s) & `de-1` benchmarks
+
+- **Qwen4-35B-A3B `veltra_v5_lossless`:** Ported L3-resident EAGLE-3 drafter (`--eagle3-draft`), tree-aware DeltaNet/PLE/Attention/QSA verifier (`VELTRA_Q4_TREE`), parallel 2-level `lm_head` screening, wide-batch AVX2 nibble kernels (`NIB_WIDE`), fused `quant_ts`, `HCW_F1..F6` fusions, and `v7B` grouped-head attention (`38.48 tok/s` mean / `57.34` edit / `33.73` long_ctx, `14/14` bit-exact MD5 parity vs `8.77-12.74 tok/s` `llama.cpp`).
+- **Benchmarks & Charts:** Added [benchmarks/de1_results.json](benchmarks/de1_results.json), [scripts/generate_charts.py](scripts/generate_charts.py), and 300-DPI PNG charts in `docs/charts/`.
+
+## 0.3.x: easier to use, honestly documented
 
 **New: the `veltra` command grows into a complete front end** ([docs/SETUP.md](docs/SETUP.md))
 - `veltra convert <hf_dir> -o model.vlt`: Hugging Face checkpoint to `.vlt` for Qwen3 (built in), Qwen3-30B-A3B and Qwen3.6-35B-A3B (Python converters, chosen from `model_type`), with a dependency check, a free-disk

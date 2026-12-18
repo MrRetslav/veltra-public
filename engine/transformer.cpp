@@ -14,6 +14,9 @@
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 #include "lb_common.h"
 #include "ops.h"
 #include "pfprof.h"
@@ -22,6 +25,18 @@
 #include "selftest.h"
 
 namespace lb {
+// Probe hook (env VELTRA_ACT_DUMP=<file>): append [kind, layer, T, n] + T*n floats, decode passes only.
+static void act_dump(int kind, int layer, const float* x, int T, int n) {
+    static const char* path = lb::env_get("ACT_DUMP");
+    if (!path || !x) return;
+    if (std::FILE* f = std::fopen(path, "ab")) {
+        const int hdr[4] = {kind, layer, T, n};
+        std::fwrite(hdr, sizeof(int), 4, f);
+        std::fwrite(x, sizeof(float), (size_t)T * (size_t)n, f);
+        std::fclose(f);
+    }
+}
+
 
 double g_pf[PF_N] = {0};
 bool g_pf_on = lb::env_get("PFPROF") != nullptr;
@@ -33,6 +48,20 @@ static void pf_report() {
 }
 struct PfInit { PfInit() { if (g_pf_on) std::atexit(pf_report); } };
 static PfInit g_pf_init;
+
+// DIAGNOSTIC (VELTRA_HEADPROF=1): wall-time split of the lm-head screen.  Measurement only.
+namespace {
+struct HeadProf {
+    bool on = lb::env_get("HEADPROF") != nullptr;
+    double prep = 0, s1 = 0, hist = 0, collect = 0, s2 = 0, s3 = 0; long passes = 0;
+    static double now() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+    ~HeadProf() {
+        if (!on) return;
+        std::fprintf(stderr, "HEADPROF passes=%ld prep=%.1f stage1=%.1f hist=%.1f collect=%.1f stage2=%.1f stage3=%.1f (ms total)\n",
+                     passes, prep, s1, hist, collect, s2, s3);
+    }
+} g_headprof;
+}  // namespace
 
 // Optional per-section timing (LB_PROFILE=1); printed by lb_gen after a run.
 double g_prof_ms[16] = {0};
@@ -251,15 +280,19 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
                 });
             } else
         if (Tc >= 2) {   // batched router reads across all decode/verify Tc >= 2 (1x w.router read per layer pass)
-            const int ntb = (Tc + 3) / 4;
-            pool_.run(ntb * ech, [&](int ti) {
-                const int tb = ti / ech, cc = ti % ech, t0 = tb * 4, nt = std::min(4, Tc - t0);
+            pool_.run(ech, [&](int cc) {
                 for (int e = cc * 16; e < std::min(E, cc * 16 + 16); e++) {
-                    if (nt == 4) {
-                        float r4[4];
-                        dot_f16_x4(hc + (size_t)t0 * H, (size_t)H, w.router + (size_t)e * H, H, r4);
-                        for (int k = 0; k < 4; k++) moe_lg_[(size_t)(t0 + k) * E + e] = r4[k];
-                    } else for (int k = 0; k < nt; k++) moe_lg_[(size_t)(t0 + k) * E + e] = dot_f16(hc + (size_t)(t0 + k) * H, w.router + (size_t)e * H, H);
+                    const uint16_t* re = w.router + (size_t)e * H;
+                    for (int t0 = 0; t0 < Tc; t0 += 4) {
+                        const int nt = std::min(4, Tc - t0);
+                        if (nt == 4) {
+                            float r4[4];
+                            dot_f16_x4(hc + (size_t)t0 * H, (size_t)H, re, H, r4);
+                            for (int k = 0; k < 4; k++) moe_lg_[(size_t)(t0 + k) * E + e] = r4[k];
+                        } else {
+                            for (int k = 0; k < nt; k++) moe_lg_[(size_t)(t0 + k) * E + e] = dot_f16(hc + (size_t)(t0 + k) * H, re, H);
+                        }
+                    }
                 }
             });
         } else
@@ -596,6 +629,7 @@ void Transformer::moe_ffn(const LayerWeights& w, int T, bool use_res) {
         { PfScope pf(PF_MOE_DOWN); ProfScope p12(12); run_moe_jobs(); }
         }
         }   // end of the barrier path
+        act_dump(3, moe_layer_, moe_t_.data(), (int)tot, I);   // routed-expert down_proj inputs
         ProfScope p13(13); PfScope pfc(PF_MOE_COMBINE); dg_switch(DG_MOE_COMBINE);
         auto combine_fn = [&](int t) {   // per token: experts in ascending order (same summation order as the per-expert loop)
             int ex[64], ix[64], n = moe_tk_n_[t];
@@ -740,6 +774,31 @@ void Transformer::attention(int layer, const float* q, int T, int start, float* 
         }
         return;
     }
+    // v7b (VELTRA_V7B_ATTN=0 restores the paths below): head-sharing kernel at EVERY T.  One task = up to sg consecutive query heads of one (token, KV head).
+    // sg is picked per pass to minimise rounds * task cost on this pool (relative single-thread kernel cost of 1 / 2 / 4 heads = 100 / 140 / 240, measured on Zen 2).
+    // Every head is computed completely by one thread with the arithmetic of the generic path, so neither sg nor the thread count can change a bit.
+    static const bool v7b_attn = !lb::env_get("V7B_ATTN") || std::atoi(lb::env_get("V7B_ATTN")) != 0;
+    if (v7b_attn && !old_attn && exact256 && i8 && hd == 256 && kv_.nb == 16 && group >= 1 && group <= 16 && H == group * KVH && !attn_force_old_ && attn_jitter == 0.0 && cpu_has_f16c_fma()) {
+        const int nthr = std::max(1, pool_.size());
+        int sg = 1;
+        long best = -1;
+        for (int c : {4, 2, 1}) {
+            const long ntask = (long)T * KVH * ((group + c - 1) / c);
+            const long cost = ((ntask + nthr - 1) / nthr) * (c == 4 ? 240 : c == 2 ? 140 : 100);
+            if (best < 0 || cost < best) { best = cost; sg = c; }
+        }
+        const int nsub = (group + sg - 1) / sg;
+        const int per = KVH * nsub;
+        pool_.run(T * per, [&](int ti) {
+            const int t = T - 1 - ti / per, r = ti % per, g = r / nsub, h0 = (r % nsub) * sg;   // longest contexts first
+            const int nh = std::min(sg, group - h0);
+            const size_t head = (size_t)t * H + (size_t)g * group + h0;
+            static thread_local std::vector<float> scr;
+            const size_t base = ((size_t)layer * KVH + g) * kv_.max_seq;
+            attn_v7b_hd256(nh, q + head * 256, &kv_.k8[base * 256], &kv_.ks[base * 16], &kv_.v8[base * 256], &kv_.vs[base * 16], start + t + 1, scale, out + head * 256, scr);
+        });
+        return;
+    }
     if (exact256 && T >= 8 && i8 && hd == 256 && kv_.nb == 16 && group <= 8 && !attn_force_old_ && attn_jitter == 0.0 && cpu_has_f16c_fma()) {
         pool_.run(T * KVH, [&](int ti) {
             const int g = ti % KVH, t = T - 1 - ti / KVH, pos = start + t;   // longest contexts first
@@ -790,6 +849,63 @@ void Transformer::attention(int layer, const float* q, int T, int start, float* 
         uint32_t hsh = 2166136261u ^ (uint32_t)layer;
         for (size_t i = 0; i < (size_t)T * H * hd; i++) { hsh = hsh * 1664525u + 1013904223u; out[i] *= 1.f + (float)(attn_jitter * ((hsh >> 8) * (1.0 / 8388608.0) - 1.0)); }
     }
+}
+
+void Transformer::attention_tree(int layer, const float* q, int T, int start, float* out) {
+    const int H = cfg_.num_heads, KVH = cfg_.num_kv_heads, hd = cfg_.head_dim;
+    const int group = H / KVH;
+    const float scale = cfg_.attention_scale();
+    const bool i8 = kv_.mode == KvMode::Int8;
+    uint32_t anc[16] = {};
+    int anc_cnt[16] = {};
+    for (int t = 0; t < T; t++) {
+        uint32_t m = 1u << t;
+        if (tree_parent_[t] >= 0) m |= anc[tree_parent_[t]];
+        anc[t] = m;
+        anc_cnt[t] = __builtin_popcount(m);
+    }
+    pool_.run(T * H, [&](int task) {
+        const int t = task / H, h = task % H, kvh = h / group;
+        const float* qh = q + ((size_t)t * H + h) * hd;
+        const size_t base = ((size_t)layer * KVH + kvh) * kv_.max_seq;
+        const int n_ctx = start + anc_cnt[t];
+        static thread_local std::vector<float> sc;
+        static thread_local std::vector<int> slots;
+        sc.resize((size_t)n_ctx);
+        slots.resize((size_t)n_ctx);
+        for (int j = 0; j < start; j++) slots[j] = j;
+        int idx = start;
+        for (int u = 0; u <= t; u++) if ((anc[t] >> u) & 1u) slots[idx++] = start + u;
+        for (int s = 0; s < n_ctx; s++) {
+            const int j = slots[s];
+            if (i8) {
+                const int nb = kv_.nb;
+                sc[s] = (nb == 1 ? dot_f32_i8(qh, &kv_.k8[(base + j) * hd], hd) * kv_.ks[base + j]
+                                 : dot_f32_i8_blocks(qh, &kv_.k8[(base + j) * hd], &kv_.ks[(base + j) * nb], hd / nb, hd)) * scale;
+            } else {
+                const float* kr = &kv_.kf[(base + j) * hd];
+                float acc = 0.f;
+                for (int d = 0; d < hd; d++) acc += qh[d] * kr[d];
+                sc[s] = acc * scale;
+            }
+        }
+        softmax_inplace(sc.data(), n_ctx);
+        float* oh = out + ((size_t)t * H + h) * hd;
+        for (int d = 0; d < hd; d++) oh[d] = 0.f;
+        for (int s = 0; s < n_ctx; s++) {
+            const int j = slots[s];
+            if (i8) {
+                const int nb = kv_.nb, bs = hd / nb;
+                const int8_t* vr = &kv_.v8[(base + j) * hd];
+                if (nb == 1) { const float w = sc[s] * kv_.vs[base + j]; for (int d = 0; d < hd; d++) oh[d] += w * (float)vr[d]; }
+                else axpy_i8_blocks(oh, sc[s], vr, &kv_.vs[(base + j) * nb], bs, hd);
+            } else {
+                const float w = sc[s];
+                const float* vr = &kv_.vf[(base + j) * hd];
+                for (int d = 0; d < hd; d++) oh[d] += w * vr[d];
+            }
+        }
+    });
 }
 
 // Grouped-query attention: one task handles the G query heads that share a KV head, so every K/V row is read and dequantised once for all of them.
@@ -1503,7 +1619,7 @@ void Transformer::screen_2lvl_run(const float* hidden, int Tl, const int* cand, 
     AlignedVec<int8_t> luts((size_t)Tl * lutTok);
     const int nout_g = (K + 3) / 4;
     alignas(64) float out_lut[kMaxBatch][8][16];
-    for (int t = 0; t < Tl; t++) {
+    auto prep_tok = [&](int t) {
         screen_prep(hidden + (size_t)t * H, &sx[t]);
         build_luts(sx[t].xq.data(), H, &luts[(size_t)t * lutTok], false);
         for (int g = 0; g < nout_g; g++) {
@@ -1516,9 +1632,13 @@ void Transformer::screen_2lvl_run(const float* hidden, int Tl, const int* cand, 
                 out_lut[t][g][m] = s;
             }
         }
-    }
+    };
+    if (Tl > 1 && pool_.size() > 1) pool_.run(Tl, prep_tok);
+    else for (int t = 0; t < Tl; t++) prep_tok(t);
 
     constexpr int kBins = 2048;
+    if (g_headprof.on) g_headprof.passes++;
+    const double hp_prep = g_headprof.on ? HeadProf::now() : 0.0;
     float hi_est[kMaxBatch], inv_est[kMaxBatch];
     for (int t = 0; t < Tl; t++) {
         double ss_all = (double)sx[t].xn * sx[t].xn;
@@ -1540,8 +1660,12 @@ void Transformer::screen_2lvl_run(const float* hidden, int Tl, const int* cand, 
     const int ntask = std::min(nblk_total, std::max(1, pool_.size()));
     const size_t block_lut_stride = (size_t)(H / 8) * kRowBlock;
     std::vector<float> tmin((size_t)ntask * Tl, 1e30f), tmax((size_t)ntask * Tl, -1e30f);
-    scr_lhist_.assign((size_t)ntask * Tl * kBins, 0);
+    const size_t lhist_sz = (size_t)ntask * Tl * kBins;
+    if (scr_lhist_.size() < lhist_sz) scr_lhist_.resize(lhist_sz);
+    if (g_headprof.on) { g_headprof.prep += HeadProf::now() - hp_prep; }
+    const double hp_s1 = g_headprof.on ? HeadProf::now() : 0.0;
     pool_.run(ntask, [&](int ti) {
+        std::memset(&scr_lhist_[(size_t)ti * Tl * kBins], 0, (size_t)Tl * kBins * sizeof(uint32_t));
         const int b0 = (ti * nblk_total) / ntask, b1 = ((ti + 1) * nblk_total) / ntask;
         alignas(64) int32_t dot_chunk[kMaxBatch * 256];
         float lmn[kMaxBatch], lmx[kMaxBatch];
@@ -1562,13 +1686,16 @@ void Transformer::screen_2lvl_run(const float* hidden, int Tl, const int* cand, 
             tmax[(size_t)ti * Tl + t] = lmx[t];
         }
     });
+    if (g_headprof.on) { g_headprof.s1 += HeadProf::now() - hp_s1; }
+    const double hp_hist = g_headprof.on ? HeadProf::now() : 0.0;
 
     // Stage-1 histogram top-k1 threshold (1-pass when within estimated range; fallback 2nd-pass bin only for out-of-range tokens)
     std::vector<std::vector<int>> s1_cand(Tl);
     float thr[kMaxBatch];
     bool need_fb[kMaxBatch] = {};
     bool any_fb = false;
-    for (int t = 0; t < Tl; t++) {
+    std::atomic<bool> any_fb_a{false};
+    auto comp_thr = [&](int t) {
         uint32_t ghist[kBins] = {0};
         for (int ti = 0; ti < ntask; ti++) {
             const uint32_t* h = &scr_lhist_[((size_t)ti * Tl + t) * kBins];
@@ -1581,9 +1708,12 @@ void Transformer::screen_2lvl_run(const float* hidden, int Tl, const int* cand, 
             thr[t] = hi_est[t] - ((float)(c + 1) + 0.05f) / inv_est[t];
         } else {
             need_fb[t] = true;
-            any_fb = true;
+            any_fb_a.store(true, std::memory_order_relaxed);
         }
-    }
+    };
+    if (Tl > 1 && pool_.size() > 1) pool_.run(Tl, comp_thr);
+    else for (int t = 0; t < Tl; t++) comp_thr(t);
+    any_fb = any_fb_a.load(std::memory_order_relaxed);
     const int nt_h = std::min(std::max(1, pool_.size()), 12);
     if (any_fb) {
         scr_bin_.resize((size_t)Tl * Vs);
@@ -1617,6 +1747,8 @@ void Transformer::screen_2lvl_run(const float* hidden, int Tl, const int* cand, 
         }
     }
     if (scr_chunk_cand_.size() < (size_t)nt_h * Tl) scr_chunk_cand_.resize((size_t)nt_h * Tl);
+    if (g_headprof.on) { g_headprof.hist += HeadProf::now() - hp_hist; }
+    const double hp_col = g_headprof.on ? HeadProf::now() : 0.0;
     pool_.run(nt_h, [&](int ci) {
         const int r0 = (int)(((size_t)ci * Vs) / nt_h), r1 = (int)(((size_t)(ci + 1) * Vs) / nt_h), nr = r1 - r0;
         for (int t = 0; t < Tl; t++) {
@@ -1626,7 +1758,8 @@ void Transformer::screen_2lvl_run(const float* hidden, int Tl, const int* cand, 
             screen1_collect_f32_avx2(scr_est_.data() + (size_t)t * Vs + r0, r0, nr, thr[t], outv);
         }
     });
-    for (int t = 0; t < Tl; t++) {
+    if (g_headprof.on) { g_headprof.collect += HeadProf::now() - hp_col; }
+    auto merge_s1 = [&](int t) {
         size_t total_c = 0;
         for (int ci = 0; ci < nt_h; ci++) total_c += scr_chunk_cand_[(size_t)ci * Tl + t].size();
         s1_cand[t].reserve(total_c);
@@ -1641,7 +1774,9 @@ void Transformer::screen_2lvl_run(const float* hidden, int Tl, const int* cand, 
             s1_cand[t].resize((size_t)k1);
             std::sort(s1_cand[t].begin(), s1_cand[t].end());
         }
-    }
+    };
+    if (Tl > 1 && pool_.size() > 1) pool_.run(Tl, merge_s1);
+    else for (int t = 0; t < Tl; t++) merge_s1(t);
     if (extra_ids && !extra_ids->empty() && Vs < V) {
         for (int t = 0; t < Tl; t++)
             for (int id : *extra_ids)
@@ -1658,6 +1793,7 @@ void Transformer::screen_2lvl_run(const float* hidden, int Tl, const int* cand, 
         for (int off = 0; off < m; off += 128) s2_tasks.push_back({t, off, std::min(128, m - off)});
     }
     const float* rscale_ptr = out_scale_f_.empty() ? nullptr : out_scale_f_.data();
+    const double hp_s2 = g_headprof.on ? HeadProf::now() : 0.0;
     pool_.run((int)s2_tasks.size(), [&](int ti) {
         const S2Task& tk = s2_tasks[ti];
         const ScreenX& sxt = sx[tk.t];
@@ -1687,6 +1823,8 @@ void Transformer::screen_2lvl_run(const float* hidden, int Tl, const int* cand, 
     };
     if (Tl == 1) select_k2(0);
     else pool_.run(Tl, select_k2);
+    if (g_headprof.on) { g_headprof.s2 += HeadProf::now() - hp_s2; }
+    const double hp_s3 = g_headprof.on ? HeadProf::now() : 0.0;
 
     const int8_t* w8 = (const int8_t*)out_w_->data;
     auto rscale = [&](int r) { return out_scale_f_.empty() ? 1.f : out_scale_f_[r]; };
@@ -1778,6 +1916,7 @@ void Transformer::screen_2lvl_run(const float* hidden, int Tl, const int* cand, 
             }
         });
     }
+    if (g_headprof.on) { g_headprof.s3 += HeadProf::now() - hp_s3; }
 #else
     (void)hidden; (void)Tl; (void)cand; (void)logits_out; (void)s3_ids; (void)s3_vals; (void)count_dg;
 #endif
@@ -2159,6 +2298,19 @@ void Transformer::embed_row(int id, float* dst) const {
     }
 }
 
+void Transformer::lm_head_row(int id, float* dst) const {
+    const int H = cfg_.hidden_size;
+    if (id < 0 || id >= cfg_.vocab_size) fail("lm_head_row: token id out of range");
+    if (out_w_->dtype == DT_I8) {
+        const int8_t* r = (const int8_t*)out_w_->data + (size_t)id * H;
+        const float s = out_scale_f_.empty() ? 1.f : out_scale_f_[(size_t)id];
+        for (int i = 0; i < H; i++) dst[i] = (float)r[i] * s;
+    } else {
+        const uint16_t* r = head_ptr_ + (size_t)id * H;
+        for (int i = 0; i < H; i++) dst[i] = f16_to_f32(r[i]);
+    }
+}
+
 void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts& o, float* logits) {
     const int H = cfg_.hidden_size, NH = cfg_.num_heads, KVH = cfg_.num_kv_heads, hd = cfg_.head_dim;
     const int qd = NH * hd, kvd = KVH * hd, half = hd / 2;
@@ -2166,6 +2318,11 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
     moe_uniq_last_ = 0;
     DgFwd dg_fwd(T, &moe_uniq_last_);
     if (start + T > kv_.max_seq) fail("context length exceeded (" + std::to_string(start + T) + " > " + std::to_string(kv_.max_seq) + ")");
+    tree_active_ = (o.tree_parent != nullptr && o.tree_depth != nullptr && T > 1 && T <= 16);
+    if (tree_active_) {
+        tree_parent_.assign(o.tree_parent, o.tree_parent + T);
+        tree_depth_.assign(o.tree_depth, o.tree_depth + T);
+    }
     static const int ss_wide = lb::env_get("SS_WIDE") ? std::max(2, std::atoi(lb::env_get("SS_WIDE"))) : 16;   // VELTRA_SS_WIDE=N: verify batches of T >= N rows already use the wide pool (kernels still switch at T >= 16)
     pool_.set_wide(T >= std::min(16, ss_wide));   // exp_42: LB_PREFILL_THREADS (prefill-sized forwards only)
     if (hybrid_) hyb_begin(start, T, o);   // DeltaNet state: commit / roll back the pending chain so that it sits at `start`
@@ -2225,7 +2382,7 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
         if (hybrid_) {
             ProfScope ps(1);
             hyb_mixer(l, T, start, use_res);
-            if (use_hc) { DgScope dgr(DG_RESID); hyb_hc_inject(hyper_x_.data(), o_.data(), hc_inj_.data(), T); }
+            if (use_hc) { DgScope dgr(DG_RESID); hyb_hc_inject_defer(hyper_x_.data(), o_.data(), hc_inj_.data(), T, true); }
         } else {
         { ProfScope ps(0);
         { const LbLinear* ws[3] = {&w.q, &w.k, &w.v};
@@ -2289,7 +2446,7 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
             { ProfScope ps(4); linear(w.down, tmp_.data(), T, o_.data(), use_res); }
         }
         { PfScope pf(PF_RESID); DgScope dgsc(DG_RESID);
-          if (use_hc) hyb_hc_inject(hyper_x_.data(), o_.data(), hc_inj_.data(), T);
+          if (use_hc) hyb_hc_inject_defer(hyper_x_.data(), o_.data(), hc_inj_.data(), T, l + 1 < cfg_.num_layers && !layers_[l + 1].ple.valid && !ldup_path && !(o.draft && o.skip_layers));
           else for (size_t i = 0; i < (size_t)T * H; i++) x_[i] += o_[i]; }
         if (g_dump_prefix && !use_hc) if (FILE* f = dump_file(0)) std::fwrite(x_.data(), 4, (size_t)T * H, f);
         if (ldup_path) {
@@ -2298,14 +2455,32 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
             ldup.insert(ldup.end(), rp, rp + RD);
         }
         if (!probe_layers.empty() && !use_hc) probe_capture(l, T);
-        if (!aux_layers.empty() && !use_hc) {
+        if (!aux_layers.empty()) {
             const size_t na = aux_layers.size();
             aux_rows.resize((size_t)T * na * H);
-            for (size_t a = 0; a < na; a++)
-                if (aux_layers[a] == l + 1)
-                    for (int t = 0; t < T; t++) std::memcpy(&aux_rows[((size_t)t * na + a) * H], &x_[(size_t)t * H], (size_t)H * 4);
+            // fase1: the MLP inject may still be deferred (HCW_F5, T <= 64) -- apply it before reading hyper_x_ at a tapped layer
+            if (use_hc) for (size_t a = 0; a < na; a++) if (aux_layers[a] == l + 1) { hyb_hc_flush_pending(); break; }
+            for (size_t a = 0; a < na; a++) {
+                if (aux_layers[a] == l + 1) {
+                    if (use_hc) {
+                        const float invC = 1.f / (float)C;
+                        for (int t = 0; t < T; t++) {
+                            float* dst = &aux_rows[((size_t)t * na + a) * H];
+                            const float* src = &hyper_x_[(size_t)t * CH];
+                            for (int i = 0; i < H; i++) dst[i] = src[i] * invC;
+                            for (int c = 1; c < C; c++) {
+                                const float* sc = src + (size_t)c * H;
+                                for (int i = 0; i < H; i++) dst[i] += sc[i] * invC;
+                            }
+                        }
+                    } else {
+                        for (int t = 0; t < T; t++) std::memcpy(&aux_rows[((size_t)t * na + a) * H], &x_[(size_t)t * H], (size_t)H * 4);
+                    }
+                }
+            }
         }
     }
+    hyb_hc_flush_pending();
     if (ldup_path) {
         if (FILE* f = std::fopen(ldup_path, "wb")) {
             std::fwrite(ldup.data(), 4, ldup.size(), f);
@@ -2324,6 +2499,7 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
             for (int t = 0; t < Tl; t++)
                 rmsnorm(&x_[(size_t)(o.logits_from + t) * H], out_norm_.data(), H, cfg_.rms_norm_eps, &h_[(size_t)t * H]);
         }
+        if (capture_h_final) h_final_rows.assign(h_.data(), h_.data() + (size_t)Tl * H);
         lm_head_draft_ = o.draft && !draft_vocab_.empty() && out_w_->dtype != DT_I8;
         lm_head_exact_ = o.greedy && !o.draft && head_vocab_.empty();
         lm_head_screen_ok_ = o.screen_ok;
@@ -2336,6 +2512,7 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
         lm_head_exact_ = false;
         lm_head_screen_ok_ = true;
     }
+    tree_active_ = false;
 }
 
 void Transformer::probe_capture(int l, int T) {
@@ -2554,25 +2731,51 @@ int Transformer::mtp_step(const float* hid, const int* next, int T, int start, i
     if (cfg_.has_hc()) {
         const int C = cfg_.hc_count, RH = C * H;
         mtp_in_.resize((size_t)T * RH);
-        mtp_cat_.resize((size_t)RH);   // scratch for single full-RH rmsnorm
-        mtp_tmp_.resize((size_t)H * (C + 2));
-        float* ebuf = mtp_tmp_.data();
-        float* e_nrm = mtp_tmp_.data() + H;
-        float* eh_buf = mtp_tmp_.data() + 2 * H;   // [C][H]
-        for (int t = 0; t < T; t++) {
-            const int id = next[t];
-            if (id < 0 || id >= cfg_.vocab_size) fail("MTP: token id out of range");
-            embed_row(id, ebuf);
-            rmsnorm(ebuf, mtp_pre_emb_.data(), H, eps, e_nrm);
-            float ef[4096];
-            if (H > 4096) fail("MTP: H > 4096");
-            linear(mtp_fc_emb_, e_nrm, 1, ef, true);
-            // Full RH-dim GemmaRMSNorm on hid[t] (NOT grouped per H)
-            rmsnorm(hid + (size_t)t * RH, mtp_pre_hid_.data(), RH, eps, mtp_cat_.data());
-            linear(mtp_fc_hid_, mtp_cat_.data(), C, eh_buf, true);
-            float* dst = &mtp_in_[(size_t)t * RH];
-            for (int s = 0; s < C; s++) {
-                for (int j = 0; j < H; j++) dst[(size_t)s * H + j] = ef[j] + eh_buf[(size_t)s * H + j];
+        if (T > 1 && T < 16) {
+            mtp_tmp_.resize((size_t)H + (size_t)T * (2 * H + 2 * RH));
+            float* ebuf = mtp_tmp_.data();
+            float* e_nrm_all = ebuf + H;
+            float* ef_all = e_nrm_all + (size_t)T * H;
+            float* hid_nrm_all = ef_all + (size_t)T * H;
+            float* eh_all = hid_nrm_all + (size_t)T * RH;
+            for (int t = 0; t < T; t++) {
+                const int id = next[t];
+                if (id < 0 || id >= cfg_.vocab_size) fail("MTP: token id out of range");
+                embed_row(id, ebuf);
+                rmsnorm(ebuf, mtp_pre_emb_.data(), H, eps, e_nrm_all + (size_t)t * H);
+                rmsnorm(hid + (size_t)t * RH, mtp_pre_hid_.data(), RH, eps, hid_nrm_all + (size_t)t * RH);
+            }
+            linear(mtp_fc_emb_, e_nrm_all, T, ef_all, true);
+            linear(mtp_fc_hid_, hid_nrm_all, T * C, eh_all, true);
+            for (int t = 0; t < T; t++) {
+                const float* ef = ef_all + (size_t)t * H;
+                const float* eh_buf = eh_all + (size_t)t * RH;
+                float* dst = &mtp_in_[(size_t)t * RH];
+                for (int s = 0; s < C; s++) {
+                    for (int j = 0; j < H; j++) dst[(size_t)s * H + j] = ef[j] + eh_buf[(size_t)s * H + j];
+                }
+            }
+        } else {
+            mtp_cat_.resize((size_t)RH);   // scratch for single full-RH rmsnorm
+            mtp_tmp_.resize((size_t)H * (C + 2));
+            float* ebuf = mtp_tmp_.data();
+            float* e_nrm = mtp_tmp_.data() + H;
+            float* eh_buf = mtp_tmp_.data() + 2 * H;   // [C][H]
+            for (int t = 0; t < T; t++) {
+                const int id = next[t];
+                if (id < 0 || id >= cfg_.vocab_size) fail("MTP: token id out of range");
+                embed_row(id, ebuf);
+                rmsnorm(ebuf, mtp_pre_emb_.data(), H, eps, e_nrm);
+                float ef[4096];
+                if (H > 4096) fail("MTP: H > 4096");
+                linear(mtp_fc_emb_, e_nrm, 1, ef, true);
+                // Full RH-dim GemmaRMSNorm on hid[t] (NOT grouped per H)
+                rmsnorm(hid + (size_t)t * RH, mtp_pre_hid_.data(), RH, eps, mtp_cat_.data());
+                linear(mtp_fc_hid_, mtp_cat_.data(), C, eh_buf, true);
+                float* dst = &mtp_in_[(size_t)t * RH];
+                for (int s = 0; s < C; s++) {
+                    for (int j = 0; j < H; j++) dst[(size_t)s * H + j] = ef[j] + eh_buf[(size_t)s * H + j];
+                }
             }
         }
         hyper_x_.resize((size_t)T * RH); hc_inj_.resize((size_t)T * C);

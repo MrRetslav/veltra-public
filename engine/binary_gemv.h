@@ -68,6 +68,9 @@ float quantize_activations_i8(const float* x, int n, int k_pad, int8_t* q);
 // Same result as quantize_activations_i8, but reuses a caller-computed amax = max|x| (bit-identical:
 // the max is order-independent). Lets callers that already ran absmax_sumsq skip a redundant full pass.
 float quantize_activations_i8_amax(const float* x, int n, int k_pad, int8_t* q, float amax);
+float quantize_activations_i8_amax_ts(const float* x, int n, int8_t* q, float amax, int32_t* A);
+// out[t] = sum of the 128 int8 values of tile t (t < ntile). Integer sums: any evaluation order gives the same result.
+void tile_sums_i8(const int8_t* q, int ntile, int32_t* out);
 // Sparse outlier residual (VELTRA_OUTL): scan x for |x| > thr.  Returns the count (-1 if > cap), fills oi/ov with index/value, a2 = max|x| and ss2 = sum x^2 of the REST.
 int outlier_scan(const float* x, int n, float thr, int cap, int32_t* oi, float* ov, float* a2, float* ss2);
 // acc[0..63] += val * dequant(weight column) of one outlier for one 64-row block of a nibble tile; wt = tile base, off/sh = byte offset / nibble shift of the column, g16 or g32 = per-row tile scales

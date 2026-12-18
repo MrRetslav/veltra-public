@@ -465,6 +465,7 @@ int main(int argc, char** argv) {
         }
         if (a.count("--exit-probe")) return run_exit_probe(model, cfg, a);   // early-exit diagnostic (engine/exit_probe.cpp)
         if (a.count("--dump-aux")) return run_aux_dump(model, cfg, a);   // EAGLE-3 probe: residual stream after layers L1,L2,.. for every position (engine/aux_dump.cpp)
+        if (a.count("--dump-eagle3-cache")) return run_eagle3_cache(model, cfg, a);
         if (a.count("--batch") || a.count("--sweep")) return run_batch_gen(model, cfg, a);   // weight-stationary batched decode of B streams (engine/batch_gen.cpp)
         if (a.count("--search-n")) {   // batched test-time search: --search-n N [--n 128] [--seed 1] [--temp 0.65] [--top-p 0.95] [--json-mode 1] (engine/search.cpp)
             const TensorRef* tj = f.find("tokenizer.json");
@@ -806,6 +807,7 @@ int main(int argc, char** argv) {
         o.spec.mtp_k = std::atoi(get("--mtp-k", apex_turbo ? "6" : "2").c_str());
         o.spec.profile_drafter = get("--profile-drafter", "");
         o.spec.adaptive_draft = get("--adaptive-draft", "0") != "0";
+        o.spec.eagle3_draft = get("--eagle3-draft", "");
         if (o.spec.mtp && !model.mtp_available()) std::fprintf(stderr, "mtp: model has no usable MTP block, plain decoding\n");
         if (get("--rest", "0") != "0") {   // --rest IDX_PATH (or "session" = session lookup + cost gate only) [--rest-k N] [--rest-min-gain X]
             o.spec.rest = true;
@@ -834,10 +836,14 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < out.size(); i++) std::printf("%s%d", i ? "," : "", out[i]);
         std::printf("],\"isa\":\"%s\",\"threads\":%d,\"kv_bytes\":%zu,\"stats\":{\"prompt_tokens\":%d,\"generated_tokens\":%d,\"prefill_s\":%.5f,"
                     "\"decode_s\":%.5f,\"tokens_per_s\":%.3f,\"drafted\":%d,\"accepted\":%d,\"verify_passes\":%d,\"ngram_drafted\":%d,"
-                    "\"ngram_accepted\":%d,\"unique_experts_total\":%lld,\"adaptive_push_passes\":%d,\"adaptive_stop_passes\":%d,\"finish_reason\":\"%s\"}}\n",
+                    "\"ngram_accepted\":%d,\"unique_experts_total\":%lld,\"adaptive_push_passes\":%d,\"adaptive_stop_passes\":%d,"
+                    "\"eagle3_draft_s\":%.5f,\"eagle3_catchup_s\":%.5f,\"eagle3_steps\":%ld,\"eagle3_drafted\":%d,\"eagle3_accepted\":%d,"
+                    "\"finish_reason\":\"%s\"}}\n",
                     isa_name(isa), model.n_threads(), model.kv().bytes(), st.prompt_tokens, st.generated_tokens, st.prefill_s, st.decode_s,
                     st.tokens_per_s, st.drafted, st.accepted, st.verify_passes, st.ngram_drafted, st.ngram_accepted,
-                    st.unique_experts_total, st.adaptive_push_passes, st.adaptive_stop_passes, st.finish_reason.c_str());
+                    st.unique_experts_total, st.adaptive_push_passes, st.adaptive_stop_passes,
+                    st.eagle3_draft_s, st.eagle3_catchup_s, st.eagle3_steps, st.eagle3_drafted, st.eagle3_accepted,
+                    st.finish_reason.c_str());
         if (o.spec.mtp) std::fprintf(stderr, "MTP_STATS {\"d1\":%d,\"a1\":%d,\"d2\":%d,\"a2\":%d,\"d3\":%d,\"a3\":%d,\"d4\":%d,\"a4\":%d,\"d5\":%d,\"a5\":%d,\"d6\":%d,\"a6\":%d,\"d7\":%d,\"a7\":%d,\"passes\":%d,\"generated\":%d,\"mtp_s\":%.4f,\"prefill_s\":%.4f,\"tok_s\":%.3f}\n",
                                      st.mtp_drafted[0], st.mtp_accepted[0], st.mtp_drafted[1], st.mtp_accepted[1], st.mtp_drafted[2], st.mtp_accepted[2], st.mtp_drafted[3], st.mtp_accepted[3], st.mtp_drafted[4], st.mtp_accepted[4], st.mtp_drafted[5], st.mtp_accepted[5], st.mtp_drafted[6], st.mtp_accepted[6], st.verify_passes, st.generated_tokens, st.mtp_s, st.prefill_s, st.tokens_per_s);
         if (o.spec.rest) std::fprintf(stderr, "REST_STATS {\"lookups\":%d,\"hits\":%d,\"static_passes\":%d,\"static_drafted\":%d,\"static_accepted\":%d,\"draft_s\":%.6f,\"passes\":%d,\"generated\":%d}\n",

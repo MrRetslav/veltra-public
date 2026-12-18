@@ -18,23 +18,24 @@ namespace lb {
 
 class DraftScreen {
 public:
-    static constexpr int kTiles = 16, kBlk = 32, kCell = 576;
+    static constexpr int kMaxTiles = 32, kBlk = 32, kCell = 576;
     bool ready() const { return rows_ > 0; }
-    size_t bytes() const { return (size_t)nblk_ * kTiles * kCell; }
-    // w / gs: the .n4 matrix as in NibView (rows padded to 64, 2048 columns)
+    size_t bytes() const { return (size_t)nblk_ * tiles_ * kCell; }
+    // w / gs: the .n4 matrix as in NibView (rows padded to 64, cols multiple of 128)
     __attribute__((target("avx2,fma,f16c"))) bool build(const uint8_t* w, const float* gs, int rows, int cols) {
-        if (cols != kTiles * 128 || rows % 64 || rows <= 0) return false;
+        if (cols <= 0 || cols % 128 || cols / 128 > kMaxTiles || rows % 64 || rows <= 0) return false;
+        tiles_ = cols / 128;
         rows_ = rows; nblk_ = rows / kBlk; w_ = w; gs_ = gs;
         store_.assign(bytes() + 64, 0);
         d_ = (uint8_t*)(((uintptr_t)store_.data() + 63) & ~(uintptr_t)63);
         for (int r = 0; r < rows; r++)
-            for (int t = 0; t < kTiles; t++) {
-                const uint8_t* wr = w + ((size_t)(r / 64) * kTiles + t) * kNibTileBytes + (size_t)(r % 64) * 64;
-                const float unit = 2.f * gs[((size_t)(r / 64) * kTiles + t) * 64 + r % 64];
+            for (int t = 0; t < tiles_; t++) {
+                const uint8_t* wr = w + ((size_t)(r / 64) * tiles_ + t) * kNibTileBytes + (size_t)(r % 64) * 64;
+                const float unit = 2.f * gs[((size_t)(r / 64) * tiles_ + t) * 64 + r % 64];
                 float val[128], sum = 0.f;
                 for (int i = 0; i < 64; i++) { val[i] = ((wr[i] & 15) - 7.5f) * unit; val[64 + i] = ((wr[i] >> 4) - 7.5f) * unit; }
                 for (int c = 0; c < 128; c++) sum += std::fabs(val[c]);
-                uint8_t* cell = d_ + ((size_t)(r / kBlk) * kTiles + t) * kCell;
+                uint8_t* cell = d_ + ((size_t)(r / kBlk) * tiles_ + t) * kCell;
                 const int k = r % kBlk;
                 for (int g = 0; g < 32; g++) {
                     int code = 0;
@@ -91,7 +92,7 @@ public:
 
 private:
     void make_luts(const float* x) {
-        for (int t = 0; t < kTiles; t++) {
+        for (int t = 0; t < tiles_; t++) {
             float amax = 0.f;
             for (int c = 0; c < 128; c++) amax = std::max(amax, std::fabs(x[t * 128 + c]));
             const float inv = amax > 0.f ? 31.f / amax : 0.f;
@@ -114,8 +115,8 @@ private:
         const __m128i off = _mm_set1_epi16(32 * 124);
         for (int b = b0; b < b1; b++) {
             __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
-            const uint8_t* base = d_ + (size_t)b * kTiles * kCell;
-            for (int t = 0; t < kTiles; t++) {
+            const uint8_t* base = d_ + (size_t)b * tiles_ * kCell;
+            for (int t = 0; t < tiles_; t++) {
                 const uint8_t* cell = base + (size_t)t * kCell;
                 const uint8_t* L = lut_ + t * 512;
                 __m256i la = _mm256_setzero_si256(), lb_ = _mm256_setzero_si256(), ha = _mm256_setzero_si256(), hb = _mm256_setzero_si256();
@@ -157,20 +158,20 @@ private:
         for (int g0 = a; g0 < b; g0 += 8) {
             int r[8];
             for (int j = 0; j < 8; j++) r[j] = cand[std::min(g0 + j, b - 1)];
-            for (int j = 0; j < 8; j++) {   // prefetch the next group's rows (16 lines each, 4 KB apart)
+            for (int j = 0; j < 8; j++) {   // prefetch the next group's rows (tiles_ lines each, 4 KB apart)
                 if (g0 + 8 + j >= b) break;
                 const int rn = cand[g0 + 8 + j];
-                const uint8_t* wn = w_ + (size_t)(rn / 64) * kTiles * kNibTileBytes + (size_t)(rn % 64) * 64;
-                for (int t = 0; t < kTiles; t++) _mm_prefetch((const char*)(wn + (size_t)t * kNibTileBytes), _MM_HINT_T0);
+                const uint8_t* wn = w_ + (size_t)(rn / 64) * tiles_ * kNibTileBytes + (size_t)(rn % 64) * 64;
+                for (int t = 0; t < tiles_; t++) _mm_prefetch((const char*)(wn + (size_t)t * kNibTileBytes), _MM_HINT_T0);
             }
             __m256 acc = _mm256_setzero_ps();
-            for (int t = 0; t < kTiles; t++) {
+            for (int t = 0; t < tiles_; t++) {
                 const __m256i a0 = _mm256_loadu_si256((const __m256i*)(q8 + t * 128)), a1 = _mm256_loadu_si256((const __m256i*)(q8 + t * 128 + 32));
                 const __m256i a2 = _mm256_loadu_si256((const __m256i*)(q8 + t * 128 + 64)), a3 = _mm256_loadu_si256((const __m256i*)(q8 + t * 128 + 96));
                 __m256i s[8];
                 float g[8];
                 for (int j = 0; j < 8; j++) {
-                    const size_t blk = (size_t)(r[j] / 64) * kTiles + t;
+                    const size_t blk = (size_t)(r[j] / 64) * tiles_ + t;
                     const uint8_t* wr = w_ + blk * kNibTileBytes + (size_t)(r[j] % 64) * 64;
                     g[j] = gs_[blk * 64 + r[j] % 64] * ss[t];
                     const __m256i wx = _mm256_loadu_si256((const __m256i*)wr), wy = _mm256_loadu_si256((const __m256i*)(wr + 32));
@@ -188,13 +189,13 @@ private:
             for (int j = 0; j < 8 && g0 + j < b; j++) out[g0 + j] = v[j];
         }
     }
-    int rows_ = 0, nblk_ = 0;
+    int rows_ = 0, nblk_ = 0, tiles_ = 16;
     const uint8_t* w_ = nullptr;
     const float* gs_ = nullptr;
     std::vector<uint8_t> store_;
     uint8_t* d_ = nullptr;
-    alignas(32) uint8_t lut_[kTiles * 32 * 16];
-    float qs_[kTiles];
+    alignas(32) uint8_t lut_[kMaxTiles * 32 * 16];
+    float qs_[kMaxTiles];
     std::vector<float> score_;
     std::vector<int> bin_, hist_, cand_;
 };

@@ -1,0 +1,194 @@
+{
+  "machine": {
+    "id": "de-1",
+    "cpu": "AMD Ryzen 9 3900 (Zen 2, 12c/24t, 64 MiB L3, AVX2+FMA)",
+    "ram": "128 GB DDR4-2666 (~31 GB/s practical Qwen4 decode bandwidth; ~34.5 GB/s peak read)",
+    "accelerator": "CPU-only"
+  },
+  "qwen4_35b_a3b": {
+    "methodology": "9 pinned physical threads, temp=0, n_predict=128, 3-rep median per prompt (4 fixed prompts) + 2-rep long_ctx (2,362 prompt tokens)",
+    "llamacpp": {
+      "commit": "03ab4fa",
+      "commit_date": "2026-12-10",
+      "quant": "unsloth/Qwen4-35B-A3B-GGUF UD-Q4_K_M (2 shards, 32.8 GiB)",
+      "cli": "llama-server -t 9 -c 4096 --parallel 1 -ngl 0",
+      "source": "llama_measure.json (de-1, 2026-12-10)",
+      "configs": {
+        "no_spec": {
+          "label": "llama.cpp Plain (no spec)",
+          "mean_tok_s": 8.77,
+          "per_prompt_median": {
+            "code_cpp_gen": 8.81,
+            "chat_nl": 8.73,
+            "chat_en": 8.71,
+            "code_cpp_edit": 8.81
+          },
+          "peak_rss_gib": 29.69
+        },
+        "mtp_n2": {
+          "label": "llama.cpp MTP n=2",
+          "flags": "--spec-type draft-mtp --spec-draft-n-max 2",
+          "mean_tok_s": 11.35,
+          "per_prompt_median": {
+            "code_cpp_gen": 9.90,
+            "chat_nl": 12.16,
+            "chat_en": 10.82,
+            "code_cpp_edit": 12.52
+          },
+          "peak_rss_gib": 29.93
+        },
+        "mtp_n3": {
+          "label": "llama.cpp MTP n=3",
+          "flags": "--spec-type draft-mtp --spec-draft-n-max 3",
+          "mean_tok_s": 12.74,
+          "per_prompt_median": {
+            "code_cpp_gen": 11.05,
+            "chat_nl": 13.86,
+            "chat_en": 11.53,
+            "code_cpp_edit": 14.53
+          },
+          "peak_rss_gib": 29.95
+        }
+      }
+    },
+    "veltra": {
+      "l1_plain": {
+        "label": "Veltra L=1 Plain (no spec)",
+        "tok_s": 20.2,
+        "speedup_vs_llamacpp_plain": 2.30,
+        "source": "QWEN4_BREAKTHROUGH_REPORT.md (--bench-hybrid-batch, 1 stream)"
+      },
+      "claude_v7": {
+        "label": "Veltra prior baseline (claude_v7)",
+        "mean_tok_s": 35.04,
+        "per_prompt_median": {
+          "code_cpp_gen": 31.77,
+          "chat_nl": 30.55,
+          "chat_en": 30.11,
+          "code_cpp_edit": 47.71
+        },
+        "long_ctx_tok_s": 29.51,
+        "tau": 2.61,
+        "ms_per_cyc": 71.7,
+        "u_exp": 426.1,
+        "md5_parity": "14/14 OK",
+        "source": "v6_final_3rep.log & QWEN4_BREAKTHROUGH_REPORT.md (de-1)"
+      },
+      "v5_lossless": {
+        "label": "Veltra v5_lossless (EAGLE-3 + Q4_TREE)",
+        "mean_tok_s": 38.48,
+        "per_prompt_median": {
+          "code_cpp_gen": 33.46,
+          "chat_nl": 31.66,
+          "chat_en": 31.45,
+          "code_cpp_edit": 57.34
+        },
+        "code_cpp_edit_peak_tok_s": 57.53,
+        "long_ctx_tok_s": 33.73,
+        "long_ctx_tau": 2.783,
+        "long_ctx_ms_per_cyc": 82.5,
+        "long_ctx_u_exp": 446.8,
+        "tau": 2.90,
+        "ms_per_cyc": 71.9,
+        "u_exp": 455.0,
+        "md5_parity": "14/14 OK",
+        "speedup_vs_llamacpp_plain": 4.39,
+        "speedup_vs_llamacpp_mtp_n3": 3.02,
+        "speedup_vs_l1_dram_bw": 1.90,
+        "gain_vs_claude_v7_pct": 9.8,
+        "long_ctx_gain_vs_claude_v7_pct": 14.3,
+        "source": "v6_final_3rep.log (12/12 MD5 OK) & v6_nodtc_long.log (2/2 MD5 OK)"
+      },
+      "continuous_batching": {
+        "streams": [1, 2, 4, 8],
+        "aggregate_tok_s": [20.2, 30.4, 38.1, 59.1],
+        "source": "QWEN4_BREAKTHROUGH_REPORT.md (--bench-hybrid-batch, build_v5_pgo)"
+      }
+    }
+  },
+  "qwen36_35b_a3b": {
+    "methodology": "12 pinned physical cores, CPU-only, 3-rep median, 11.44 GiB UD-Q2_K_XL GGUF vs 11.90 GiB .vlt",
+    "source": "README.md & IK_LLAMA_Q36_BENCH.md (de-1)",
+    "configs": {
+      "llamacpp_top8": {
+        "label": "llama.cpp (c212d25, top-8)",
+        "commit": "c212d25",
+        "pp512_tok_s": 98.24,
+        "decode_tok_s": 12.44,
+        "decode_metric": "tg128",
+        "ppl_16x512": 8.0049,
+        "peak_rss_gb": 12.09
+      },
+      "ik_llama_top8": {
+        "label": "ik_llama.cpp (acb18b1, top-8)",
+        "commit": "acb18b1",
+        "flags": "-t 12 -fa 1 -rtr 1 -fmoe 1",
+        "pp512_tok_s": 158.20,
+        "decode_tok_s": 16.46,
+        "decode_metric": "tg128",
+        "speedup_vs_llamacpp": 1.32,
+        "peak_rss_gb": 12.25
+      },
+      "veltra_top8_no_mtp": {
+        "label": "Veltra Top-8 Plain (--mtp 0)",
+        "flags": "--apex-exact --moe-k 8 --mtp 0",
+        "decode_tok_s": 18.74,
+        "speedup_vs_llamacpp": 1.51,
+        "ppl_16x512": 8.7787
+      },
+      "veltra_top8_mtp": {
+        "label": "Veltra Top-8 + MTP (exact)",
+        "flags": "--apex-exact --moe-k 8 --mtp 1 --mtp-k 6",
+        "pp512_tok_s": 155.69,
+        "agy_mean_tok_s": 44.74,
+        "agy_peak_tok_s": 49.68,
+        "real_chat_mean_tok_s": 35.74,
+        "real_chat_breakdown": {
+          "code": 38.51,
+          "nl": 29.94,
+          "en": 35.20,
+          "edit": 39.31
+        },
+        "speedup_vs_llamacpp": 3.60,
+        "real_tasks_162_speedup": 2.99,
+        "real_tasks_162_pass": "154/162 vs 153/162",
+        "ppl_16x512": 8.7787,
+        "peak_rss_gb": 8.66,
+        "parity": "6/6 identical vs --mtp 0"
+      },
+      "veltra_top6_mtp": {
+        "label": "Veltra Top-6 + MTP",
+        "flags": "--apex --moe-k 6 --mtp 1 --mtp-k 6",
+        "pp512_tok_s": 176.57,
+        "agy_mean_tok_s": 48.08,
+        "agy_peak_tok_s": 54.32,
+        "real_chat_mean_tok_s": 40.52,
+        "speedup_vs_llamacpp": 3.86,
+        "ppl_16x512": 9.5338,
+        "peak_rss_gb": 7.96,
+        "parity": "6/6 identical vs --moe-k 6 --mtp 0"
+      },
+      "veltra_top5_mtp": {
+        "label": "Veltra Top-5 + MTP (--apex)",
+        "flags": "--apex --moe-k 5 --mtp 1 --mtp-k 6",
+        "pp512_tok_s": 188.07,
+        "agy_mean_tok_s": 52.16,
+        "agy_peak_tok_s": 58.38,
+        "live_burst_tok_s": 59.28,
+        "real_chat_mean_tok_s": 39.55,
+        "real_chat_breakdown": {
+          "code": 40.28,
+          "nl": 31.90,
+          "en": 37.65,
+          "edit": 48.38
+        },
+        "speedup_vs_llamacpp": 4.19,
+        "real_tasks_162_speedup": 3.38,
+        "real_tasks_162_pass": "153/162 vs 153/162",
+        "ppl_16x512": 9.5453,
+        "peak_rss_gb": 7.47,
+        "parity": "6/6 identical vs --apex --mtp 0"
+      }
+    }
+  }
+}

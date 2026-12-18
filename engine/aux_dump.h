@@ -12,5 +12,6 @@ namespace lb {
 // args: --dump-aux 2,24,45 --dump-aux-out PREFIX --prompt-files a.ids,b.ids [--n 150 new tokens] (or --ids). Per prompt <PREFIX>_<name>.aux.npy = float32 [N][NL][H] (N = prompt + generated tokens)
 // and <PREFIX>_<name>.json = {"ids":[N tokens],"n_prompt":P,"layers":[..],"argmax":[N; target argmax after position j (full int8 head, no screening), -1 for j < P-1]}.
 int run_aux_dump(Transformer& model, const ModelConfig& cfg, const std::map<std::string, std::string>& args);
+int run_eagle3_cache(Transformer& model, const ModelConfig& cfg, const std::map<std::string, std::string>& args);
 
 }  // namespace lb

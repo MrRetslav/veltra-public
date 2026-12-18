@@ -328,6 +328,84 @@ void dot_f16_x4(const float* x, size_t xs, const uint16_t* w, int n, float* out)
 }
 
 #if defined(__x86_64__) || defined(_M_X64)
+template <int K>
+__attribute__((target("avx2,fma,f16c")))
+static void dot_f16_xk_avx2(const float* x, size_t xs, const uint16_t* w, int n, float* out) {
+    __m256 a0[K], a1[K];
+    for (int k = 0; k < K; k++) { a0[k] = _mm256_setzero_ps(); a1[k] = _mm256_setzero_ps(); }
+    int i = 0;
+    for (; i + 16 <= n; i += 16) {
+        const __m256 w0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(w + i)));
+        const __m256 w1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(w + i + 8)));
+        for (int k = 0; k < K; k++) {
+            a0[k] = _mm256_fmadd_ps(_mm256_loadu_ps(x + k * xs + i), w0, a0[k]);
+            a1[k] = _mm256_fmadd_ps(_mm256_loadu_ps(x + k * xs + i + 8), w1, a1[k]);
+        }
+    }
+    for (int k = 0; k < K; k++) {
+        alignas(32) float t[8];
+        _mm256_store_ps(t, _mm256_add_ps(a0[k], a1[k]));
+        float s = ((t[0] + t[4]) + (t[1] + t[5])) + ((t[2] + t[6]) + (t[3] + t[7]));
+        for (int j = i; j < n; j++) s += x[k * xs + j] * f16_to_f32(w[j]);
+        out[k] = s;
+    }
+}
+#endif
+
+void dot_f16_multi(const float* x, size_t xs, const uint16_t* w, int n, int K, float* out) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (cpu_has_f16c_fma()) {
+        switch (K) {
+            case 1: out[0] = dot_f16_avx2(x, w, n); return;
+            case 2: dot_f16_xk_avx2<2>(x, xs, w, n, out); return;
+            case 3: dot_f16_xk_avx2<3>(x, xs, w, n, out); return;
+            case 4: dot_f16_x4_avx2(x, xs, w, n, out); return;
+            default: break;
+        }
+    }
+#endif
+    for (int k = 0; k < K; k++) out[k] = dot_f16(x + k * xs, w, n);
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+template <int R>
+__attribute__((target("avx2,fma")))
+static void rmsnorm_group_avx2(const float* x, const float* w, int wrows, int r0, int n, float eps, float* out) {
+    float ss[R];
+    const float* xr[R];
+    for (int k = 0; k < R; k++) { ss[k] = 0.f; xr[k] = x + (size_t)(r0 + k) * n; }
+    // rmsnorm_avx2 (n % 8 == 0) computes the squares with vmulps and adds them one by one in index order (no FMA contraction): same here (the asm keeps the
+    // product a separate rounded value, so the compiler cannot fuse it into the add).
+    for (int i = 0; i < n; i++)
+        for (int k = 0; k < R; k++) { float p = xr[k][i] * xr[k][i]; __asm__("" : "+x"(p)); ss[k] += p; }
+    for (int k = 0; k < R; k++) {
+        const float inv = 1.0f / std::sqrt(ss[k] / (float)n + eps);
+        const __m256 vi = _mm256_set1_ps(inv);
+        const float* wk = w + (size_t)((r0 + k) % wrows) * n;
+        float* ok = out + (size_t)(r0 + k) * n;
+        int j = 0;
+        for (; j + 8 <= n; j += 8) {
+            const __m256 xv = _mm256_loadu_ps(xr[k] + j), wv = _mm256_loadu_ps(wk + j);
+            _mm256_storeu_ps(ok + j, _mm256_mul_ps(_mm256_mul_ps(xv, vi), wv));
+        }
+        for (; j < n; j++) ok[j] = xr[k][j] * inv * wk[j];
+    }
+}
+#endif
+
+void rmsnorm_rows(const float* x, const float* w, int rows, int wrows, int n, float eps, float* out) {
+    int r = 0;
+#if defined(__x86_64__) || defined(_M_X64)
+    if (cpu_has_f16c_fma() && n % 8 == 0) {   // (n % 8 != 0: rmsnorm_avx2 fuses its scalar tail into FMAs, so keep the per-row calls there)
+        for (; r + 8 <= rows; r += 8) rmsnorm_group_avx2<8>(x, w, wrows, r, n, eps, out);
+        if (rows - r >= 4) { rmsnorm_group_avx2<4>(x, w, wrows, r, n, eps, out); r += 4; }
+        if (rows - r >= 2) { rmsnorm_group_avx2<2>(x, w, wrows, r, n, eps, out); r += 2; }
+    }
+#endif
+    for (; r < rows; r++) rmsnorm(x + (size_t)r * n, w + (size_t)(r % wrows) * n, n, eps, out + (size_t)r * n);
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
 __attribute__((target("avx2")))
 static int32_t dot_i8_avx2(const int8_t* x, const int8_t* w, int n) {
     __m256i acc = _mm256_setzero_si256();
@@ -1024,6 +1102,147 @@ bool attn_exact_hd256(int G, const float* q, const int8_t* k8, const float* ks, 
     return true;
 #else
     (void)G; (void)q; (void)k8; (void)ks; (void)v8; (void)vs; (void)n; (void)scale; (void)out; (void)scratch;
+    return false;
+#endif
+}
+
+// ------------------------------------------------------------------ v7b: head-subgroup kernel for the dense hd256 / int8-KV attention (VELTRA_V7B_ATTN)
+// Per (token, head) EXACTLY the arithmetic of the generic path of Transformer::attention: score(j) = dot_f32_i8_blocks_avx2 (two 8-wide accumulators, 16 dims per
+// step in dim order, same horizontal reduction) * scale; softmax_inplace over all n scores; out[d] = fma over j in ascending order of v8[j][d] * (p[j] * vs[j][d/16]),
+// starting from +0. What differs is only which INDEPENDENT accumulators are in flight together: NH heads share every dequantised K / V value, and when NH is small the
+// kernel also interleaves NJ keys (scores) or NB 16-dim blocks (values) so the FMA units are not stalled on the latency of 2 * NH dependency chains.
+#if defined(__x86_64__) || defined(_M_X64)
+// key jj of this step is KV row row[jj]; its score goes to S[h * ldS + jj].
+template <int NH, int NJ>
+__attribute__((target("avx2,fma"), always_inline))
+static inline void v7b_score_keys(const float* q, const int8_t* k8, const float* ks, const int* row, float scale, float* S, int ldS) {
+    __m256 a0[NH][NJ], a1[NH][NJ];
+#pragma GCC unroll 4
+    for (int h = 0; h < NH; h++)
+#pragma GCC unroll 4
+        for (int jj = 0; jj < NJ; jj++) { a0[h][jj] = _mm256_setzero_ps(); a1[h][jj] = _mm256_setzero_ps(); }
+    for (int b = 0; b < 16; b++) {
+        __m256 kf0[NJ], kf1[NJ];
+#pragma GCC unroll 4
+        for (int jj = 0; jj < NJ; jj++) {
+            const int8_t* kr = k8 + (size_t)row[jj] * 256 + 16 * b;
+            const __m256 s = _mm256_broadcast_ss(ks + (size_t)row[jj] * 16 + b);
+            kf0[jj] = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)kr))), s);
+            kf1[jj] = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)(kr + 8)))), s);
+        }
+#pragma GCC unroll 4
+        for (int h = 0; h < NH; h++) {
+            const __m256 x0 = _mm256_loadu_ps(q + (size_t)h * 256 + 16 * b);
+            const __m256 x1 = _mm256_loadu_ps(q + (size_t)h * 256 + 16 * b + 8);
+#pragma GCC unroll 4
+            for (int jj = 0; jj < NJ; jj++) {
+                a0[h][jj] = _mm256_fmadd_ps(x0, kf0[jj], a0[h][jj]);
+                a1[h][jj] = _mm256_fmadd_ps(x1, kf1[jj], a1[h][jj]);
+            }
+        }
+    }
+#pragma GCC unroll 4
+    for (int h = 0; h < NH; h++)
+#pragma GCC unroll 4
+        for (int jj = 0; jj < NJ; jj++) {
+            alignas(32) float t[8];
+            _mm256_store_ps(t, _mm256_add_ps(a0[h][jj], a1[h][jj]));
+            S[(size_t)h * ldS + jj] = (((t[0] + t[4]) + (t[1] + t[5])) + ((t[2] + t[6]) + (t[3] + t[7]))) * scale;
+        }
+}
+
+// software prefetch of one 256-byte KV row + its 16 scales (scattered QSA selections only; a hint, no numeric effect)
+static inline void v7b_prefetch_row(const int8_t* r8, const float* s) {
+    __builtin_prefetch(r8, 0, 1); __builtin_prefetch(r8 + 64, 0, 1); __builtin_prefetch(r8 + 128, 0, 1); __builtin_prefetch(r8 + 192, 0, 1);
+    __builtin_prefetch(s, 0, 1);
+}
+constexpr int kV7bPf = 32;   // prefetch distance in keys, as QSA_PF
+
+// NB must divide 16.  P[h][j] = softmax weights (stride ldP); wsb = scratch of NH * 32 * 16 floats.  Key j is KV row sel[j] (sel == nullptr: row j).
+template <int NH, int NB>
+__attribute__((target("avx2,fma")))
+static void v7b_pv(const float* P, int ldP, const int8_t* v8, const float* vs, const int* sel, int n, float* out, float* wsb) {
+    static_assert(16 % NB == 0, "NB");
+    alignas(32) float acc[NH][256];
+    std::memset(acc, 0, sizeof acc);
+    for (int jb = 0; jb < n; jb += 32) {
+        const int nj = std::min(32, n - jb);
+        int row[32];
+        for (int jj = 0; jj < nj; jj++) row[jj] = sel ? sel[jb + jj] : jb + jj;
+        if (sel)
+            for (int j = jb + kV7bPf; j < std::min(n, jb + kV7bPf + 32); j++) v7b_prefetch_row(v8 + (size_t)sel[j] * 256, vs + (size_t)sel[j] * 16);
+        for (int h = 0; h < NH; h++)
+            for (int jj = 0; jj < nj; jj++) {
+                const __m256 p = _mm256_broadcast_ss(P + (size_t)h * ldP + jb + jj);
+                float* w = wsb + ((size_t)h * 32 + jj) * 16;
+                _mm256_storeu_ps(w, _mm256_mul_ps(p, _mm256_loadu_ps(vs + (size_t)row[jj] * 16)));          // == w * sc[b] of axpy_i8_blocks
+                _mm256_storeu_ps(w + 8, _mm256_mul_ps(p, _mm256_loadu_ps(vs + (size_t)row[jj] * 16 + 8)));
+            }
+        for (int b0 = 0; b0 < 16; b0 += NB) {
+            __m256 a0[NH][NB], a1[NH][NB];
+#pragma GCC unroll 4
+            for (int h = 0; h < NH; h++)
+#pragma GCC unroll 4
+                for (int u = 0; u < NB; u++) { a0[h][u] = _mm256_load_ps(&acc[h][16 * (b0 + u)]); a1[h][u] = _mm256_load_ps(&acc[h][16 * (b0 + u) + 8]); }
+            for (int jj = 0; jj < nj; jj++) {
+                const int8_t* vr = v8 + (size_t)row[jj] * 256 + 16 * b0;
+#pragma GCC unroll 4
+                for (int u = 0; u < NB; u++) {
+                    const __m256 v0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)(vr + 16 * u))));
+                    const __m256 v1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i*)(vr + 16 * u + 8))));
+#pragma GCC unroll 4
+                    for (int h = 0; h < NH; h++) {
+                        const __m256 ws = _mm256_broadcast_ss(wsb + ((size_t)h * 32 + jj) * 16 + b0 + u);
+                        a0[h][u] = _mm256_fmadd_ps(v0, ws, a0[h][u]);
+                        a1[h][u] = _mm256_fmadd_ps(v1, ws, a1[h][u]);
+                    }
+                }
+            }
+#pragma GCC unroll 4
+            for (int h = 0; h < NH; h++)
+#pragma GCC unroll 4
+                for (int u = 0; u < NB; u++) { _mm256_store_ps(&acc[h][16 * (b0 + u)], a0[h][u]); _mm256_store_ps(&acc[h][16 * (b0 + u) + 8], a1[h][u]); }
+        }
+    }
+    std::memcpy(out, acc, sizeof acc);
+}
+
+template <int NH, int NJ, int NB>
+__attribute__((target("avx2,fma")))
+static void v7b_attn_heads(const float* q, const int8_t* k8, const float* ks, const int8_t* v8, const float* vs, const int* sel, int n, float scale, float* out, float* S, float* wsb) {
+    int j = 0;
+    for (; j + NJ <= n; j += NJ) {
+        int row[NJ];
+        for (int jj = 0; jj < NJ; jj++) row[jj] = sel ? sel[j + jj] : j + jj;
+        if (sel)
+            for (int jj = 0; jj < NJ; jj++) if (j + jj + kV7bPf < n) { const int p = sel[j + jj + kV7bPf]; v7b_prefetch_row(k8 + (size_t)p * 256, ks + (size_t)p * 16); }
+        v7b_score_keys<NH, NJ>(q, k8, ks, row, scale, S + j, n);
+    }
+    for (; j < n; j++) {
+        const int row = sel ? sel[j] : j;
+        v7b_score_keys<NH, 1>(q, k8, ks, &row, scale, S + j, n);
+    }
+    for (int h = 0; h < NH; h++) softmax_inplace(S + (size_t)h * n, n);
+    v7b_pv<NH, NB>(S, n, v8, vs, sel, n, out, wsb);
+}
+#endif
+
+bool attn_v7b_hd256(int nh, const float* q, const int8_t* k8, const float* ks, const int8_t* v8, const float* vs, int n, float scale, float* out, std::vector<float>& scratch, const int* sel) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (!cpu_has_f16c_fma() || n <= 0 || nh < 1 || nh > 4) return false;
+    const size_t need = (size_t)nh * n + 4 * 32 * 16;
+    if (scratch.size() < need) scratch.resize(need + 4096);
+    float* S = scratch.data();
+    float* wsb = S + (size_t)nh * n;
+    switch (nh) {
+        case 1: v7b_attn_heads<1, 3, 4>(q, k8, ks, v8, vs, sel, n, scale, out, S, wsb); break;
+        case 2: v7b_attn_heads<2, 2, 2>(q, k8, ks, v8, vs, sel, n, scale, out, S, wsb); break;
+        case 3: v7b_attn_heads<3, 1, 1>(q, k8, ks, v8, vs, sel, n, scale, out, S, wsb); break;
+        default: v7b_attn_heads<4, 1, 1>(q, k8, ks, v8, vs, sel, n, scale, out, S, wsb); break;
+    }
+    return true;
+#else
+    (void)nh; (void)q; (void)k8; (void)ks; (void)v8; (void)vs; (void)n; (void)scale; (void)out; (void)scratch; (void)sel;
     return false;
 #endif
 }

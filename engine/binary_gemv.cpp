@@ -337,6 +337,36 @@ float quantize_activations_i8(const float* x, int n, int k_pad, int8_t* q) {
     return scale;
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx2")))
+static void tile_sums_avx2(const int8_t* q, int ntile, int32_t* out) {
+    const __m256i one8 = _mm256_set1_epi8(1), one16 = _mm256_set1_epi16(1);
+    for (int t = 0; t < ntile; t++) {
+        const __m256i* p = (const __m256i*)(q + (size_t)t * 128);
+        // maddubs(unsigned 1, signed q): int16 sums of byte pairs (|.| <= 254); four of them <= 1016 -> exact in int16
+        __m256i s = _mm256_maddubs_epi16(one8, _mm256_loadu_si256(p));
+        s = _mm256_add_epi16(s, _mm256_maddubs_epi16(one8, _mm256_loadu_si256(p + 1)));
+        s = _mm256_add_epi16(s, _mm256_maddubs_epi16(one8, _mm256_loadu_si256(p + 2)));
+        s = _mm256_add_epi16(s, _mm256_maddubs_epi16(one8, _mm256_loadu_si256(p + 3)));
+        const __m256i w = _mm256_madd_epi16(s, one16);   // 8 x int32
+        __m128i r = _mm_add_epi32(_mm256_castsi256_si128(w), _mm256_extracti128_si256(w, 1));
+        r = _mm_add_epi32(r, _mm_shuffle_epi32(r, 0x4E));
+        r = _mm_add_epi32(r, _mm_shuffle_epi32(r, 0xB1));
+        out[t] = _mm_cvtsi128_si32(r);
+    }
+}
+#endif
+void tile_sums_i8(const int8_t* q, int ntile, int32_t* out) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (x86_caps().avx2) { tile_sums_avx2(q, ntile, out); return; }
+#endif
+    for (int t = 0; t < ntile; t++) {
+        int32_t a = 0;
+        for (int c = 0; c < 128; c++) a += q[(size_t)t * 128 + c];
+        out[t] = a;
+    }
+}
+
 float quantize_activations_i8_amax(const float* x, int n, int k_pad, int8_t* q, float amax) {
     const float scale = amax > 0.f ? amax / 127.f : 1.f;
     const float inv = amax > 0.f ? 127.f / amax : 0.f;
@@ -355,6 +385,47 @@ float quantize_activations_i8_amax(const float* x, int n, int k_pad, int8_t* q, 
     }
     for (int i = n; i < k_pad; i++) q[i] = 0;
     return scale;
+}
+
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx2")))
+static void quant_ts_avx2(const float* x, int ntile, float inv, int8_t* q, int32_t* A) {
+    const __m256 vinv = _mm256_set1_ps(inv), hi = _mm256_set1_ps(127.f), lo = _mm256_set1_ps(-127.f);
+    for (int t = 0; t < ntile; t++) {
+        const float* xt = x + (size_t)t * 128;
+        int8_t* qt = q + (size_t)t * 128;
+        __m256i acc = _mm256_setzero_si256();
+        for (int i = 0; i < 128; i += 32) {
+            __m256i a0 = _mm256_cvtps_epi32(_mm256_min_ps(hi, _mm256_max_ps(lo, _mm256_mul_ps(_mm256_loadu_ps(xt + i), vinv))));
+            __m256i a1 = _mm256_cvtps_epi32(_mm256_min_ps(hi, _mm256_max_ps(lo, _mm256_mul_ps(_mm256_loadu_ps(xt + i + 8), vinv))));
+            __m256i a2 = _mm256_cvtps_epi32(_mm256_min_ps(hi, _mm256_max_ps(lo, _mm256_mul_ps(_mm256_loadu_ps(xt + i + 16), vinv))));
+            __m256i a3 = _mm256_cvtps_epi32(_mm256_min_ps(hi, _mm256_max_ps(lo, _mm256_mul_ps(_mm256_loadu_ps(xt + i + 24), vinv))));
+            acc = _mm256_add_epi32(acc, _mm256_add_epi32(_mm256_add_epi32(a0, a1), _mm256_add_epi32(a2, a3)));
+            __m128i p01 = _mm_packs_epi16(
+                _mm_packs_epi32(_mm256_castsi256_si128(a0), _mm256_extracti128_si256(a0, 1)),
+                _mm_packs_epi32(_mm256_castsi256_si128(a1), _mm256_extracti128_si256(a1, 1)));
+            __m128i p23 = _mm_packs_epi16(
+                _mm_packs_epi32(_mm256_castsi256_si128(a2), _mm256_extracti128_si256(a2, 1)),
+                _mm_packs_epi32(_mm256_castsi256_si128(a3), _mm256_extracti128_si256(a3, 1)));
+            _mm_storeu_si128((__m128i*)(qt + i), p01);
+            _mm_storeu_si128((__m128i*)(qt + i + 16), p23);
+        }
+        __m128i r = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
+        r = _mm_add_epi32(r, _mm_shuffle_epi32(r, 0x4E));
+        r = _mm_add_epi32(r, _mm_shuffle_epi32(r, 0xB1));
+        A[t] = _mm_cvtsi128_si32(r);
+    }
+}
+#endif
+float quantize_activations_i8_amax_ts(const float* x, int n, int8_t* q, float amax, int32_t* A) {
+    const float scale = amax > 0.f ? amax / 127.f : 1.f;
+    const float inv = amax > 0.f ? 127.f / amax : 0.f;
+#if defined(__x86_64__) || defined(_M_X64)
+    if (x86_caps().avx2 && (n & 127) == 0) { quant_ts_avx2(x, n >> 7, inv, q, A); return scale; }
+#endif
+    const float sc = quantize_activations_i8_amax(x, n, n, q, amax);
+    tile_sums_i8(q, n >> 7, A);
+    return sc;
 }
 
 #if defined(__x86_64__) || defined(_M_X64)

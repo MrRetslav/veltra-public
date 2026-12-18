@@ -19,6 +19,7 @@
 #include "pfprof.h"
 #include "speculative.h"
 #include "dgprof.h"
+#include "hcw_t.h"
 #include "transformer.h"
 
 namespace lb {
@@ -26,6 +27,19 @@ namespace lb {
 using MicroClock = std::chrono::steady_clock;
 static inline double micro_ms(MicroClock::time_point t) {
     return std::chrono::duration<double, std::milli>(MicroClock::now() - t).count();
+}
+
+// Probe hook (env VELTRA_ACT_DUMP=<file>): append [kind, layer, T, n] + T*n floats.  Used by the
+// activation-sparsity probe; a single static env lookup, no cost when unset.
+static void act_dump(int kind, int layer, const float* x, int T, int n) {
+    static const char* path = lb::env_get("ACT_DUMP");
+    if (!path || !x || T != 1) return;
+    if (std::FILE* f = std::fopen(path, "ab")) {
+        const int hdr[4] = {kind, layer, T, n};
+        std::fwrite(hdr, sizeof(int), 4, f);
+        std::fwrite(x, sizeof(float), (size_t)T * (size_t)n, f);
+        std::fclose(f);
+    }
 }
 struct Micro {
     bool on = env_get("MICRO") != nullptr;
@@ -59,6 +73,9 @@ void micro_reset() {
     const bool on = g_micro.on;
     g_micro = Micro{};
     g_micro.on = on;
+#ifdef HCW_TIMERS
+    g_hcw.reset();
+#endif
     if (g_at_split) {
         g_at_ns_sel = 0; g_at_ns_kdot = 0; g_at_ns_soft = 0; g_at_ns_vacc = 0;
     }
@@ -280,6 +297,7 @@ static void grouped_rmsnorm(const float* x, const float* w, int T, int C, int H,
     static const int gn_thr = lb::env_get("GN_THR") ? std::max(1, std::atoi(lb::env_get("GN_THR"))) : 4;
     const int nt = (pool && pool->size() > 1 && n >= gn_thr)
                        ? std::min((int)pool->size(), n) : 1;
+    HCW_T0(hq0);
     if (nt > 1) {
         pool->run(nt, [&](int k) {
             const int i0 = (int)((long long)n * k / nt);
@@ -289,6 +307,7 @@ static void grouped_rmsnorm(const float* x, const float* w, int T, int C, int H,
     } else {
         for (int i = 0; i < n; i++) fn(i);
     }
+    HCW_ADD(T, 0, hq0);
     if (g_micro.on) g_micro.groupnorm += micro_ms(t0);
 }
 
@@ -457,6 +476,7 @@ void Transformer::load_hybrid_layer(int i, LayerWeights& w) {
         st.lk.assign((size_t)kDnLogMax * KH * dk, 0.f);
         st.ld.assign((size_t)kDnLogMax * VH * dv, 0.f);
         st.la.assign((size_t)kDnLogMax * VH, 0.f);
+        st.rk.assign((size_t)kDnLogMax * KH * dk, 0.f); st.rd.assign((size_t)kDnLogMax * VH * dv, 0.f); st.ra.assign((size_t)kDnLogMax * VH, 0.f); st.lazy_n = 0;
         dn_nt_ = compute_dn_nt(c, dn_f16_);
     }
     if (c.shared_expert_inter > 0 && f_.has(b + "sh_gate")) {
@@ -484,13 +504,25 @@ void Transformer::hyb_commit(int n) {
         int dn_l[256], n_dn = 0;
         for (int l = 0; l < c.num_layers; l++) if (!layers_[l].full) dn_l[n_dn++] = l;
         const int grp = VH / KH;
+        static const int hlazy = lb::env_get("HCW_LAZY") ? std::atoi(lb::env_get("HCW_LAZY")) : 0;
+        const bool lazy = hlazy && dn_f16_ && n > 0 && pool_.size() > 1;
+        if (lazy) {   // keep a private copy of the first n logged rows: the next forward overwrites lk/ld/la with its own log
+            for (int i = 0; i < n_dn; i++) {
+                DnLayerState& st = dn_[dn_l[i]];
+                std::memcpy(st.rk.data(), st.lk.data(), (size_t)n * KH * dk * 4);
+                std::memcpy(st.rd.data(), st.ld.data(), (size_t)n * VH * dv * 4);
+                std::memcpy(st.ra.data(), st.la.data(), (size_t)n * VH * 4);
+                st.lazy_n = n;
+            }
+        }
         pool_.run(n_dn * VH, [&](int ti) {
             const int l = dn_l[ti / VH], h = ti % VH;
             DnLayerState& st = dn_[l];
             const int a = st.cur, bnew = st.cur ^ 1;
             const size_t off = (size_t)h * dk * dv;
             const int kh = h / grp;
-            if (dn_f16_) {
+            if (lazy) {}   // state replay deferred (conv state below is replayed now: it is tiny and its log is overwritten by the next forward)
+            else if (dn_f16_) {
                 dn_head_replay_chain16(dk, dv, n, st.S16[a].data() + off, st.S16[bnew].data() + off,
                                        &st.lk[(size_t)kh * dk], (size_t)KH * dk,
                                        &st.ld[(size_t)h * dv], (size_t)VH * dv,
@@ -534,6 +566,169 @@ void Transformer::hyb_commit(int n) {
     dn_pending_ = false;
 }
 
+void Transformer::hyb_commit_path(const int* path, int n_keep) {
+    DgScope dg_roll(DG_ROLLBACK);
+    if (!dn_pending_ || n_keep <= 0 || n_keep > dn_pend_T_) fail("hyb_commit_path: invalid n_keep");
+    if (!dn_logged_) fail("hyb_commit_path: tree pass exceeded kDnLogMax");
+    const ModelConfig& c = cfg_;
+    const int KH = c.lin_k_heads, VH = c.lin_v_heads, dk = c.lin_k_dim, dv = c.lin_v_dim, Cc = 2 * KH * dk + VH * dv, Km1 = c.lin_conv - 1;
+    int dn_l[256], n_dn = 0;
+    for (int l = 0; l < c.num_layers; l++) if (!layers_[l].full) dn_l[n_dn++] = l;
+    const int grp = VH / KH;
+    static const int hlazy = lb::env_get("HCW_LAZY") ? std::atoi(lb::env_get("HCW_LAZY")) : 0;
+    const bool lazy = hlazy && dn_f16_ && pool_.size() > 1;
+    if (lazy) {
+        for (int i = 0; i < n_dn; i++) {
+            DnLayerState& st = dn_[dn_l[i]];
+            for (int k = 0; k < n_keep; k++) {
+                const int p = path[k];
+                std::memcpy(&st.rk[(size_t)k * KH * dk], &st.lk[(size_t)p * KH * dk], (size_t)KH * dk * 4);
+                std::memcpy(&st.rd[(size_t)k * VH * dv], &st.ld[(size_t)p * VH * dv], (size_t)VH * dv * 4);
+                std::memcpy(&st.ra[(size_t)k * VH], &st.la[(size_t)p * VH], (size_t)VH * 4);
+            }
+            st.lazy_n = n_keep;
+        }
+    }
+    pool_.run(n_dn * VH, [&](int ti) {
+        const int l = dn_l[ti / VH], h = ti % VH;
+        DnLayerState& st = dn_[l];
+        const int a = st.cur, bnew = st.cur ^ 1;
+        const size_t off = (size_t)h * dk * dv;
+        const int kh = h / grp;
+        if (!lazy) {
+            if (dn_f16_) {
+                const uint16_t* sinp = st.S16[a].data() + off;
+                uint16_t* sout = st.S16[bnew].data() + off;
+                for (int k = 0; k < n_keep; k++) {
+                    const int p = path[k];
+                    dn_head_replay_chain16(dk, dv, 1, k == 0 ? sinp : sout, sout,
+                                           &st.lk[(size_t)p * KH * dk + (size_t)kh * dk], (size_t)KH * dk,
+                                           &st.ld[(size_t)p * VH * dv + (size_t)h * dv], (size_t)VH * dv,
+                                           &st.la[(size_t)p * VH + h], (size_t)VH, dn_nt_);
+                }
+            } else {
+                const float* sinp = st.S[a].data() + off;
+                float* sout = st.S[bnew].data() + off;
+                for (int k = 0; k < n_keep; k++) {
+                    const int p = path[k];
+                    dn_head_replay_chain(dk, dv, 1, k == 0 ? sinp : sout, sout,
+                                         &st.lk[(size_t)p * KH * dk + (size_t)kh * dk], (size_t)KH * dk,
+                                         &st.ld[(size_t)p * VH * dv + (size_t)h * dv], (size_t)VH * dv,
+                                         &st.la[(size_t)p * VH + h], (size_t)VH, dn_nt_);
+                }
+            }
+        }
+        const int c0 = (h * Cc) / VH, c1 = ((h + 1) * Cc) / VH;
+        for (int j = 0; j < Km1; j++) {
+            const int idx = n_keep - (Km1 - j);
+            const float* sptr = idx >= 0 ? &st.lx[(size_t)path[idx] * Cc] : &st.conv[a][(size_t)(Km1 + idx) * Cc];
+            std::memcpy(&st.conv[bnew][(size_t)j * Cc + c0], sptr + c0, (size_t)(c1 - c0) * 4);
+        }
+    });
+    for (int l = 0; l < c.num_layers; l++) if (!layers_[l].full) dn_[l].cur ^= 1;
+    for (int l = 0; l < c.num_layers; l++) {
+        if (!layers_[l].ple.valid) continue;
+        PleLayerState& ps = ple_st_[l];
+        const auto& pl = layers_[l].ple;
+        const int CH = c.hc_count * c.hidden_size, ctx_len = std::max(1, pl.ngram_size - 1);
+        const int a = ps.cur, bnew = ps.cur ^ 1;
+        for (int j = 0; j < ctx_len; j++) {
+            const int idx = n_keep - (ctx_len - j);
+            ps.ctx_tok[bnew][j] = idx >= 0 ? ps.ltok[path[idx]] : ps.ctx_tok[a][ctx_len + idx];
+        }
+        for (int j = 0; j < pl.state_len; j++) {
+            const int idx = n_keep - (pl.state_len - j);
+            const float* sp = idx >= 0 ? &ps.lconv[(size_t)path[idx] * CH] : &ps.conv[a][(size_t)(pl.state_len + idx) * CH];
+            std::memcpy(&ps.conv[bnew][(size_t)j * CH], sp, (size_t)CH * 4);
+        }
+        ps.cur ^= 1;
+    }
+    // Compact KV cache along path[0..n_keep-1] (topological order => path[i] >= i, safe forward copy)
+    const int start = dn_pend_start_;
+    bool need_kv = false;
+    for (int i = 0; i < n_keep; i++) if (path[i] != i) { need_kv = true; break; }
+    if (need_kv) {
+        const size_t ms = (size_t)kv_.max_seq, hd = (size_t)kv_.head_dim, nb = (size_t)kv_.nb;
+        const bool i8 = kv_.mode == KvMode::Int8;
+        for (int l = 0; l < c.num_layers; l++) {
+            if (!layers_[l].full || layers_[l].kvl < 0) continue;
+            const int kvl = layers_[l].kvl;
+            for (int h = 0; h < kv_.kv_heads; h++) {
+                const size_t base = ((size_t)kvl * kv_.kv_heads + h) * ms;
+                for (int i = 0; i < n_keep; i++) {
+                    if (path[i] == i) continue;
+                    const size_t dst = base + (size_t)(start + i), src = base + (size_t)(start + path[i]);
+                    if (i8) {
+                        std::memcpy(&kv_.k8[dst * hd], &kv_.k8[src * hd], hd);
+                        std::memcpy(&kv_.v8[dst * hd], &kv_.v8[src * hd], hd);
+                        std::memcpy(&kv_.ks[dst * nb], &kv_.ks[src * nb], nb * 4);
+                        std::memcpy(&kv_.vs[dst * nb], &kv_.vs[src * nb], nb * 4);
+                    } else {
+                        std::memcpy(&kv_.kf[dst * hd], &kv_.kf[src * hd], hd * 4);
+                        std::memcpy(&kv_.vf[dst * hd], &kv_.vf[src * hd], hd * 4);
+                    }
+                }
+            }
+        }
+    }
+    kv_.len = start + n_keep;
+    if (c.has_qsa() && !qsa_kv_.empty()) {
+        const int R = std::max(1, c.indexer_compress_ratio), ihd = c.indexer_head_dim;
+        const int rd = c.rotary_dim > 0 ? c.rotary_dim : c.head_dim, half = rope_half_;
+        static const bool qsa_skip = !(lb::env_get("QSA_SKIP") && std::atoi(lb::env_get("QSA_SKIP")) == 0);
+        const bool qsa_dead = qsa_skip && kv_.max_seq < (c.indexer_budget / R + 1) * R;
+        if (!qsa_dead) {
+            const int b0 = start / R, b1 = (start + n_keep) / R - 1;
+            for (int l = 0; l < c.num_layers; l++) {
+                if (!layers_[l].full || layers_[l].kvl < 0 || !layers_[l].qsa.valid) continue;
+                QsaLayerCache& qc = qsa_kv_[layers_[l].kvl];
+                if (qc.raw_k.empty()) continue;
+                if (need_kv) {
+                    for (int i = 0; i < n_keep; i++) {
+                        if (path[i] == i) continue;
+                        std::memcpy(&qc.raw_k[(size_t)(start + i) * ihd],
+                                    &qc.raw_k[(size_t)(start + path[i]) * ihd], (size_t)ihd * 4);
+                    }
+                }
+                for (int b = b0; b <= b1; b++) {
+                    const int p0 = b * R;
+                    float mean_k[512];
+                    for (int j = 0; j < ihd; j++) mean_k[j] = 0.f;
+                    for (int r = 0; r < R; r++) {
+                        const float* rk = &qc.raw_k[(size_t)(p0 + r) * ihd];
+                        for (int j = 0; j < ihd; j++) mean_k[j] += rk[j];
+                    }
+                    const float invR = 1.f / (float)R;
+                    for (int j = 0; j < ihd; j++) mean_k[j] *= invR;
+                    float* dst = &qc.comp_k[(size_t)b * ihd];
+                    rmsnorm(mean_k, layers_[l].qsa.k_norm.data(), ihd, c.rms_norm_eps, dst);
+                    rope_inplace(dst, rd, &rope_cos_[(size_t)p0 * half], &rope_sin_[(size_t)p0 * half]);
+                }
+            }
+        }
+    }
+    dn_pos_ = start + n_keep;
+    dn_pending_ = false;
+}
+
+void Transformer::hyb_lazy_flush(int l) {
+    DnLayerState& st = dn_[l];
+    if (st.lazy_n <= 0) return;
+    const ModelConfig& c = cfg_;
+    const int KH = c.lin_k_heads, VH = c.lin_v_heads, dk = c.lin_k_dim, dv = c.lin_v_dim, grp = VH / KH;
+    const int n = st.lazy_n;
+    pool_.run(VH, [&](int h) {
+        const size_t off = (size_t)h * dk * dv;
+        const int kh = h / grp;
+        dn_head_replay_chain16(dk, dv, n, st.S16[st.cur ^ 1].data() + off, st.S16[st.cur].data() + off,
+                               &st.rk[(size_t)kh * dk], (size_t)KH * dk, &st.rd[(size_t)h * dv], (size_t)VH * dv, &st.ra[h], (size_t)VH, dn_nt_);
+    });
+    st.lazy_n = 0;
+}
+void Transformer::hyb_lazy_flush_all() {
+    for (int l = 0; l < cfg_.num_layers; l++) if (!layers_[l].full && dn_[l].lazy_n > 0) hyb_lazy_flush(l);
+}
+
 void Transformer::hyb_begin(int start, int T, const ForwardOpts& o) {
     if (o.draft) fail("draft (layer-skip) passes are not supported on hybrid DeltaNet models");
     const ModelConfig& c = cfg_;
@@ -541,6 +736,7 @@ void Transformer::hyb_begin(int start, int T, const ForwardOpts& o) {
         for (int l = 0; l < c.num_layers; l++) {
             if (!layers_[l].full) {
                 DnLayerState& st = dn_[l];
+                st.lazy_n = 0;
                 if (dn_f16_) std::fill(st.S16[st.cur].begin(), st.S16[st.cur].end(), (uint16_t)0);
                 else std::fill(st.S[st.cur].begin(), st.S[st.cur].end(), 0.f);
                 std::fill(st.conv[st.cur].begin(), st.conv[st.cur].end(), 0.f);
@@ -577,18 +773,147 @@ void Transformer::hyb_mixer(int l, int T, int start, bool use_res) {
     }
 }
 
+// ---- hc_pre fusion (F1 norm+prep, F2 silu in the combine, F3 mix in the up region + inject dots in the down region). Hooks run inside nibble_forward_multi. ----
+struct HcFuse {
+    const float* hyper; const float* norm_w; float* norm_out; const uint16_t* inject; float* inj_out;
+    const float* u; float* mixed;
+    int T, C, H, CH; float eps, invC;
+    float* hyper_w = nullptr; const float* pend_sub = nullptr; const float* pend_inj = nullptr;   // F5: pending inject applied to token t's rows before the norm
+};
+static void hcf_pre(void* c, int t) {   // F1: the four RMSNorm rows of token t (interleaved sum-of-squares chains), written where the old grouped_rmsnorm wrote them
+    const HcFuse* f = (const HcFuse*)c;
+#if defined(__x86_64__) || defined(_M_X64)
+    if (f->pend_sub)
+        for (int s = 0; s < f->C; s++) hc_fmadd_avx2(f->hyper_w + (size_t)t * f->CH + (size_t)s * f->H, f->pend_sub + (size_t)t * f->H, f->pend_inj[(size_t)t * f->C + s], f->H);
+#endif
+    rmsnorm_rows(f->hyper + (size_t)t * f->CH, f->norm_w, f->C, f->C, f->H, f->eps, f->norm_out + (size_t)t * f->CH);
+}
+static void hcf_silu(void* c, float* y, size_t n) {   // F2: SiLU-scale of the combined down outputs (same vector kernel as before)
+#if defined(__x86_64__) || defined(_M_X64)
+    hc_silu_scale_avx2(y, n, ((const HcFuse*)c)->invC);
+#endif
+}
+static void hcf_inj(void* c, int s) {   // F3a: inject gate s for all T tokens (weights read once; dot_f16_multi is bit-identical to dot_f16 per token)
+    const HcFuse* f = (const HcFuse*)c;
+    for (int t0 = 0; t0 < f->T; t0 += 4) {
+        const int k = std::min(4, f->T - t0);
+        float r[4];
+        dot_f16_multi(f->norm_out + (size_t)t0 * f->CH, (size_t)f->CH, f->inject + (size_t)s * f->CH, f->CH, k, r);
+        for (int i = 0; i < k; i++) f->inj_out[(size_t)(t0 + i) * f->C + s] = 2.f * sigmoidf(r[i] * f->invC);
+    }
+}
+static void hcf_mix(void* c, int j0, int j1) {   // F3b: mix of output columns [j0, j1) for all tokens
+    const HcFuse* f = (const HcFuse*)c;
+#if defined(__x86_64__) || defined(_M_X64)
+    for (int t = 0; t < f->T; t++)
+        hc_mix4_chunk_avx2(f->norm_out + (size_t)t * f->CH, f->u + (size_t)t * f->CH, f->H, j0, j1, f->invC, f->mixed + (size_t)t * f->H);
+#endif
+}
+static bool g_hcw_nofuse = false, g_hcw_in_verify = false;
+void Transformer::hyb_hc_flush_pending() {
+    if (!hc_pend_.on) return;
+    hc_pend_.on = false;
+    hyb_hc_inject(hc_pend_.hyper, hc_pend_.sub, hc_pend_.inj, hc_pend_.T);
+}
+void Transformer::hyb_hc_inject_defer(float* hyper, const float* sub_out, const float* inj, int T, bool allow) {
+    static const int hf5 = lb::env_get("HCW_F5") ? std::atoi(lb::env_get("HCW_F5")) : 1;
+    static const int hf1 = lb::env_get("HCW_F1") ? std::atoi(lb::env_get("HCW_F1")) : 1;
+    hyb_hc_flush_pending();
+    if (!(allow && hf5 && hf1 && !g_hcw_nofuse && cfg_.hc_count == 4 && isa_ == Isa::Avx2 && cpu_has_f16c_fma() && pool_.size() > 1 && T <= 64 && T * 4 <= 256)) {
+        hyb_hc_inject(hyper, sub_out, inj, T);
+        return;
+    }
+    hc_pend_.on = true; hc_pend_.hyper = hyper; hc_pend_.sub = sub_out; hc_pend_.T = T;
+    std::memcpy(hc_pend_.inj, inj, (size_t)T * 4 * sizeof(float));   // the weights live in hc_inj_, which the next pre overwrites
+}
+static long g_hcw_vcalls = 0, g_hcw_vbad = 0;
+struct HcwVerifyDump { ~HcwVerifyDump() { if (g_hcw_vcalls) std::fprintf(stderr, "HCW_VERIFY hc_pre calls=%ld mismatching=%ld\n", g_hcw_vcalls, g_hcw_vbad); } } g_hcw_vdump;
+
 void Transformer::hyb_hc_pre(const LayerWeights::HcWeights& hc, const float* hyper, int T, bool use_res, float* mixed_out, float* inj_out) {
     const int C = cfg_.hc_count, H = cfg_.hidden_size, CH = C * H, R = cfg_.hc_lowrank;
     hc_norm_buf_.resize((size_t)T * CH);
     hc_d_buf_.resize((size_t)T * R);
     hc_u_buf_.resize((size_t)T * CH);
-    grouped_rmsnorm(hyper, hc.norm.data(), T, C, H, cfg_.rms_norm_eps, hc_norm_buf_.data(), &pool_);
-    MicroClock::time_point mt0{};
-    if (g_micro.on) mt0 = MicroClock::now();
-    linear(hc.down, hc_norm_buf_.data(), T, hc_d_buf_.data(), use_res);
-    if (g_micro.on) { g_micro.hc_down += micro_ms(mt0); mt0 = MicroClock::now(); }
+    static const int hf1 = lb::env_get("HCW_F1") ? std::atoi(lb::env_get("HCW_F1")) : 1;
+    static const int hf2 = lb::env_get("HCW_F2") ? std::atoi(lb::env_get("HCW_F2")) : 1;
+    static const int hf3 = lb::env_get("HCW_F3") ? std::atoi(lb::env_get("HCW_F3")) : 1;
+    static const bool hverify = lb::env_get("HCW_VERIFY") && std::atoi(lb::env_get("HCW_VERIFY")) != 0;
+    if (hc_pend_.on && !(hf1 && !g_hcw_nofuse && hyper == hc_pend_.hyper && T == hc_pend_.T)) hyb_hc_flush_pending();
+    const bool can_fuse = hf1 && !g_hcw_nofuse && C == 4 && isa_ == Isa::Avx2 && cpu_has_f16c_fma() && pool_.size() > 1 && T <= 64 && (H % 64) == 0 &&
+                          hc.down.is_nibble() && hc.up.is_nibble() && hc.down.nib.ntile > 0 && hc.up.nib.ntile > 0 && !lscratch_.tile_act && !get_nibble_act_tile();
+    if (hc_pend_.on && !can_fuse) hyb_hc_flush_pending();   // a deferred inject must never outlive a pre that cannot apply it
+    if (lb::env_get("HCW_DBG")) { static int shown = 0; if (shown++ < 3) std::fprintf(stderr, "HCW_DBG hf1=%d nofuse=%d C=%d isa=%d f16c=%d pool=%d T=%d H=%d down_nib=%d up_nib=%d dnt=%d upt=%d tile_act=%d nibtile=%d can=%d\n", hf1, (int)g_hcw_nofuse, C, (int)isa_, (int)cpu_has_f16c_fma(), pool_.size(), T, H, (int)hc.down.is_nibble(), (int)hc.up.is_nibble(), hc.down.nib.ntile, hc.up.nib.ntile, (int)lscratch_.tile_act, (int)get_nibble_act_tile(), (int)can_fuse); }
+    if (hverify && can_fuse && !g_hcw_in_verify) {   // run fused, keep its outputs, run the unfused reference, compare bitwise
+        g_hcw_in_verify = true;
+        const bool had_pend = hc_pend_.on;
+        std::vector<float> hyper0, pend_sub0, pend_inj0;
+        if (had_pend) {   // snapshot what a deferred inject will modify, so the reference can redo it separately
+            hyper0.assign(hc_pend_.hyper, hc_pend_.hyper + (size_t)T * CH);
+            pend_sub0.assign(hc_pend_.sub, hc_pend_.sub + (size_t)T * H);
+            pend_inj0.assign(hc_pend_.inj, hc_pend_.inj + (size_t)T * C);
+        }
+        hyb_hc_pre(hc, hyper, T, use_res, mixed_out, inj_out);
+        const bool hi = inj_out && hc.inject;
+        std::vector<float> m1(mixed_out, mixed_out + (size_t)T * H), i1, d1(hc_d_buf_), u1(hc_u_buf_), n1(hc_norm_buf_), hy1;
+        if (hi) i1.assign(inj_out, inj_out + (size_t)T * C);
+        if (had_pend) {
+            hy1.assign(hyper, hyper + (size_t)T * CH);
+            std::memcpy(const_cast<float*>(hyper), hyper0.data(), (size_t)T * CH * 4);
+            hyb_hc_inject(const_cast<float*>(hyper), pend_sub0.data(), pend_inj0.data(), T);   // reference: separate inject
+        }
+        g_hcw_nofuse = true;
+        hyb_hc_pre(hc, hyper, T, use_res, mixed_out, inj_out);
+        g_hcw_nofuse = false; g_hcw_in_verify = false;
+        g_hcw_vcalls++;
+        bool bad = (had_pend && std::memcmp(hy1.data(), hyper, hy1.size() * 4)) || std::memcmp(m1.data(), mixed_out, m1.size() * 4) || std::memcmp(d1.data(), hc_d_buf_.data(), d1.size() * 4) ||
+                   std::memcmp(u1.data(), hc_u_buf_.data(), u1.size() * 4) || std::memcmp(n1.data(), hc_norm_buf_.data(), n1.size() * 4) ||
+                   (hi && std::memcmp(i1.data(), inj_out, i1.size() * 4));
+        if (bad) { g_hcw_vbad++; if (g_hcw_vbad <= 5) std::fprintf(stderr, "HCW_VERIFY MISMATCH T=%d mix=%d d=%d u=%d norm=%d inj=%d\n", T, (int)!!std::memcmp(m1.data(), mixed_out, m1.size() * 4), (int)!!std::memcmp(d1.data(), hc_d_buf_.data(), d1.size() * 4), (int)!!std::memcmp(u1.data(), hc_u_buf_.data(), u1.size() * 4), (int)!!std::memcmp(n1.data(), hc_norm_buf_.data(), n1.size() * 4), hi ? (int)!!std::memcmp(i1.data(), inj_out, i1.size() * 4) : -1); }
+        return;
+    }
+    HCW_T0(hp0); HCW_CTX(2);
+    if (T <= 2 && hc.down.is_nibble() && hc.up.is_nibble() && hc.down.nib.ntile > 0 && hc.up.nib.ntile > 0) {   // idle pool threads warm the down-projection weights while this thread does the serial norm/quantisation
+        const size_t dbytes = (size_t)(pad_rows(hc.down.m) / kRowBlock) * (size_t)hc.down.nib.ntile * (size_t)4096;
+        pool_.prefetch_async(hc.down.nib.w, dbytes, hc.up.nib.w, (size_t)(pad_rows(hc.up.m) / kRowBlock) * (size_t)hc.up.nib.ntile * (size_t)4096);
+    }
     const float invC = 1.f / (float)C;
     const size_t tr = (size_t)T * R;
+    const bool has_inj = (inj_out && hc.inject);
+    bool inj_done = false, mix_done = false;
+    MicroClock::time_point mt0{};
+    if (can_fuse) {
+        HcFuse hf{hyper, hc.norm.data(), hc_norm_buf_.data(), hc.inject, inj_out, hc_u_buf_.data(), mixed_out, T, C, H, CH, cfg_.rms_norm_eps, invC};
+        if (hc_pend_.on) { hf.hyper_w = hc_pend_.hyper; hf.pend_sub = hc_pend_.sub; hf.pend_inj = hc_pend_.inj; }
+        LinearScratch& ls = lscratch_;
+        if (g_micro.on) mt0 = MicroClock::now();
+        ls.pre_fn = hcf_pre; ls.pre_ctx = &hf; ls.pre_done = false;
+        if (hf2) { ls.post_fn = hcf_silu; ls.post_ctx = &hf; ls.post_done = false; }
+        if (hf3 && has_inj) { ls.extra_n = C; ls.extra_fn = hcf_inj; ls.extra_ctx = &hf; ls.extra_done = false; }
+        linear(hc.down, hc_norm_buf_.data(), T, hc_d_buf_.data(), use_res);
+        const bool post_done = ls.post_done;
+        inj_done = ls.extra_done;
+        const bool pre_done = ls.pre_done;
+        ls.pre_fn = nullptr; ls.post_fn = nullptr; ls.extra_fn = nullptr; ls.extra_n = 0; ls.pre_done = ls.post_done = ls.extra_done = false;
+        if (!pre_done) fail("hc_pre: fused norm hook was not run");
+        hc_pend_.on = false;   // the pending inject (if any) was applied by the row hook
+        HCW_T0(hs0);
+        if (g_micro.on) { g_micro.hc_down += micro_ms(mt0); mt0 = MicroClock::now(); }
+#if defined(__x86_64__) || defined(_M_X64)
+        if (!post_done) hc_silu_scale_avx2(hc_d_buf_.data(), tr, invC);
+#endif
+        HCW_ADD(T, 1, hs0);
+        if (g_micro.on) { g_micro.hc_silu += micro_ms(mt0); mt0 = MicroClock::now(); }
+        if (hf3) { ls.mix_fn = hcf_mix; ls.mix_ctx = &hf; ls.mix_H = H; ls.mix_done = false; }
+        linear(hc.up, hc_d_buf_.data(), T, hc_u_buf_.data(), use_res);
+        mix_done = ls.mix_done;
+        ls.mix_fn = nullptr; ls.mix_H = 0; ls.mix_done = false;
+        if (g_micro.on) { g_micro.hc_up += micro_ms(mt0); mt0 = MicroClock::now(); }
+    } else {
+    grouped_rmsnorm(hyper, hc.norm.data(), T, C, H, cfg_.rms_norm_eps, hc_norm_buf_.data(), &pool_);
+    if (g_micro.on) mt0 = MicroClock::now();
+    linear(hc.down, hc_norm_buf_.data(), T, hc_d_buf_.data(), use_res);
+    HCW_T0(hs0);
+    if (g_micro.on) { g_micro.hc_down += micro_ms(mt0); mt0 = MicroClock::now(); }
 #if defined(__x86_64__) || defined(_M_X64)
     if (isa_ == Isa::Avx512) hc_silu_scale_avx512(hc_d_buf_.data(), tr, invC);
     else if (cpu_has_f16c_fma()) hc_silu_scale_avx2(hc_d_buf_.data(), tr, invC);
@@ -600,19 +925,37 @@ void Transformer::hyb_hc_pre(const LayerWeights::HcWeights& hc, const float* hyp
             hc_d_buf_[i] = v * sigmoidf(v);
         }
     }
+    HCW_ADD(T, 1, hs0);
     if (g_micro.on) { g_micro.hc_silu += micro_ms(mt0); mt0 = MicroClock::now(); }
     linear(hc.up, hc_d_buf_.data(), T, hc_u_buf_.data(), use_res);
     if (g_micro.on) { g_micro.hc_up += micro_ms(mt0); mt0 = MicroClock::now(); }
-    const bool has_inj = (inj_out && hc.inject);
+    }
     if (C == 4) {
+        if (mix_done && (inj_done || !has_inj)) { HCW_ADD(T, 6, hp0); HCW_CTX(0); return; }
         // Coarse-grained parallel mix: one task per ~T/poolsize tokens.  The old
         // 4-chunks-per-token split created up to T*4 pool tasks whose dispatch
         // overhead dominated the sigmoid work for small T.
-        const int nt_mix = (pool_.size() > 1 && T > 1)
-                               ? std::min((int)pool_.size(), T) : 1;
-        const int n_inj = has_inj ? T * C : 0;
-        const int ntasks = nt_mix + n_inj;
+        static const int hcw_mix = lb::env_get("HCW_MIX") ? std::atoi(lb::env_get("HCW_MIX")) : 4;
+        const int nt_mix = mix_done ? 0 : ((pool_.size() > 1 && T > 1)
+                               ? std::min((int)pool_.size(), T) : 1);
+        const int n_inj = (has_inj && !inj_done) ? T * C : 0;
+        // HCW_MIX: split the (elementwise, so order-free) mix into j-chunks: mix tasks = T * cm, run after the (longer) inject dots
+        const int cm = (!mix_done && hcw_mix && pool_.size() > 1 && isa_ != Isa::Avx512 && cpu_has_f16c_fma() && (H % 8) == 0) ? std::max(1, hcw_mix / T) : 0;
+        const int ntasks = cm ? n_inj + T * cm : nt_mix + n_inj;
+        if (ntasks <= 0) { HCW_ADD(T, 6, hp0); HCW_CTX(0); return; }
         auto mix_task = [&](int ti) {
+            if (cm) {
+                if (ti < n_inj) {
+                    const int t = ti / C, s = ti % C;
+                    const float* hn = &hc_norm_buf_[(size_t)t * CH];
+                    inj_out[(size_t)t * C + s] = 2.f * sigmoidf(dot_f16(hn, hc.inject + (size_t)s * CH, CH) * invC);
+                } else {
+                    const int k = ti - n_inj, t = k / cm, c = k % cm;
+                    const int j0 = (int)((long long)H * c / cm / 8) * 8, j1 = (c + 1 == cm) ? H : (int)((long long)H * (c + 1) / cm / 8) * 8;
+                    hc_mix4_chunk_avx2(&hc_norm_buf_[(size_t)t * CH], &hc_u_buf_[(size_t)t * CH], H, j0, j1, invC, mixed_out + (size_t)t * H);
+                }
+                return;
+            }
             if (ti < nt_mix) {
                 const int t0 = (int)((long long)T * ti / nt_mix);
                 const int t1 = (int)((long long)T * (ti + 1) / nt_mix);
@@ -636,8 +979,10 @@ void Transformer::hyb_hc_pre(const LayerWeights::HcWeights& hc, const float* hyp
                 inj_out[(size_t)t * C + s] = 2.f * sigmoidf(dot_f16(hn, hc.inject + (size_t)s * CH, CH) * invC);
             }
         };
+        HCW_T0(hm0);
         if (pool_.size() > 1 && ntasks >= 4) pool_.run(ntasks, mix_task);
         else for (int ti = 0; ti < ntasks; ti++) mix_task(ti);
+        HCW_ADD(T, 2, hm0); HCW_ADD(T, 6, hp0); HCW_CTX(0);
         if (g_micro.on) g_micro.hc_mix += micro_ms(mt0);
         return;
     }
@@ -673,8 +1018,10 @@ void Transformer::hyb_hc_inject(float* hyper, const float* sub_out, const float*
 #endif
         for (int j = 0; j < H; j++) dst[j] += w * sub[j];
     };
+    HCW_T0(hi0);
     if (pool_.size() > 1 && T * C >= 8) pool_.run(T * C, fn);
     else for (int i = 0; i < T * C; i++) fn(i);
+    HCW_ADD(T, 3, hi0);
 }
 
 void Transformer::hyb_ple(int l, const int* tokens, int T, bool use_res, float* hyper, PleLayerState* ple) {
@@ -689,28 +1036,45 @@ void Transformer::hyb_ple(int l, const int* tokens, int T, bool use_res, float* 
     const int a = ps.cur, bnew = ps.cur ^ 1;
 
     // 1. Token context history & EOS-aware N-gram hashing -> emb [T][ed]
-    std::vector<int> hist(ctx_len + T);
-    for (int i = 0; i < ctx_len; i++) hist[i] = ps.ctx_tok[a][i];
-    for (int t = 0; t < T; t++) hist[ctx_len + t] = tokens[t];
+    const bool is_tree = tree_active_ && !ple;
+    std::vector<int> hist;
+    if (!is_tree) {
+        hist.resize(ctx_len + T);
+        for (int i = 0; i < ctx_len; i++) hist[i] = ps.ctx_tok[a][i];
+        for (int t = 0; t < T; t++) hist[ctx_len + t] = tokens[t];
+        for (int i = 0; i < ctx_len; i++) ps.ctx_tok[bnew][i] = hist[T + i];
+    }
     const bool pl_logged = dn_logged_ && T <= kDnLogMax;   // replay logs hold at most kDnLogMax tokens
     if (pl_logged) ps.ltok.assign(tokens, tokens + T);
-    for (int i = 0; i < ctx_len; i++) ps.ctx_tok[bnew][i] = hist[T + i];
 
     ple_emb_buf_.resize((size_t)T * ed);
     const bool emb_i8 = pl.emb->dtype == DT_I8;
     const bool emb_sc_f32 = pl.emb_scale && pl.emb_scale->dtype == DT_F32;
     for (int t = 0; t < T; t++) {
-        const int idx = ctx_len + t;
         int sh_tok[8];
-        for (int sh = 0; sh < pl.ngram_size; sh++) {
-            const int src = idx - sh;
-            int tok = (src >= 0) ? hist[src] : eos_id;
-            if (src >= 0 && tok != eos_id) {
-                for (int j = src; j < idx; j++) {
-                    if (hist[j] == eos_id) { tok = eos_id; break; }
-                }
+        if (is_tree) {
+            int cur = t, pre_pos = ctx_len - 1;
+            for (int sh = 0; sh < pl.ngram_size; sh++) {
+                if (cur >= 0) { sh_tok[sh] = tokens[cur]; cur = tree_parent_[cur]; }
+                else sh_tok[sh] = (pre_pos >= 0) ? ps.ctx_tok[a][pre_pos--] : eos_id;
             }
-            sh_tok[sh] = tok;
+            bool seen_eos = false;
+            for (int sh = 1; sh < pl.ngram_size; sh++) {
+                if (seen_eos) sh_tok[sh] = eos_id;
+                else if (sh_tok[sh] == eos_id) seen_eos = true;
+            }
+        } else {
+            const int idx = ctx_len + t;
+            for (int sh = 0; sh < pl.ngram_size; sh++) {
+                const int src = idx - sh;
+                int tok = (src >= 0) ? hist[src] : eos_id;
+                if (src >= 0 && tok != eos_id) {
+                    for (int j = src; j < idx; j++) {
+                        if (hist[j] == eos_id) { tok = eos_id; break; }
+                    }
+                }
+                sh_tok[sh] = tok;
+            }
         }
         float* dst_e = &ple_emb_buf_[(size_t)t * ed];
         for (int ng = 2; ng <= pl.ngram_size; ng++) {
@@ -776,19 +1140,38 @@ void Transformer::hyb_ple(int l, const int* tokens, int T, bool use_res, float* 
     const int SL = pl.state_len, K = pl.conv_k, D = pl.dilation;
     const float* cold = ps.conv[a].data();
     float* cnew = ps.conv[bnew].data();
-    for (int j = 0; j < SL; j++) {
-        const int src = T + j;
-        const float* sp = src < SL ? &cold[(size_t)src * CH] : &ple_gvn_[(size_t)(src - SL) * CH];
-        std::memcpy(&cnew[(size_t)j * CH], sp, (size_t)CH * 4);
+    if (!is_tree) {
+        for (int j = 0; j < SL; j++) {
+            const int src = T + j;
+            const float* sp = src < SL ? &cold[(size_t)src * CH] : &ple_gvn_[(size_t)(src - SL) * CH];
+            std::memcpy(&cnew[(size_t)j * CH], sp, (size_t)CH * 4);
+        }
     }
     pool_.run((CH + 255) / 256, [&](int bi) {
         const int c0 = bi * 256, c1 = std::min(CH, c0 + 256);
         for (int t = 0; t < T; t++) {
+            int tap_node[8];
+            int tap_rem[8];
+            if (is_tree) {
+                for (int k = 0; k < K; k++) {
+                    int back = (K - 1 - k) * D;
+                    int cur = t;
+                    while (back > 0 && cur >= 0) { cur = tree_parent_[cur]; back--; }
+                    tap_node[k] = cur;
+                    tap_rem[k] = back + 1;   // valid when cur < 0: 1..SL
+                }
+            }
             for (int ch = c0; ch < c1; ch++) {
                 float acc = 0.f;
                 for (int k = 0; k < K; k++) {
-                    const int s_rel = t - (K - 1 - k) * D;
-                    const float xval = s_rel >= 0 ? ple_gvn_[(size_t)s_rel * CH + ch] : cold[(size_t)(SL + s_rel) * CH + ch];
+                    float xval;
+                    if (is_tree) {
+                        xval = tap_node[k] >= 0 ? ple_gvn_[(size_t)tap_node[k] * CH + ch]
+                                                : cold[(size_t)(SL - tap_rem[k]) * CH + ch];
+                    } else {
+                        const int s_rel = t - (K - 1 - k) * D;
+                        xval = s_rel >= 0 ? ple_gvn_[(size_t)s_rel * CH + ch] : cold[(size_t)(SL + s_rel) * CH + ch];
+                    }
                     acc += pl.conv_t[(size_t)k * CH + ch] * xval;
                 }
                 ple_conv_out_[(size_t)t * CH + ch] = acc * sigmoidf(acc);
@@ -816,6 +1199,7 @@ void Transformer::hyb_deltanet(int l, int T, bool use_res, DnLayerState* st_in, 
     hy_qkv_.resize((size_t)T * Cc); hy_z_.resize((size_t)T * vd); hy_ab_.resize((size_t)T * VH); hy_a_.resize((size_t)T * VH);
     hy_qn_.resize((size_t)T * kd); hy_y_.resize((size_t)T * vd);
     if (!logged) { hy_kn_.resize((size_t)T * kd); hy_delta_.resize((size_t)T * vd); }
+    HCW_T0(hd0); HCW_CTX(1);
     dg_switch(DG_DN_PROJ);
     {
         const LbLinear* ws[2] = {&w.dn_qkv, &w.dn_z};
@@ -834,15 +1218,87 @@ void Transformer::hyb_deltanet(int l, int T, bool use_res, DnLayerState* st_in, 
     const float* cold = st.conv[st.cur].data();
     float* cnew = st.conv[st.cur ^ 1].data();
     const float* cw = w.dn_conv_t.data();
+    const bool is_tree = tree_active_ && !st_in;
     bool use_fused = false;
 #if defined(__x86_64__) || defined(_M_X64)
-    use_fused = (isa_ == Isa::Avx2 || isa_ == Isa::Avx512) && Km1 == 3 && (dk % 8) == 0 && (dv % 8) == 0 && dk <= kConvBlock && dv <= kConvBlock;
+    use_fused = !is_tree && (isa_ == Isa::Avx2 || isa_ == Isa::Avx512) && Km1 == 3 && (dk % 8) == 0 && (dv % 8) == 0 && dk <= kConvBlock && dv <= kConvBlock;
 #endif
-    if (use_fused) {
+    if (is_tree) {
+        if (!logged) fail("hyb_deltanet tree: requires dn_logged_");
+        dg_switch(DG_DN_GATES);
+        const float qscale = 1.f / std::sqrt((float)dk);
+        int anc_tbl[16][8];
+        int n_pre_tbl[16];
+        for (int t = 0; t < T; t++) {
+            int ac = t, np = 0;
+            for (int s = 0; s <= Km1; s++) { anc_tbl[t][s] = ac; if (ac < 0) np++; else ac = tree_parent_[ac]; }
+            n_pre_tbl[t] = np;
+        }
+        auto tree_conv_slice = [&](int c0, int nc) {
+            for (int t = 0; t < T; t++) {
+                std::memcpy(&st.lx[(size_t)t * Cc + c0], &hy_qkv_[(size_t)t * Cc + c0], (size_t)nc * 4);
+            }
+            for (int t = 0; t < T; t++) {
+                const int* anc = anc_tbl[t];
+                const int n_pre = n_pre_tbl[t];
+                float* q = &hy_qkv_[(size_t)t * Cc + c0];
+                for (int ch = 0; ch < nc; ch++) {
+                    int pre = Km1 - n_pre;
+                    float seq[8];
+                    for (int k = 0; k <= Km1; k++) {
+                        const int nd = anc[Km1 - k];
+                        if (nd >= 0) seq[k] = st.lx[(size_t)nd * Cc + c0 + ch];
+                        else seq[k] = cold[(size_t)pre++ * Cc + c0 + ch];
+                    }
+                    float acc = 0.f;
+                    for (int k = 0; k <= Km1; k++) acc += cw[(size_t)k * Cc + c0 + ch] * seq[k];
+                    q[ch] = acc;
+                }
+                silu_mul(q, kOnes, nc, q);
+            }
+        };
+        pool_.run(VH + KH, [&](int ti) {
+            if (ti < VH) {
+                const int h = ti;
+                const uint16_t* wa = w.dn_a + (size_t)h * H;
+                const uint16_t* wb = w.dn_b + (size_t)h * H;
+                const float ah_log = w.dn_A[h], dt_b = w.dn_dt[h];
+                for (int t = 0; t < T; t += 4) {
+                    const int c = std::min(4, T - t);
+                    float a4[4], b4[4];
+                    dot_f16_multi(&hin[(size_t)t * H], (size_t)H, wa, H, c, a4);
+                    dot_f16_multi(&hin[(size_t)t * H], (size_t)H, wb, H, c, b4);
+                    for (int k = 0; k < c; k++) {
+                        const float av = std::exp(ah_log * softplusf(a4[k] + dt_b));
+                        hy_a_[(size_t)(t + k) * VH + h] = av;
+                        hy_ab_[(size_t)(t + k) * VH + h] = sigmoidf(b4[k]);
+                        st.la[(size_t)(t + k) * VH + h] = av;
+                    }
+                }
+                tree_conv_slice(2 * kd + h * dv, dv);
+            } else {
+                const int kh = ti - VH;
+                const int qc0 = kh * dk, kc0 = kd + kh * dk;
+                tree_conv_slice(qc0, dk);
+                tree_conv_slice(kc0, dk);
+                for (int t = 0; t < T; t++) {
+                    const float* q = &hy_qkv_[(size_t)t * Cc + qc0];
+                    const float* k = &hy_qkv_[(size_t)t * Cc + kc0];
+                    float sq = 0.f, sk = 0.f;
+                    for (int i = 0; i < dk; i++) { sq += q[i] * q[i]; sk += k[i] * k[i]; }
+                    const float iq = qscale / std::sqrt(sq + 1e-6f), ik = 1.f / std::sqrt(sk + 1e-6f);
+                    float* qo = &hy_qn_[(size_t)t * kd + (size_t)kh * dk];
+                    float* ko = kn + (size_t)t * kd + (size_t)kh * dk;
+                    for (int i = 0; i < dk; i++) { qo[i] = q[i] * iq; ko[i] = k[i] * ik; }
+                }
+            }
+        });
+    } else if (use_fused) {
 #if defined(__x86_64__) || defined(_M_X64)
         dg_switch(DG_DN_GATES);
         const float qscale = 1.f / std::sqrt((float)dk);
         float* lx = logged ? st.lx.data() : nullptr;
+        HCW_T0(hg0);
         pool_.run(VH + KH, [&](int ti) {
             if (ti < VH) {
                 const int h = ti;
@@ -850,16 +1306,21 @@ void Transformer::hyb_deltanet(int l, int T, bool use_res, DnLayerState* st_in, 
                 const uint16_t* wb = w.dn_b + (size_t)h * H;
                 const float ah_log = w.dn_A[h], dt_b = w.dn_dt[h];
                 int t = 0;
-                for (; t + 4 <= T; t += 4) {
+                static const int hf4 = lb::env_get("HCW_F4") ? std::atoi(lb::env_get("HCW_F4")) : 1;
+                for (;;) {
+                    // F4: remainder tokens (T % 4 = 1..3) also share one pass over the a / b weights (dot_f16_multi is bit-identical to dot_f16 per token)
+                    const int c = hf4 ? std::min(4, T - t) : (t + 4 <= T ? 4 : 0);
+                    if (c <= 0) break;
                     float a4[4], b4[4];
-                    dot_f16_x4(&hin[(size_t)t * H], (size_t)H, wa, H, a4);
-                    dot_f16_x4(&hin[(size_t)t * H], (size_t)H, wb, H, b4);
-                    for (int k = 0; k < 4; k++) {
+                    dot_f16_multi(&hin[(size_t)t * H], (size_t)H, wa, H, c, a4);
+                    dot_f16_multi(&hin[(size_t)t * H], (size_t)H, wb, H, c, b4);
+                    for (int k = 0; k < c; k++) {
                         const float av = std::exp(ah_log * softplusf(a4[k] + dt_b));
                         hy_a_[(size_t)(t + k) * VH + h] = av;
                         hy_ab_[(size_t)(t + k) * VH + h] = sigmoidf(b4[k]);
                         if (logged) st.la[(size_t)(t + k) * VH + h] = av;
                     }
+                    t += c;
                 }
                 for (; t < T; t++) {
                     const float* x = &hin[(size_t)t * H];
@@ -893,6 +1354,7 @@ void Transformer::hyb_deltanet(int l, int T, bool use_res, DnLayerState* st_in, 
                 }
             }
         });
+        HCW_ADD(T, 4, hg0);
 #endif
     } else {
         // gates: decay a = exp(g), g = -exp(A_log) * softplus(a_in + dt_bias); beta = sigmoid(b_in)
@@ -952,11 +1414,70 @@ void Transformer::hyb_deltanet(int l, int T, bool use_res, DnLayerState* st_in, 
     }
     // gated delta rule per value head (tokens sequential: fixed arithmetic order for any T), then the gated RMSNorm with z
     dg_switch(DG_DN_RULE);
+    HCW_T0(hr0);
     {
         const int grp = VH / KH;
+        const int lazy_n = st.lazy_n;   // pending lazy rollback of this layer (0 = none)
         const bool nt_state = dn_nt_;   // non-temporal stores of the new state (enabled only when total state > 75% L3)
         static const bool dn_cols = (!lb::env_get("DN_COLS") || std::atoi(lb::env_get("DN_COLS")) != 0);
-        if (dn_cols && !logged && T >= 16 && dn_cols_ok(dv) && dv <= 512 && VH <= 64 && VH * (dv / 32) <= 256) {
+        static const int hcw_dncols = lb::env_get("HCW_DNCOLS") ? std::atoi(lb::env_get("HCW_DNCOLS")) : 0;
+        if (is_tree) {
+            pool_.run(VH, [&](int h) {
+                static thread_local std::vector<uint16_t> tree_S16;
+                static thread_local std::vector<float> tree_S32, ob, nb;
+                const size_t sz = (size_t)dk * dv;
+                ob.resize((size_t)T * dv); nb.resize(dv);
+                const int kh = h / grp;
+                if (dn_f16_) {
+                    uint16_t* Sc = st.S16[st.cur].data() + (size_t)h * sz;
+                    if (lazy_n) {
+                        const uint16_t* Sb = st.S16[st.cur ^ 1].data() + (size_t)h * sz;
+                        dn_head_replay_chain16(dk, dv, lazy_n, Sb, Sc, &st.rk[(size_t)kh * dk], (size_t)KH * dk,
+                                               &st.rd[(size_t)h * dv], (size_t)VH * dv, &st.ra[h], (size_t)VH, dn_nt_);
+                    }
+                    tree_S16.resize((size_t)T * sz);
+                    for (int t = 0; t < T; t++) {
+                        const uint16_t* Sin = (t == 0) ? Sc : &tree_S16[(size_t)tree_parent_[t] * sz];
+                        uint16_t* Sout = &tree_S16[(size_t)t * sz];
+                        dn_head_chain_cols16(dk, dv, 0, dv, 1, Sin, Sout,
+                                             &hy_qn_[(size_t)t * kd + (size_t)kh * dk], (size_t)kd,
+                                             kn + (size_t)t * kd + (size_t)kh * dk, (size_t)kd,
+                                             &hy_qkv_[(size_t)t * Cc + 2 * kd + (size_t)h * dv], (size_t)Cc,
+                                             &hy_a_[(size_t)t * VH + h], (size_t)VH,
+                                             &hy_ab_[(size_t)t * VH + h], (size_t)VH,
+                                             dl + (size_t)t * vd + (size_t)h * dv, (size_t)vd,
+                                             &ob[(size_t)t * dv], (size_t)dv, false);
+                    }
+                } else {
+                    tree_S32.resize((size_t)T * sz);
+                    const float* Sc = st.S[st.cur].data() + (size_t)h * sz;
+                    for (int t = 0; t < T; t++) {
+                        const float* Sin = (t == 0) ? Sc : &tree_S32[(size_t)tree_parent_[t] * sz];
+                        float* Sout = &tree_S32[(size_t)t * sz];
+                        dn_head_chain_cols(dk, dv, 0, dv, 1, Sin, Sout,
+                                           &hy_qn_[(size_t)t * kd + (size_t)kh * dk], (size_t)kd,
+                                           kn + (size_t)t * kd + (size_t)kh * dk, (size_t)kd,
+                                           &hy_qkv_[(size_t)t * Cc + 2 * kd + (size_t)h * dv], (size_t)Cc,
+                                           &hy_a_[(size_t)t * VH + h], (size_t)VH,
+                                           &hy_ab_[(size_t)t * VH + h], (size_t)VH,
+                                           dl + (size_t)t * vd + (size_t)h * dv, (size_t)vd,
+                                           &ob[(size_t)t * dv], (size_t)dv, false);
+                    }
+                }
+                for (int t = 0; t < T; t++) {
+                    const float* obt = ob.data() + (size_t)t * dv;
+                    float ss = 0.f;
+                    for (int j = 0; j < dv; j++) ss += obt[j] * obt[j];
+                    const float inv = 1.f / std::sqrt(ss / (float)dv + c.rms_norm_eps);
+                    for (int j = 0; j < dv; j++) nb[j] = obt[j] * inv * w.dn_norm[j];
+                    const float* z = &hy_z_[(size_t)t * vd + (size_t)h * dv];
+                    float* y = &hy_y_[(size_t)t * vd + (size_t)h * dv];
+                    if (c.dn_gate_sigmoid) { for (int j = 0; j < dv; j++) y[j] = nb[j] * sigmoidf(z[j]); }
+                    else { silu_mul(z, nb.data(), dv, y); }
+                }
+            });
+        } else if (dn_cols && ((!logged && T >= 16) || (hcw_dncols > 0 && T >= hcw_dncols)) && dn_cols_ok(dv) && dv <= 512 && VH <= 64 && VH * (dv / 32) <= 256) {
+            if (lazy_n) { hyb_lazy_flush(l); }
             const int ncb = dv / 32;
             hy_o_.resize((size_t)T * vd);
             struct alignas(64) HeadDone { std::atomic<int> v; };
@@ -1012,6 +1533,12 @@ void Transformer::hyb_deltanet(int l, int T, bool use_res, DnLayerState* st_in, 
             if (dn_f16_) {
                 const uint16_t* Sc = st.S16[st.cur].data() + (size_t)h * sz;
                 uint16_t* Sn = st.S16[st.cur ^ 1].data() + (size_t)h * sz;
+                if (lazy_n) {   // lazy rollback: the true state of the previous pass = replay of its accepted prefix from the base copy in S16[cur ^ 1]; write it to S16[cur]
+                    // (the stale full-chain buffer; it must stay a separate buffer because it is the base of THIS pass's own rollback), then run this pass's chain from it into S16[cur ^ 1].
+                    // The replayed head state (32 KiB) stays cache-hot between the replay and the chain of the same head.
+                    const uint16_t* Sb = st.S16[st.cur ^ 1].data() + (size_t)h * sz;
+                    dn_head_replay_chain16(dk, dv, lazy_n, Sb, const_cast<uint16_t*>(Sc), &st.rk[(size_t)kh * dk], (size_t)KH * dk, &st.rd[(size_t)h * dv], (size_t)VH * dv, &st.ra[h], (size_t)VH, dn_nt_);
+                }
                 dn_head_chain_cols16(dk, dv, 0, dv, T, Sc, Sn,
                                      &hy_qn_[(size_t)kh * dk], (size_t)kd,
                                      kn + (size_t)kh * dk, (size_t)kd,
@@ -1045,8 +1572,12 @@ void Transformer::hyb_deltanet(int l, int T, bool use_res, DnLayerState* st_in, 
             }
         });
     }
+    st.lazy_n = 0;
+    HCW_ADD(T, 5, hr0);
     dg_switch(DG_DN_OUT);
+    act_dump(1, l, hy_y_.data(), T, vd);   // dn_out input (DeltaNet output)
     linear(w.dn_out, hy_y_.data(), T, oo, use_res);
+    HCW_ADD(T, 7, hd0); HCW_CTX(0);
 }
 
 // Batched decode of a DeltaNet layer: T rows, one token per row, each row advances its own per-stream
@@ -1612,7 +2143,14 @@ void Transformer::forward_batch_hybrid(const BatchItem* items, int T, HybridSeqS
         pool_.set_wide(bw > 0 && T >= bw);
     }
     lscratch_.fast_prefill = false;
-    lscratch_.tile_act = false;
+    // Diagnostic / candidate: per-tile activation quantisation (128-column tiles, no second plane) as used by
+    // the prefill kernels.  The weight-stationary kernels need those per-tile scales, so this switches the dense
+    // linears of the batched decode to the same kernel family as the (byte-identical) packed prefill.
+    static const bool bg_tile = [] {
+        const char* e = lb::env_get("BG_TILE");
+        return e && std::atoi(e) != 0;
+    }();
+    lscratch_.tile_act = bg_tile;
     if (use_hc) { hyper_x_.resize((size_t)T * CH); hc_inj_.resize((size_t)T * C); }
     else x_.resize((size_t)T * H);
     h_.resize((size_t)T * H);
@@ -1736,8 +2274,16 @@ void Transformer::forward_batch_hybrid(const BatchItem* items, int T, HybridSeqS
         lm_head_screen_ok_ = true;
     }
     if (bg_phase) {
-        std::fprintf(stderr, "[bgphase] T=%d ple %.1f hc %.1f dn %.1f attn %.1f moe %.1f head %.1f (ms)\n",
-                     T, bg_t[0]*1e3, bg_t[1]*1e3, bg_t[2]*1e3, bg_t[3]*1e3, bg_t[4]*1e3, bg_t[5]*1e3);
+        std::fprintf(stderr, "[bgphase] T=%d ple %.1f hc %.1f dn %.1f attn %.1f moe %.1f head %.1f uniq %ld (ms)\n",
+                     T, bg_t[0]*1e3, bg_t[1]*1e3, bg_t[2]*1e3, bg_t[3]*1e3, bg_t[4]*1e3, bg_t[5]*1e3, moe_uniq_last_);
+        if (g_micro.on) {   // per-pass hc split (only with VELTRA_MICRO=1)
+            static double hp[6] = {0,0,0,0,0,0};
+            const double cur[6] = {g_micro.groupnorm, g_micro.hc_down, g_micro.hc_silu, g_micro.hc_up, g_micro.hc_mix, g_micro.hc_inj};
+            std::fprintf(stderr, "[bgphase]   hc: norm %.1f down %.1f silu %.1f up %.1f mix %.1f inj %.1f (ms)\n",
+                         (cur[0]-hp[0])*1e3, (cur[1]-hp[1])*1e3, (cur[2]-hp[2])*1e3,
+                         (cur[3]-hp[3])*1e3, (cur[4]-hp[4])*1e3, (cur[5]-hp[5])*1e3);
+            for (int i = 0; i < 6; i++) hp[i] = cur[i];
+        }
         for (double& v : bg_t) v = 0;
     }
 }
@@ -1747,8 +2293,11 @@ void Transformer::forward_batch_hybrid(const BatchItem* items, int T, HybridSeqS
 // stream separately through forward_seq().
 bool Transformer::hybrid_batch_selftest(std::string* why) {
     const ModelConfig& c = cfg_;
-    const int N = lb::env_get("VELTRA_HBS_N") ? std::atoi(lb::env_get("VELTRA_HBS_N")) : 8;
-    const int STEPS = lb::env_get("VELTRA_HBS_STEPS") ? std::atoi(lb::env_get("VELTRA_HBS_STEPS")) : 12;
+    const int N = lb::env_get("HBS_N") ? std::atoi(lb::env_get("HBS_N")) : 8;
+    const int STEPS = lb::env_get("HBS_STEPS") ? std::atoi(lb::env_get("HBS_STEPS")) : 12;
+    // Track-B quality report: instead of stopping at the first token mismatch, keep the two paths on the
+    // reference token sequence and report how far the batched logits are from the single-stream (live) path.
+    static const bool stats = lb::env_get("HBS_STATS") != nullptr;
     const int V = c.vocab_size, L = 16;
     std::vector<int> prompts((size_t)N * L);
     for (int n = 0; n < N; n++)
@@ -1756,6 +2305,10 @@ bool Transformer::hybrid_batch_selftest(std::string* why) {
     std::vector<float> lg((size_t)V), lgb((size_t)N * V);
     auto amax = [&](const float* p) { int b = 0; for (int i = 1; i < V; i++) if (p[i] > p[b]) b = i; return b; };
     const int max_seq = std::max(64, L + STEPS + 8);
+    long nmis = 0, ncmp = 0;
+    double maxdiff = 0.0, sumkl = 0.0, sumtop1ref = 0.0;
+    std::vector<double> pref((size_t)V), pbat((size_t)V);
+    std::vector<float> refv((size_t)N * V);
     std::vector<HybridSeqState> ref(N), bat(N);
     std::vector<int> cur(N);
     for (int n = 0; n < N; n++) {
@@ -1771,6 +2324,7 @@ bool Transformer::hybrid_batch_selftest(std::string* why) {
             ForwardOpts dfo; dfo.logits_from = 0;
             forward_seq(ref[n], &cur[n], 1, L + step, dfo, lg.data());
             nref[n] = amax(lg.data());
+            if (stats) std::memcpy(&refv[(size_t)n * V], lg.data(), (size_t)V * sizeof(float));
         }
         std::vector<BatchItem> items(N);
         std::vector<HybridSeqState*> ptrs(N);
@@ -1779,15 +2333,38 @@ bool Transformer::hybrid_batch_selftest(std::string* why) {
         forward_batch_hybrid(items.data(), N, ptrs.data(), bo, lgb.data());
         for (int n = 0; n < N; n++) {
             const int nb = amax(&lgb[(size_t)n * V]);
+            if (stats) {   // logit-space deviation from the live single-stream path (same token context)
+                const float* pr = &refv[(size_t)n * V];
+                const float* pb = &lgb[(size_t)n * V];
+                float mr = pr[0], mb = pb[0];
+                for (int i = 1; i < V; i++) { mr = std::max(mr, pr[i]); mb = std::max(mb, pb[i]); }
+                double zr = 0.0, zb = 0.0;
+                for (int i = 0; i < V; i++) { pref[i] = std::exp((double)(pr[i] - mr)); zr += pref[i]; pbat[i] = std::exp((double)(pb[i] - mb)); zb += pbat[i]; }
+                double kl = 0.0;
+                for (int i = 0; i < V; i++) {
+                    const double q = pref[i] / zr, p = pbat[i] / zb;
+                    if (q > 1e-12) kl += q * std::log(q / std::max(p, 1e-300));
+                    const double d = std::fabs((double)pr[i] - (double)pb[i]);
+                    if (d > maxdiff) maxdiff = d;
+                }
+                sumkl += kl; sumtop1ref += pref[nref[n]] / zr; ncmp++;
+            }
             if (nb != nref[n]) {
-                if (why) *why = "step " + std::to_string(step) + " stream " + std::to_string(n) + ": batched " + std::to_string(nb) + " vs ref " + std::to_string(nref[n]);
-                return false;
+                nmis++;
+                if (!stats) {
+                    if (why) *why = "step " + std::to_string(step) + " stream " + std::to_string(n) + ": batched " + std::to_string(nb) + " vs ref " + std::to_string(nref[n]);
+                    return false;
+                }
             }
             cur[n] = nref[n];
         }
     }
+    if (stats) {
+        std::printf("{\"hbs_stats\":{\"cmp\":%ld,\"mismatch\":%ld,\"max_logit_diff\":%.6g,\"mean_kl\":%.6g,\"mean_ref_top1_p\":%.6g}}\n",
+                    ncmp, nmis, maxdiff, ncmp ? sumkl / (double)ncmp : 0.0, ncmp ? sumtop1ref / (double)ncmp : 0.0);
+    }
     if (why) *why = "ok";
-    return true;
+    return nmis == 0;
 }
 
 namespace {
@@ -2009,13 +2586,12 @@ void Transformer::hyb_attention(int l, int T, int start, bool use_res, const flo
         linear_forward_multi(ws, 3, isa_, hin, T, ys, use_res, lscratch_, &pool_);
     }
     PfScope pfp(PF_AT_PREP); dg_switch(DG_AT_PREP);
-    auto prep_fn = [&](int t) {   // per token: split [q | gate], qk-norm, partial RoPE, KV write
-        const int pos = poss ? poss[t] : start + t;
-        KvCache& kvc = kvs ? *kvs[t] : kv_;
+    auto prep_q = [&](int t, int h) {   // one query head: split [q | gate], qk-norm, partial RoPE (heads are independent -> any task split is bit-identical)
+        const int pos = (tree_active_ && !kvs) ? (start + tree_depth_[t]) : (poss ? poss[t] : start + t);
         const float* cs = &rope_cos_[(size_t)pos * half];
         const float* sn = &rope_sin_[(size_t)pos * half];
         float tmp[512];
-        for (int h = 0; h < NH; h++) {
+        {
             float* qh = &q_[((size_t)t * NH + h) * hd];
             if (gate) {
                 const float* src = &hy_qg_[((size_t)t * NH + h) * 2 * hd];
@@ -2034,7 +2610,15 @@ void Transformer::hyb_attention(int l, int T, int start, bool use_res, const flo
                 if (g_micro.on) g_micro.rope += micro_ms(rt);
             }
         }
-        for (int h = 0; h < KVH; h++) {
+    };
+    auto prep_kv = [&](int t, int h) {   // one KV head: qk-norm, RoPE, KV-cache write
+        const int pos_rope = (tree_active_ && !kvs) ? (start + tree_depth_[t]) : (poss ? poss[t] : start + t);
+        const int pos = poss ? poss[t] : start + t;
+        KvCache& kvc = kvs ? *kvs[t] : kv_;
+        const float* cs = &rope_cos_[(size_t)pos_rope * half];
+        const float* sn = &rope_sin_[(size_t)pos_rope * half];
+        float tmp[512];
+        {
             float* kh = &k_[((size_t)t * KVH + h) * hd];
             float* vh = &v_[((size_t)t * KVH + h) * hd];
             if (c.qk_norm) {
@@ -2063,8 +2647,16 @@ void Transformer::hyb_attention(int l, int T, int start, bool use_res, const flo
             if (g_micro.on) g_micro.kvwrite += micro_ms(kt);
         }
     };
-    if (T == 1) prep_fn(0); else pool_.run(T, prep_fn);
-    if (w.qsa.valid && !kvs) {
+    auto prep_fn = [&](int t) { for (int h = 0; h < NH; h++) prep_q(t, h); for (int h = 0; h < KVH; h++) prep_kv(t, h); };
+    static const int hf6 = lb::env_get("HCW_F6") ? std::atoi(lb::env_get("HCW_F6")) : 1;
+    if (hf6 && pool_.size() > 1 && T <= 8) {   // F6: one task per (token, head) instead of one serial pass per token
+        const int per = NH + KVH;
+        pool_.run(T * per, [&](int i) { const int t = i / per, h = i % per; if (h < NH) prep_q(t, h); else prep_kv(t, h - NH); });
+    } else if (T == 1) prep_fn(0); else pool_.run(T, prep_fn);
+    // fase1 A4: with a context that can never reach the indexer threshold, attention_qsa is unreachable and idx.qk is dead work
+    static const bool qsa_skip = !(lb::env_get("QSA_SKIP") && std::atoi(lb::env_get("QSA_SKIP")) == 0);   // default on: exact by construction
+    const bool qsa_dead = qsa_skip && kv_.max_seq < (c.indexer_budget / std::max(1, c.indexer_compress_ratio) + 1) * std::max(1, c.indexer_compress_ratio);
+    if (w.qsa.valid && !kvs && !qsa_dead) {
         const int inh = c.indexer_n_heads, ikvh = c.indexer_kv_heads, ihd = c.indexer_head_dim, R = c.indexer_compress_ratio;
         const int qkd = (inh + ikvh) * ihd;
         qsa_qk_.resize((size_t)T * qkd);
@@ -2072,9 +2664,10 @@ void Transformer::hyb_attention(int l, int T, int start, bool use_res, const flo
         linear(w.qsa.qk, hin, T, qsa_qk_.data(), use_res);
         QsaLayerCache& qc = qsa_kv_[w.kvl];
         auto qsa_prep = [&](int t) {
+            const int pos_rope = (tree_active_ && !kvs) ? (start + tree_depth_[t]) : (start + t);
             const int pos = start + t;
-            const float* cs = &rope_cos_[(size_t)pos * half];
-            const float* sn = &rope_sin_[(size_t)pos * half];
+            const float* cs = &rope_cos_[(size_t)pos_rope * half];
+            const float* sn = &rope_sin_[(size_t)pos_rope * half];
             const float* src = &qsa_qk_[(size_t)t * qkd];
             for (int h = 0; h < inh; h++) {
                 float* dst = &qsa_iq_[((size_t)t * inh + h) * ihd];
@@ -2090,7 +2683,7 @@ void Transformer::hyb_attention(int l, int T, int start, bool use_res, const flo
         if (T == 1) qsa_prep(0); else pool_.run(T, qsa_prep);
         // Compute compressed block keys for all R-token blocks completed inside [start, start + T - 1] (zero race across threads)
         const int b0 = start / R, b1 = (start + T) / R - 1;
-        if (b1 >= b0) {
+        if (!tree_active_ && b1 >= b0) {
             auto comp_fn = [&](int bi) {
                 MicroClock::time_point ct{}; if (g_micro.on) ct = MicroClock::now();
                 const int b = b0 + bi;
@@ -2127,6 +2720,8 @@ void Transformer::hyb_attention(int l, int T, int start, bool use_res, const flo
             }
         } else if (w.qsa.valid && (start + T) >= (group_budget + 1) * R) {
             attention_qsa(w.kvl, q_.data(), qsa_iq_.data(), T, start, att_.data());
+        } else if (tree_active_) {
+            attention_tree(w.kvl, q_.data(), T, start, att_.data());
         } else {
             attention(w.kvl, q_.data(), T, start, att_.data());
         }
@@ -2158,6 +2753,7 @@ void Transformer::hyb_shared_expert(const LayerWeights& w, int T, bool use_res) 
         linear_forward_multi(ws, 2, isa_, h_.data(), T, ys, use_res, lscratch_, &pool_);
     }
     { PfScope pf(PF_SH_SILU); silu_mul(hy_sg_.data(), hy_su_.data(), T * I, hy_st_.data()); }
+    act_dump(2, -1, hy_st_.data(), T, I);   // shared-expert down_proj input (SiLU(gate)*up)
     { PfScope pf(PF_SH_DOWN); linear(w.sh_down, hy_st_.data(), T, hy_sy_.data(), use_res); }
     PfScope pfc(PF_SH_COMB);
     auto sh_comb_fn = [&](int t) {
@@ -2178,6 +2774,19 @@ void Transformer::attention_qsa(int layer, const float* q, const float* iq, int 
     const int group_budget = c.indexer_budget / R;
     const float inv_sqrt_ihd = 1.f / std::sqrt((float)ihd);
     const QsaLayerCache& qc = qsa_kv_[layer];
+    const float* qsa_kn = nullptr;
+    for (int ll = 0; ll < c.num_layers; ll++) {
+        if (layers_[ll].full && layers_[ll].kvl == layer) { qsa_kn = layers_[ll].qsa.k_norm.data(); break; }
+    }
+    const int rd = c.rotary_dim > 0 ? c.rotary_dim : hd, half = rope_half_, b_comm = start / R;
+    std::vector<std::vector<int>> anc_all;
+    if (tree_active_) {
+        anc_all.resize(T);
+        for (int t = 0; t < T; t++) {
+            anc_all[t].resize((size_t)tree_depth_[t] + 1);
+            for (int cur = t; cur >= 0; cur = tree_parent_[cur]) anc_all[t][tree_depth_[cur]] = cur;
+        }
+    }
 
     // Software prefetch distance for the K/V rows.  `sel` is ascending but composed of runs of R (=4)
     // consecutive positions separated by jumps, so the hardware prefetcher restarts at every block
@@ -2207,13 +2816,13 @@ void Transformer::attention_qsa(int layer, const float* q, const float* iq, int 
     std::vector<std::vector<float>> bsc_all(T);
     std::vector<std::vector<int>> bord_all(T);
     for (int t = 0; t < T; t++) {
-        const int pos = start + t;
+        const int pos = tree_active_ ? (start + tree_depth_[t]) : (start + t);
         const int cg = (pos + 1) / R;
         cg_all[t] = cg;
         if (cg <= group_budget) {
             auto& sel = sel_all[t];
             sel.resize((size_t)pos + 1);
-            for (int j = 0; j <= pos; j++) sel[j] = j;
+            for (int j = 0; j <= pos; j++) sel[j] = (tree_active_ && j >= start) ? (start + anc_all[t][j - start]) : j;
         } else {
             bsc_all[t].resize(cg);
             bord_all[t].resize(cg);
@@ -2224,8 +2833,27 @@ void Transformer::attention_qsa(int layer, const float* q, const float* iq, int 
     auto score_blocks = [&](int t, int b0, int b1) {
         const float* iqt = iq + (size_t)t * inh * ihd;
         std::vector<float>& bsc = bsc_all[t];
+        float bk_tmp[512];
         for (int b = b0; b < b1; b++) {
-            const float* bk = &qc.comp_k[(size_t)b * ihd];
+            const float* bk = nullptr;
+            if (!tree_active_ || b < b_comm) {
+                bk = &qc.comp_k[(size_t)b * ihd];
+            } else {
+                const int p0 = b * R;
+                float mean_k[512];
+                for (int j = 0; j < ihd; j++) mean_k[j] = 0.f;
+                for (int r = 0; r < R; r++) {
+                    const int p = p0 + r;
+                    const int slot = (p < start) ? p : (start + anc_all[t][p - start]);
+                    const float* rk = &qc.raw_k[(size_t)slot * ihd];
+                    for (int j = 0; j < ihd; j++) mean_k[j] += rk[j];
+                }
+                const float invR = 1.f / (float)R;
+                for (int j = 0; j < ihd; j++) mean_k[j] *= invR;
+                rmsnorm(mean_k, qsa_kn, ihd, c.rms_norm_eps, bk_tmp);
+                rope_inplace(bk_tmp, rd, &rope_cos_[(size_t)p0 * half], &rope_sin_[(size_t)p0 * half]);
+                bk = bk_tmp;
+            }
             float s = 0.f;
             for (int h = 0; h < inh; h++) {
                 const float d = dot_f32_qsa(iqt + (size_t)h * ihd, bk, ihd);
@@ -2236,7 +2864,7 @@ void Transformer::attention_qsa(int layer, const float* q, const float* iq, int 
     };
 
     auto select_token = [&](int t) {
-        const int pos = start + t;
+        const int pos = tree_active_ ? (start + tree_depth_[t]) : (start + t);
         const int cg = cg_all[t];
         if (cg <= group_budget) return;
         std::vector<float>& bsc = bsc_all[t];
@@ -2250,9 +2878,12 @@ void Transformer::attention_qsa(int layer, const float* q, const float* iq, int 
         sel.reserve((size_t)group_budget * R + ntail);
         for (int i = 0; i < group_budget; i++) {
             const int p0 = bord[i] * R;
-            for (int r = 0; r < R; r++) sel.push_back(p0 + r);
+            for (int r = 0; r < R; r++) {
+                const int p = p0 + r;
+                sel.push_back((tree_active_ && p >= start) ? (start + anc_all[t][p - start]) : p);
+            }
         }
-        for (int p = tail0; p <= pos; p++) sel.push_back(p);
+        for (int p = tail0; p <= pos; p++) sel.push_back((tree_active_ && p >= start) ? (start + anc_all[t][p - start]) : p);
     };
 
     const long long at_sel_t0 = g_at_split ? at_now_ns() : 0;
@@ -2280,6 +2911,9 @@ void Transformer::attention_qsa(int layer, const float* q, const float* iq, int 
         for (int t = 0; t < T; t++) select_token(t);
     }
     if (g_at_split) g_at_ns_sel += at_now_ns() - at_sel_t0;
+
+    static const bool v7b_qsa = !lb::env_get("V7B_QSA") || std::atoi(lb::env_get("V7B_QSA")) != 0;
+    static const int v7b_qsa_hg1 = [] { const char* e = lb::env_get("QSA_HG"); return e ? std::max(1, std::min(16, std::atoi(e))) : 2; }();   // same default as QSA_HG below
 
     if (i8 && kv_.nb > 1 && T * KVH >= pool_.size()) {
         // GQA grouping: all G query heads of a KV head share each K/V row, so
@@ -2431,6 +3065,24 @@ void Transformer::attention_qsa(int layer, const float* q, const float* iq, int 
                 const float* a = &pacc[(size_t)(kvh * S + s) * G * hd + (size_t)h * hd];
                 for (int i = 0; i < hd; i++) oh[i] += w * a[i];
             }
+        });
+    } else if (v7b_qsa && i8 && hd == 256 && kv_.nb == 16 && group > 1 && group <= 16 && cpu_has_f16c_fma() &&
+               (T == 1 ? v7b_qsa_hg1 <= 4 : (T * KVH < pool_.size() && g_qsa_hg_t > 0 && g_qsa_hg_t <= 4))) {
+        // v7b (VELTRA_V7B_QSA=0 restores the two branches below): same tasks as those branches (one per (token, KV head, head subgroup);
+        // subgroup = QSA_HG at T == 1, QSA_HG_T at T > 1), but each task runs the register-blocked kernel of ops.cpp over the selected rows.
+        // Per head the arithmetic is unchanged: same dot, * scale, softmax_inplace over the selection, V accumulated in selection order.
+        const int G = group;
+        const int HG = std::min(G, T == 1 ? v7b_qsa_hg1 : g_qsa_hg_t);
+        const int ngroups = (G + HG - 1) / HG;
+        pool_.run(T * KVH * ngroups, [&](int task) {
+            const int t = task / (KVH * ngroups), rr = task % (KVH * ngroups);
+            const int kvh = rr / ngroups, h0 = (rr % ngroups) * HG, gh = std::min(HG, G - h0);
+            const std::vector<int>& sel = sel_all[t];
+            const size_t base = ((size_t)layer * KVH + kvh) * kv_.max_seq;
+            const size_t head = (size_t)t * H + (size_t)kvh * G + h0;
+            static thread_local std::vector<float> scr;
+            attn_v7b_hd256(gh, q + head * 256, &kv_.k8[base * 256], &kv_.ks[base * 16], &kv_.v8[base * 256], &kv_.vs[base * 16], (int)sel.size(), scale,
+                           out + head * 256, scr, sel.data());
         });
     } else if (i8 && kv_.nb > 1 && T == 1 && group <= 16 && group > 1) {
         // Single-token decode.  The plain GQA-grouped path uses only KVH (2) tasks
@@ -2695,6 +3347,7 @@ bool Transformer::hyb_snapshot_restore(const HybSnapshot& s) {
     for (int l = 0; l < c.num_layers; l++) {
         if (layers_[l].full) continue;
         DnLayerState& st = dn_[l];
+        st.lazy_n = 0;
         if (dn_f16_) std::memcpy(st.S16[st.cur].data(), s.S16[l].data(), s.S16[l].size() * 2);
         else std::memcpy(st.S[st.cur].data(), s.S[l].data(), s.S[l].size() * 4);
         std::memcpy(st.conv[st.cur].data(), s.conv[l].data(), s.conv[l].size() * 4);

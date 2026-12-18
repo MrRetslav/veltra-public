@@ -83,6 +83,7 @@ private:
     const LbtHeader* hdr_ = nullptr;
     std::string meta_json_;
     std::unordered_map<std::string, TensorRef> tensors_;
+    std::shared_ptr<void> dense_anon_;   // --anon-dense: owns the anonymous THP copy of the dense weights
 };
 
 // One factorised path: diag(h) U diag(l) Vt diag(g).
@@ -116,6 +117,7 @@ struct NibLinear {
     const uint8_t* gs_src = nullptr;  // the file's `.gs` tensor ([rows][ntile], f16 / f32 / bf16)
     uint32_t gs_dtype = 0;
     int rows = 0;
+    int sim_bits = 0;   // Track B probe (NIB3_SCOPE): 3 = run this tensor through the 3-bit mask path
     bool valid() const { return w != nullptr; }
 };
 
@@ -148,6 +150,7 @@ struct LbLinear {
     QkLinear qk;
     I3Linear i3;
     F16Linear f16;
+    std::string dbg_name;
     bool is_grid() const { return grid.valid(); }
     bool is_nibble() const { return nib.valid(); }
     bool is_qk() const { return qk.valid(); }
@@ -210,6 +213,15 @@ struct LinearScratch {
     std::vector<float> y;        // path output
     AlignedVec<float> yE;        // grid linears: [E][rows_pad] per-activation-plane results
     AlignedVec<float> split_y;   // split-K partial results for low-row-count .n4 matrices
+    // ---- hc_pre fusion hooks (plain function pointers; all null in normal operation; set/cleared by Transformer::hyb_hc_pre around ONE nibble linear call) ----
+    // F1: pre_fn(ctx, t) produces token t's input row x[t * n ..] (it is called at the start of that token's activation preparation, on whichever pool thread prepares it).
+    void (*pre_fn)(void*, int) = nullptr; void* pre_ctx = nullptr; bool pre_done = false;
+    // F2: post_fn(ctx, y, count) is applied in place to the T * m outputs after the split-K partials were combined (cache-hot).
+    void (*post_fn)(void*, float*, size_t) = nullptr; void* post_ctx = nullptr; bool post_done = false;
+    // F3a: extra_n additional tasks (extra_fn(ctx, i)) are appended to the split-K pool region (they fill the idle threads of its second wave).
+    int extra_n = 0; void (*extra_fn)(void*, int) = nullptr; void* extra_ctx = nullptr; bool extra_done = false;
+    // F3b: row-group-granular, channel-grouped partition of the single [4*mix_H x n] matrix; mix_fn(ctx, j0, j1) runs on the outputs j0..j1 of all four channels.
+    void (*mix_fn)(void*, int, int) = nullptr; void* mix_ctx = nullptr; int mix_H = 0; bool mix_done = false;
 };
 
 // Two-plane int8 activation quantisation threshold (crest factor amax/rms); 0 disables.

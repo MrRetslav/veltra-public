@@ -185,7 +185,7 @@ static void sh_run_chunk(const LbLinear& w, Isa isa, const int8_t* q, const int3
                          int b0, int b1, float* yE, float* out) {
     const int m = w.m, n = w.n, ntile = n / kTileK, rp = pad_rows(m);
     NibView nv;
-    nv.rows = m; nv.ntile = ntile; nv.w = w.nib.w;
+    nv.rows = m; nv.ntile = ntile; nv.bits = w.nib.sim_bits; nv.w = w.nib.w;
     nv.gs = w.nib.gs.empty() ? nullptr : w.nib.gs.data();
     nv.gs16 = w.nib.gs16.empty() ? nullptr : w.nib.gs16.data();
     nibble_gemm(isa, nv, q, (size_t)n, A, E, yE, (size_t)rp, b0, b1, z);

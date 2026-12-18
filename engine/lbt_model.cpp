@@ -5,8 +5,15 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "lb_common.h"
 #include "threadpool.h"
@@ -23,6 +30,7 @@
 #endif
 
 #include "pfprof.h"
+#include "hcw_t.h"
 #include "iq_gemv.h"
 namespace lb {
 double g_prof2_ms[4] = {0};
@@ -139,6 +147,53 @@ bool LbtFile::open(const std::string& path, std::string* err) {
         for (int k = 0; k < 4; k++) t.shape[k] = e[i].shape[k];
         tensors_.emplace(std::string(e[i].name, strnlen(e[i].name, 96)), t);
     }
+#ifndef _WIN32
+    // --anon-dense (VELTRA_ANON_DENSE=1): copy only the fixed dense weights (embeddings, norms, dense/attention/DeltaNet/shared-expert/HC layers, lm_head)
+    // into one anonymous 2 MB-aligned THP region (MADV_HUGEPAGE) to cut dTLB misses. Routed MoE experts and the cold N-gram PLE table stay file-mapped.
+    if (const char* ad = lb::env_get("ANON_DENSE"); ad && ad[0] != '0') {
+        auto is_dense = [](const std::string& n) {
+            if (n.find(".ple.ngram_emb") != std::string::npos) return false;
+            if (n.rfind("tokenizer", 0) == 0) return false;
+            for (size_t p = n.find(".e"); p != std::string::npos; p = n.find(".e", p + 1)) {   // routed expert: ".e<digits>."
+                size_t q = p + 2;
+                if (q < n.size() && n[q] >= '0' && n[q] <= '9') {
+                    while (q < n.size() && n[q] >= '0' && n[q] <= '9') q++;
+                    if (q < n.size() && n[q] == '.') return false;
+                }
+            }
+            return true;
+        };
+        const size_t al = (size_t)2 << 20;
+        size_t total = 0, cnt = 0;
+        for (auto& kv : tensors_) if (kv.second.nbytes && is_dense(kv.first)) { total += (size_t)((kv.second.nbytes + 4095) & ~(uint64_t)4095); cnt++; }
+        const size_t len = (total + al - 1) / al * al;
+        void* raw = len ? mmap(nullptr, len + al, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) : MAP_FAILED;
+        if (raw != MAP_FAILED) {
+            uint8_t* b = (uint8_t*)(((uintptr_t)raw + al - 1) & ~(uintptr_t)(al - 1));
+#ifdef MADV_HUGEPAGE
+            madvise(b, len, MADV_HUGEPAGE);
+#endif
+            size_t off = 0;
+            for (auto& kv : tensors_) {
+                TensorRef& t = kv.second;
+                if (!t.nbytes || !is_dense(kv.first)) continue;
+                std::memcpy(b + off, t.data, (size_t)t.nbytes);
+                t.data = b + off;
+                off += (size_t)((t.nbytes + 4095) & ~(uint64_t)4095);
+            }
+            mprotect(b, len, PROT_READ);
+            const size_t rawlen = len + al;
+            dense_anon_ = std::shared_ptr<void>(raw, [rawlen](void* q) { munmap(q, rawlen); });
+            size_t ahp_kb = 0;
+            if (FILE* sf = std::fopen("/proc/self/smaps_rollup", "r")) {
+                char ln[256];
+                while (std::fgets(ln, sizeof ln, sf)) { unsigned long v; if (std::sscanf(ln, "AnonHugePages: %lu kB", &v) == 1) ahp_kb = v; }
+                std::fclose(sf);
+            }
+            std::fprintf(stderr, "anon-dense: %zu tensors, %.1f MB in anonymous THP region (AnonHugePages now %.1f MB)\n", cnt, total / 1e6, ahp_kb / 1024.0);
+        } else std::fprintf(stderr, "anon-dense: mmap failed, staying file-mapped\n");
+    }
+#endif
     return true;
 }
 
@@ -232,8 +287,25 @@ static bool load_grid(const LbtFile& f, const std::string& name, LbLinear* out, 
     return true;
 }
 
+// Track B probe: simulate a lower weight bit depth for a SUBSET of nibble tensors so the
+// per-tensor-class quality cost can be measured end-to-end (NIB_BITS applies globally).  The
+// value is a comma-separated list of name substrings: "dn", "hc", "attn", "shared", "ple",
+// "router", "mtp".  Matched tensors take the 3-bit mask path; every other tensor stays 4-bit.
+static int nib3_scope(const std::string& name) {
+    static const std::string scope = lb::env_get("NIB3_SCOPE") ? lb::env_get("NIB3_SCOPE") : "";
+    if (scope.empty()) return 0;
+    for (size_t p = 0; p <= scope.size();) {
+        size_t q = scope.find(',', p);
+        if (q == std::string::npos) q = scope.size();
+        if (q > p && name.find(scope.substr(p, q - p)) != std::string::npos) return 3;
+        p = q + 1;
+    }
+    return 0;
+}
+
 // Nibble-INT4 linear: <name>.n4 (U8 [m, n], row-block-major 4096 B tiles) + <name>.gs (f16 [m, n/128]).
 static bool load_nibble(const LbtFile& f, const std::string& name, LbLinear* out, std::string* err) {
+    out->dbg_name = name;
     const TensorRef& t = f.get(name + ".n4");
     if (t.ndim != 2) { if (err) *err = "n4 shape of " + name; return false; }
     const int m = (int)t.shape[0], n = (int)t.shape[1];
@@ -243,6 +315,7 @@ static bool load_nibble(const LbtFile& f, const std::string& name, LbLinear* out
     const TensorRef& gst = f.get(name + ".gs");
     if (gst.numel() != (uint64_t)m * ntile) { if (err) *err = "nibble gs of " + name + " must be [m, n/128]"; return false; }
     NibLinear& nb = out->nib;
+    nb.sim_bits = nib3_scope(name);
     nb.gs_src = gst.data; nb.gs_dtype = gst.dtype; nb.rows = m;
     if (gst.dtype != DT_F16 && gst.dtype != DT_F32 && gst.dtype != DT_BF16) { if (err) *err = "nibble gs dtype of " + name; return false; }
     nb.w = t.data; nb.ntile = ntile;
@@ -640,21 +713,83 @@ int sub_tokens() {
     return v;
 }
 
+// DIAGNOSTIC (VELTRA_NIBPATH=1): which nibble dispatch path single-linear calls take, and how many
+// tasks each path launches.  Pure counters; the destructor prints one line at exit.  Not used in production.
+namespace {
+inline double nib_now_ms() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+struct NibPathDiag {
+    long splitk = 0, splitk_tasks = 0, rbstatic = 0, rbstatic_tasks = 0, generic = 0, generic_tasks = 0, small_m = 0;
+    // hc.down [256 x 8192] / hc.up [8192 x 256]: total call time vs time inside pool->run.
+    long hc_calls[2] = {0, 0};
+    double hc_tot[2] = {0, 0}, hc_run[2] = {0, 0};
+    bool on() const { static const bool b = lb::env_get("NIBPATH") != nullptr; return b; }
+    int which(int nw, int m, int n) const {
+        if (!on() || nw != 1) return -1;
+        if (m == 256 && n == 8192) return 0;
+        if (m == 8192 && n == 256) return 1;
+        return -1;
+    }
+    ~NibPathDiag() {
+        if (!on()) return;
+        std::fprintf(stderr, "NIBPATH splitk=%ld/%ld rbstatic=%ld/%ld generic=%ld/%ld small_m_calls=%ld\n",
+                     splitk, splitk_tasks, rbstatic, rbstatic_tasks, generic, generic_tasks, small_m);
+        const char* nm[2] = {"hc.down[256x8192]", "hc.up[8192x256]"};
+        for (int i = 0; i < 2; i++) {
+            const double per = hc_calls[i] ? hc_tot[i] / hc_calls[i] : 0.0;
+            const double perr = hc_calls[i] ? hc_run[i] / hc_calls[i] : 0.0;
+            std::fprintf(stderr, "NIBHC %-18s calls=%ld total=%.1fms per_call=%.1fus run_per_call=%.1fus serial=%.1fus\n",
+                         nm[i], hc_calls[i], hc_tot[i], per * 1000.0, perr * 1000.0, (per - perr) * 1000.0);
+        }
+    }
+} g_nibpath;
+// Adds the call's wall time to the shape's accumulator on every return path.
+struct NibShapeGuard {
+    int w; double t0; bool on;
+    explicit NibShapeGuard(int w_) : w(w_), t0(w_ >= 0 ? nib_now_ms() : 0.0), on(w_ >= 0) {}
+    ~NibShapeGuard() { if (on) { g_nibpath.hc_calls[w]++; g_nibpath.hc_tot[w] += nib_now_ms() - t0; } }
+    double mark() const { return on ? nib_now_ms() : 0.0; }
+};
+}  // namespace
+
+
+static double g_ol_ms = 0.0;
+struct NibT {
+    struct E { int m, n, nw, tb; long calls; double tab, tprep, trun, tred, ttot; };
+    E e[24]; int ne = 0; bool on = false;
+    NibT() { const char* v = std::getenv("VELTRA_NIBT"); on = v && *v == '1'; }
+    E* get(int m, int n, int nw, int tb) { for (int i = 0; i < ne; i++) if (e[i].m == m && e[i].n == n && e[i].nw == nw && e[i].tb == tb) return &e[i]; if (ne >= 24) return &e[23]; e[ne] = E{m, n, nw, tb, 0, 0, 0, 0, 0, 0}; return &e[ne++]; }
+    ~NibT() { if (!on) return; std::fprintf(stderr, "NIBT outlier-apply total %.1f ms" "\n", g_ol_ms); for (int i = 0; i < ne; i++) { const E& x = e[i]; if (!x.calls) continue; std::fprintf(stderr, "NIBT m=%d n=%d nw=%d Tb=%d calls=%ld  us/call: abs %.1f prep %.1f run %.1f reduce %.1f total %.1f\n", x.m, x.n, x.nw, x.tb, x.calls, 1e3 * x.tab / x.calls, 1e3 * x.tprep / x.calls, 1e3 * x.trun / x.calls, 1e3 * x.tred / x.calls, 1e3 * x.ttot / x.calls); } }
+} g_nibt;
+static inline int nibt_tb(int T) { return T <= 2 ? T : T <= 8 ? 8 : T <= 16 ? 16 : 99; }
 static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, const float* x, int T, float* const* ys, LinearScratch& s, ThreadPool* pool) {
     const int n = ws[0]->n, ntile = ws[0]->n / kTileK;
     static const int qpad_on = lb::env_get("QPAD") ? std::atoi(lb::env_get("QPAD")) : 1;
     const size_t qs = (size_t)n + ((qpad_on && n % 1024 == 0) ? 64 : 0);   // slot stride of s.q: not a multiple of 4096 so the T slots of a tile spread over L1 sets
     const bool tile_act = g_nib_act_tile || s.tile_act;
+    const int hcw = g_nibpath.which(nw, ws[0]->m, n);
+    NibShapeGuard hcguard(T <= 4 ? hcw : -1);   // decode only; prefill T=512 dominates otherwise
     float slot_scale[2 * kMaxSub];
+    float amax_t[kMaxSub];   // per-token max|x| from absmax_sumsq, reused by the quantiser (bit-identical)
     int slot1[kMaxSub], slot2[kMaxSub], E = 0;
+    const bool nt_on = g_nibt.on; const double nt0 = nt_on ? nib_now_ms() : 0.0; double nt_ab = 0, nt_pr = 0, nt_run = 0, nt_red = 0;
+#ifdef HCW_TIMERS
+    int hcw_base = -1;
+    if (g_hcw.ctx == 2 && nw == 1 && ws[0]->n == 8192 && ws[0]->m == 256) hcw_base = 10;
+    else if (g_hcw.ctx == 2 && nw == 1 && ws[0]->n == 256 && ws[0]->m == 8192) hcw_base = 20;
+    else if (g_hcw.ctx == 1 && nw == 2) hcw_base = 30;
+    else if (g_hcw.ctx == 1 && nw == 1) hcw_base = 40;
+#endif
+    HCW_T0(hn0);
     PROF2_BEGIN(tp0);
     grow_only(s.q, (size_t)2 * T * qs);
     grow_only(s.xs, (size_t)T * n);
     // Sparse outlier residual (VELTRA_OUTL=c): elements above c*rms are removed from the int8 plane (scale from the remaining max) and applied in float
     // against the dequantised weight columns after the GEMM.  Replaces the second dense int8 GEMM plane (CREST) for tokens with <= olcap outliers.
     static const float outl_c = lb::env_get("OUTL") ? (float)std::atof(lb::env_get("OUTL")) : 0.f;
-    bool outl_ok = outl_c > 0.f && !tile_act && isa == Isa::Avx2;
-    for (int i = 0; outl_ok && i < nw; i++) if (ws[i]->is_i3() || ws[i]->nib.ntile == 0) outl_ok = false;
+    bool outl_ok = outl_c > 0.f && !tile_act && isa == Isa::Avx2 && !lb::env_get("NIB_BITS");
+    for (int i = 0; outl_ok && i < nw; i++) if (ws[i]->is_i3() || ws[i]->nib.ntile == 0 || ws[i]->nib.sim_bits != 0) outl_ok = false;
     const int olcap = std::max(16, n / 16);
     if (outl_ok) { grow_only(s.ol_idx, (size_t)T * olcap); grow_only(s.ol_val, (size_t)T * olcap); grow_only(s.ol_n, (size_t)T); }
     // Round 72: abs/crest scan, int8 quantisation and tile sums of every token run in ONE parallel region (was: serial absmax scan over all T tokens, then a
@@ -669,8 +804,10 @@ static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, con
     grow_only(s.acc, (size_t)(tile_act ? E : 2 * T) * ntile);
     if (tile_act) grow_only(s.z, (size_t)E * ntile);
     int32_t* A = s.acc.data();
+    static const int hcw_ts = lb::env_get("HCW_TS") ? std::atoi(lb::env_get("HCW_TS")) : 1;
     auto tile_sums = [&](int e) {
         const int8_t* qe = &s.q[(size_t)e * qs];
+        if (hcw_ts && kTileK == 128) { tile_sums_i8(qe, ntile, A + (size_t)e * ntile); return; }
         for (int tl = 0; tl < ntile; tl++) {
             int32_t a = 0;
             for (int c = 0; c < kTileK; c++) a += qe[tl * kTileK + c];
@@ -678,6 +815,7 @@ static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, con
         }
     };
     auto prep_token = [&](int t) {
+        if (s.pre_fn) s.pre_fn(s.pre_ctx, t);
         const float* xt = x + (size_t)t * n;
         int8_t* q1 = &s.q[(size_t)slot1[t] * qs];
         if (tile_act) {
@@ -691,7 +829,14 @@ static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, con
             return;
         }
         float amax, ss;
+#ifdef HCW_TIMERS
+        HCW_T0(hp_a);
+#endif
         absmax_sumsq(xt, n, &amax, &ss);
+#ifdef HCW_TIMERS
+        if (hcw_base == 10) HCW_ADD(T, 50, hp_a);
+        HCW_T0(hp_b);
+#endif
         const float rms = std::sqrt(ss / (float)n);
         if (outl_ok) {
             s.ol_n[t] = 0;
@@ -707,17 +852,36 @@ static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, con
                     thr = thr2;
                 }
                 if (cnt >= 0) {
-                    const float sc = quantize_activations_i8_amax(xt, n, n, q1, a2);   // outliers saturate to +-127: the residual below is what the int8 plane misses
+#ifdef HCW_TIMERS
+                    if (hcw_base == 10) { HCW_ADD(T, 54, hp_b); }
+#endif
+                    const float sc = (hcw_ts && kTileK == 128 && (n & 127) == 0)
+                                         ? quantize_activations_i8_amax_ts(xt, n, q1, a2, A + (size_t)slot1[t] * ntile)
+                                         : quantize_activations_i8_amax(xt, n, n, q1, a2);   // outliers saturate to +-127: the residual below is what the int8 plane misses
                     slot_scale[slot1[t]] = sc;
                     for (int c = 0; c < cnt; c++) ov[c] -= (float)q1[oi[c]] * sc;
-                    tile_sums(slot1[t]);
+                    if (!(hcw_ts && kTileK == 128 && (n & 127) == 0)) tile_sums(slot1[t]);
+#ifdef HCW_TIMERS
+                    if (hcw_base == 10) { HCW_ADD(T, 55, hp_b); }
+#endif
                     s.ol_n[t] = cnt;
                     return;
                 }
             }
         }
-        slot_scale[slot1[t]] = quantize_activations_i8_amax(xt, n, n, q1, amax);
-        tile_sums(slot1[t]);
+#ifdef HCW_TIMERS
+        if (hcw_base == 10) { HCW_ADD(T, 51, hp_b); }
+        HCW_T0(hp_c);
+#endif
+        if (hcw_ts && kTileK == 128 && (n & 127) == 0) {
+            slot_scale[slot1[t]] = quantize_activations_i8_amax_ts(xt, n, q1, amax, A + (size_t)slot1[t] * ntile);
+        } else {
+            slot_scale[slot1[t]] = quantize_activations_i8_amax(xt, n, n, q1, amax);
+            tile_sums(slot1[t]);
+        }
+#ifdef HCW_TIMERS
+        if (hcw_base == 10) { HCW_ADD(T, 53, hp_d); }
+#endif
         if (g_two_plane_crest > 0.f && amax > g_two_plane_crest * rms && amax > 0.f) {
             const int e2 = T + n_plane2.fetch_add(1, std::memory_order_relaxed);
             slot2[t] = e2;
@@ -730,19 +894,25 @@ static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, con
     };
     if (pool && pool->size() > 1 && T > 1 && (size_t)T * n >= 8192) pool->run(T, prep_token);
     else for (int t = 0; t < T; t++) prep_token(t);
+    if (s.pre_fn) s.pre_done = true;
     if (!tile_act) E = T + n_plane2.load(std::memory_order_relaxed);
+    if (nt_on) { nt_pr = nib_now_ms() - nt0; nt_ab = E * 1e-3; }
     size_t yoff[8];
     size_t ytot = 0;
     for (int i = 0; i < nw; i++) { yoff[i] = ytot; ytot += (size_t)E * pad_rows(ws[i]->m); }
     grow_only(s.yE, ytot);
     PROF2_END(tp0, 0);
+#ifdef HCW_TIMERS
+    if (hcw_base >= 0) HCW_ADD(T, hcw_base, hn0);
+    HCW_T0(hn1);
+#endif
     PROF2_BEGIN(tp1);
     NibView nv[8];
     I3View iv[8];
     int totrb = 0;
     for (int i = 0; i < nw; i++) {
         if (ws[i]->is_i3()) { iv[i].rows = ws[i]->m; iv[i].ntile = ntile; iv[i].w = ws[i]->i3.w; }
-        else { nv[i].rows = ws[i]->m; nv[i].ntile = ntile; nv[i].w = ws[i]->nib.w; nv[i].gs = ws[i]->nib.gs.empty() ? nullptr : ws[i]->nib.gs.data(); nv[i].gs16 = ws[i]->nib.gs16.empty() ? nullptr : ws[i]->nib.gs16.data(); }
+        else { nv[i].rows = ws[i]->m; nv[i].ntile = ntile; nv[i].bits = ws[i]->nib.sim_bits; nv[i].w = ws[i]->nib.w; nv[i].gs = ws[i]->nib.gs.empty() ? nullptr : ws[i]->nib.gs.data(); nv[i].gs16 = ws[i]->nib.gs16.empty() ? nullptr : ws[i]->nib.gs16.data(); }
         totrb += pad_rows(ws[i]->m) / kRowBlock;
     }
     float ol_inv[kMaxSub];
@@ -755,7 +925,41 @@ static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, con
             for (int i = 0; i < nw; i++) nv[i].ol = &olt;
         }
     }
+    auto apply_outl = [&]() {
+        if (!outl_ok) return;
+        const double ao0 = nt_on ? nib_now_ms() : 0.0;
+        struct AoG { bool on; double t0; ~AoG() { if (on) g_ol_ms += nib_now_ms() - t0; } } aog{nt_on, ao0};
+        bool any = false;
+        for (int t = 0; t < T; t++) any |= s.ol_n[t] > 0;
+        if (!any) return;
+        int b0s[9]{};
+        for (int i = 0; i < nw; i++) b0s[i + 1] = b0s[i] + pad_rows(ws[i]->m) / kRowBlock;
+        const int ntask = b0s[nw] * T;
+        auto otask = [&](int ti) {
+            const int t = ti % T, gb = ti / T;
+            const int cnt = s.ol_n[t];
+            if (!cnt) return;
+            int li = 0; while (gb >= b0s[li + 1]) li++;
+            const int rb = gb - b0s[li], m = ws[li]->m;
+            const int rows = std::min((int)kRowBlock, m - rb * (int)kRowBlock);
+            const NibView& v = nv[li];
+            alignas(32) float acc[64];
+            for (int r = 0; r < 64; r++) acc[r] = 0.f;
+            const int32_t* oi = &s.ol_idx[(size_t)t * olcap]; const float* ov = &s.ol_val[(size_t)t * olcap];
+            for (int c = 0; c < cnt; c++) {
+                const int j = oi[c], tl = j >> 7, kk = j & 127, qu = kk >> 5;
+                const int off = (qu & 1) * 32 + (kk & 31), sh = (qu >> 1) * 4;
+                const uint8_t* wt = v.w + ((size_t)rb * ntile + tl) * kNibTileBytes;
+                const size_t gi = ((size_t)rb * ntile + tl) * 64;
+                nib_outlier_acc(wt, v.gs16 ? v.gs16 + gi : nullptr, v.gs16 ? nullptr : v.gs + gi, rows, off, sh, ov[c], acc);
+            }
+            float* o = ys[li] + (size_t)t * m + (size_t)rb * kRowBlock;
+            for (int r = 0; r < rows; r++) o[r] += acc[r];
+        };
+        if (pool && ntask > 1) pool->run(ntask, otask); else for (int i = 0; i < ntask; i++) otask(i);
+    };
     const int nthr = pool ? pool->size() : 1;
+    if (nw == 1 && ws[0]->m <= 256) g_nibpath.small_m++;
     bool all_nib = nw > 0;
     for (int i = 0; i < nw; i++) if (ws[i]->is_i3() || ws[i]->nib.ntile == 0) all_nib = false;
     // Split-K parallelism for low-row-count .n4 matrices (e.g. Qwen4 hc.down [256 x 8192]: only 4 row blocks across 12+ threads).
@@ -770,13 +974,23 @@ static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, con
         if (ksplit >= 2) {
             const int m = ws[0]->m;
             grow_only(s.split_y, (size_t)totrb * ksplit * E * kRowBlock);
-            auto ktask = [&](int ti) {
+            // Row-group split of every (row block, k-slice) unit (AVX2 kernel only): more, smaller tasks -> better balance over the threads. Bit-exact (rows are independent).
+            static const int hcw_rgs = lb::env_get("HCW_RGS") ? std::atoi(lb::env_get("HCW_RGS")) : 1;
+            const int R = (isa == Isa::Avx2 && (hcw_rgs == 2 || hcw_rgs == 4 || hcw_rgs == 8)) ? hcw_rgs : 1;
+            const int kbase = totrb * ksplit * R;
+            const int kextra = s.extra_fn ? s.extra_n : 0;
+            auto ktask = [&](int ti_) {
+                if (ti_ < kextra) { s.extra_fn(s.extra_ctx, ti_); return; }
+                const int ti_g = ti_ - kextra;
+                const int ti = ti_g / R, part = ti_g % R;
                 const int rb = ti / ksplit, ks = ti % ksplit;
                 const int t0 = (ks * ntile) / ksplit, t1 = ((ks + 1) * ntile) / ksplit, ntl = t1 - t0;
                 NibView sub;
                 sub.rows = std::min((int)kRowBlock, m - rb * kRowBlock);
                 sub.ntile = ntl;
+                sub.bits = nv[0].bits;
                 sub.ol = nv[0].ol; sub.ol_t0 = t0;
+                sub.rg0 = part * 8 / R; sub.rg1 = (part + 1) * 8 / R;
                 sub.w = nv[0].w + ((size_t)rb * ntile + t0) * kNibTileBytes;
                 sub.gs = nv[0].gs ? nv[0].gs + ((size_t)rb * ntile + t0) * kRowBlock : nullptr;
                 sub.gs16 = nv[0].gs16 ? nv[0].gs16 + ((size_t)rb * ntile + t0) * kRowBlock : nullptr;
@@ -795,8 +1009,14 @@ static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, con
                 float* partial = s.split_y.data() + (size_t)ti * E * kRowBlock;
                 nibble_gemm(isa, sub, s.q.data() + (size_t)t0 * kTileK, qs, Asub, E, partial, kRowBlock, 0, 1, ss_sub);
             };
-            pool->run(totrb * ksplit, ktask);
-            for (int t = 0; t < T; t++) {
+            g_nibpath.splitk++; g_nibpath.splitk_tasks += totrb * ksplit;
+            { const double r0 = hcguard.mark(); const double nr0 = nt_on ? nib_now_ms() : 0.0; pool->run(kbase + kextra, ktask); if (kextra) s.extra_done = true; if (nt_on) nt_run = nib_now_ms() - nr0; if (hcw >= 0) g_nibpath.hc_run[hcw] += hcguard.mark() - r0; }
+            const double nred0 = nt_on ? nib_now_ms() : 0.0;
+#ifdef HCW_TIMERS
+            if (hcw_base >= 0) HCW_ADD(T, hcw_base + 1, hn1);
+            HCW_T0(hn2);
+#endif
+            auto red_tok = [&](int t) {
                 float* o = ys[0] + (size_t)t * m;
                 const float s1f = slot_scale[slot1[t]];
                 const float s2f = slot2[t] >= 0 ? slot_scale[slot2[t]] : 0.f;
@@ -822,8 +1042,16 @@ static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, con
                         }
                     }
                 }
-            }
+                if (s.post_fn && T >= 2) s.post_fn(s.post_ctx, o, (size_t)m);
+            };
+            if (T >= 2) pool->run(T, red_tok);
+            else red_tok(0);
+            if (nt_on) { nt_red = nib_now_ms() - nred0; auto* q = g_nibt.get(ws[0]->m, n, nw, nibt_tb(T)); q->calls++; q->tab += nt_ab; q->tprep += nt_pr; q->trun += nt_run; q->tred += nt_red; q->ttot += nib_now_ms() - nt0; }
+            if (s.post_fn) { if (T == 1) s.post_fn(s.post_ctx, ys[0], (size_t)T * m); s.post_done = true; }
             PROF2_END(tp1, 1);
+#ifdef HCW_TIMERS
+            if (hcw_base >= 0) HCW_ADD(T, hcw_base + 2, hn2);
+#endif
             return;
         }
     }
@@ -834,6 +1062,87 @@ static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, con
         int mat_b0[9]{};
         for (int i = 0; i < nw; i++) mat_b0[i + 1] = mat_b0[i] + pad_rows(ws[i]->m) / kRowBlock;
         const int nt_s = std::min(nthr, totrb);
+        if (s.mix_fn && isa == Isa::Avx2 && nw == 1 && nt_s > 1 && !tile_act && s.mix_H >= 64 && s.mix_H % 64 == 0 && ws[0]->m == 4 * s.mix_H) {
+            // F3b: the HC up-projection fused with the mix. Thread ti owns a contiguous range of 8-row groups j of the first channel and computes the four
+            // channel rows j, H+j, 2H+j, 3H+j with the unchanged kernel (only the rg range differs), then applies the mix to those j. Every output row sees
+            // exactly the same operations in the same order as in the 64-row-block partition (rows are independent), so the result is bit-identical.
+            const int H = s.mix_H, ngrp = H / 8, rbH = H / kRowBlock;
+            const int m = ws[0]->m, rp = pad_rows(m);
+            float* yE = &s.yE[yoff[0]];
+            auto mtask = [&](int ti) {
+                const int u0 = (int)((long long)ti * ngrp / nt_s), u1 = (int)((long long)(ti + 1) * ngrp / nt_s);
+                for (int u = u0; u < u1;) {
+                    const int jb = u / 8, lo = u % 8, hi = std::min(8, lo + (u1 - u));
+                    for (int ch = 0; ch < 4; ch++) {
+                        const int rb = jb + ch * rbH;
+                        NibView vw = nv[0]; vw.rg0 = lo; vw.rg1 = hi;
+                        nibble_gemm(isa, vw, s.q.data(), qs, A, E, yE, (size_t)rp, rb, rb + 1, nullptr);
+                        const int off = rb * kRowBlock;
+                        for (int t = 0; t < T; t++) {
+                            float* o = ys[0] + (size_t)t * m;
+                            const float* pa = yE + (size_t)slot1[t] * rp;
+                            const float s1f = slot_scale[slot1[t]];
+                            if (slot2[t] < 0) {
+                                for (int r = lo * 8; r < hi * 8; r++) o[off + r] = s1f * pa[off + r];
+                            } else {
+                                const float* pb = yE + (size_t)slot2[t] * rp;
+                                const float s2f = slot_scale[slot2[t]];
+                                for (int r = lo * 8; r < hi * 8; r++) o[off + r] = s1f * pa[off + r] + s2f * pb[off + r];
+                            }
+                        }
+                    }
+                    s.mix_fn(s.mix_ctx, jb * kRowBlock + lo * 8, jb * kRowBlock + hi * 8);
+                    u += hi - lo;
+                }
+            };
+            pool->run(nt_s, mtask);
+            s.mix_done = true;
+            PROF2_END(tp1, 1);
+#ifdef HCW_TIMERS
+            if (hcw_base >= 0) HCW_ADD(T, hcw_base + 1, hn1);
+#endif
+            return;
+        }
+        // Row-group granular static partition (AVX2 kernel): thread ti gets an equal share of the (row block, row group) units instead of whole 64-row blocks,
+        // so the last thread is never up to a full block behind. Each output row is still computed with the same operations in the same order (bit-exact).
+        static const int hcw_rgu = lb::env_get("HCW_RGU") ? std::atoi(lb::env_get("HCW_RGU")) : 0;
+        if (hcw_rgu && isa == Isa::Avx2 && nt_s > 1) {
+            const int U = totrb * 8;
+            auto rtask = [&](int ti) {
+                const int u0 = (int)((long long)ti * U / nt_s), u1 = (int)((long long)(ti + 1) * U / nt_s);
+                for (int li = 0; li < nw; li++) {
+                    const int ua = std::max(u0, mat_b0[li] * 8), ub = std::min(u1, mat_b0[li + 1] * 8);
+                    if (ua >= ub) continue;
+                    const int m = ws[li]->m, rp = pad_rows(m);
+                    float* yE = &s.yE[yoff[li]];
+                    for (int rbl = (ua - mat_b0[li] * 8) / 8; rbl * 8 + mat_b0[li] * 8 < ub; rbl++) {
+                        const int base = mat_b0[li] * 8 + rbl * 8;
+                        const int lo = std::max(ua, base) - base, hi = std::min(ub, base + 8) - base;
+                        NibView vw = nv[li]; vw.rg0 = lo; vw.rg1 = hi;
+                        nibble_gemm(isa, vw, s.q.data(), qs, A, E, yE, (size_t)rp, rbl, rbl + 1, tile_act ? s.z.data() : nullptr);
+                        const int r0 = rbl * kRowBlock + lo * 8, r1 = std::min(m, rbl * kRowBlock + hi * 8);
+                        for (int t = 0; t < T; t++) {
+                            float* o = ys[li] + (size_t)t * m;
+                            const float* pa = yE + (size_t)slot1[t] * rp;
+                            const float s1f = slot_scale[slot1[t]];
+                            if (slot2[t] < 0) {
+                                for (int r = r0; r < r1; r++) o[r] = s1f * pa[r];
+                            } else {
+                                const float* pb = yE + (size_t)slot2[t] * rp;
+                                const float s2f = slot_scale[slot2[t]];
+                                for (int r = r0; r < r1; r++) o[r] = s1f * pa[r] + s2f * pb[r];
+                            }
+                        }
+                    }
+                }
+            };
+            pool->run(nt_s, rtask);
+            PROF2_END(tp1, 1);
+#ifdef HCW_TIMERS
+            if (hcw_base >= 0) HCW_ADD(T, hcw_base + 1, hn1);
+#endif
+            return;
+        }
         auto stask = [&](int ti) {
             const int g0 = (ti * totrb) / nt_s, g1 = ((ti + 1) * totrb) / nt_s;
             for (int li = 0; li < nw; li++) {
@@ -858,8 +1167,15 @@ static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, con
                 }
             }
         };
-        if (nt_s > 1) pool->run(nt_s, stask); else stask(0);
+        g_nibpath.rbstatic++; g_nibpath.rbstatic_tasks += nt_s;
+        { const double r0 = hcguard.mark();
+          const double nr0 = nt_on ? nib_now_ms() : 0.0; if (nt_s > 1) pool->run(nt_s, stask); else stask(0); if (nt_on) nt_run = nib_now_ms() - nr0;
+          if (hcw >= 0) g_nibpath.hc_run[hcw] += hcguard.mark() - r0; }
+        if (nt_on) { auto* q = g_nibt.get(ws[0]->m, n, nw, nibt_tb(T)); q->calls++; q->tab += nt_ab; q->tprep += nt_pr; q->trun += nt_run; q->ttot += nib_now_ms() - nt0; }
         PROF2_END(tp1, 1);
+#ifdef HCW_TIMERS
+        if (hcw_base >= 0) HCW_ADD(T, hcw_base + 1, hn1);
+#endif
         return;
     }
     const int gran = nthr > 1 ? std::max(1, totrb / (2 * nthr)) : 1 << 20;
@@ -888,8 +1204,15 @@ static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, con
             }
         }
     };
-    if (nt > 1 && pool) pool->run(nt, task); else for (int i = 0; i < nt; i++) task(i);
+    g_nibpath.generic++; g_nibpath.generic_tasks += nt;
+    { const double r0 = hcguard.mark();
+      const double nr0 = nt_on ? nib_now_ms() : 0.0; if (nt > 1 && pool) pool->run(nt, task); else for (int i = 0; i < nt; i++) task(i); if (nt_on) nt_run = nib_now_ms() - nr0;
+      if (hcw >= 0) g_nibpath.hc_run[hcw] += hcguard.mark() - r0; }
+    if (nt_on) { auto* q = g_nibt.get(ws[0]->m, n, nw, nibt_tb(T)); q->calls++; q->tab += nt_ab; q->tprep += nt_pr; q->trun += nt_run; q->ttot += nib_now_ms() - nt0; }
     PROF2_END(tp1, 1);
+#ifdef HCW_TIMERS
+    if (hcw_base >= 0) HCW_ADD(T, hcw_base + 1, hn1);
+#endif
 }
 
 // Per token of all jobs: does it need a second int8 plane (crest factor amax/rms above the threshold)?  Independent per token -> parallel over the pool
@@ -1202,7 +1525,7 @@ void linear_forward_jobs(const LinJob* jobs, int nj, Isa isa, LinearScratch& s, 
         const LbLinear& w = *sb.w[tk.li];
         const int m = w.m, rp = pad_rows(m);
         NibView nv;
-        nv.rows = m; nv.ntile = sb.ntile; nv.w = w.nib.w; nv.gs = w.nib.gs.empty() ? nullptr : w.nib.gs.data(); nv.gs16 = w.nib.gs16.empty() ? nullptr : w.nib.gs16.data();
+        nv.rows = m; nv.ntile = sb.ntile; nv.bits = w.nib.sim_bits; nv.w = w.nib.w; nv.gs = w.nib.gs.empty() ? nullptr : w.nib.gs.data(); nv.gs16 = w.nib.gs16.empty() ? nullptr : w.nib.gs16.data();
         float* yE = &s.yE[sb.yoff[tk.li]];
         nibble_gemm(isa, nv, Q + sb.qoff, (size_t)sb.n, A + sb.aoff, sb.E, yE, (size_t)rp, tk.b0, tk.b1, nullptr);
         const int r0 = tk.b0 * kRowBlock, r1 = std::min(m, tk.b1 * kRowBlock);
@@ -1284,7 +1607,9 @@ void linear_forward(const LbLinear& w, Isa isa, const float* x, int T, float* y,
         return;
     }
     ensure_isa(w, isa);
-    std::fill(y, y + (size_t)T * w.m, 0.f);
+    static const bool hcw_nofill = [] { const char* e = lb::env_get("HCW_NOFILL"); return !e || std::atoi(e) != 0; }();
+    // nibble / i3 linears overwrite every output element (o[r] = scale * acc), so the pre-zeroing is dead work for them
+    if (!(hcw_nofill && (w.is_nibble() || w.is_i3()))) std::fill(y, y + (size_t)T * w.m, 0.f);
     const int chunk = (w.is_nibble() || w.is_i3()) ? sub_tokens() : kMaxBatch;
     for (int t0 = 0; t0 < T; t0 += chunk) {
         int c = std::min(chunk, T - t0);

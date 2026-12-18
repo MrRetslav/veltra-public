@@ -1,4 +1,10 @@
 #include "speculative.h"
+#ifndef NG_GATE_MATCH_DEFAULT
+#define NG_GATE_MATCH_DEFAULT 6
+#define NG_GATE_SHORT_DEFAULT 0
+#define NG_GATE_EMA_DEFAULT 0.0
+#define NG_GATE_HOT_DEFAULT 1
+#endif
 #include "dgprof.h"
 #include "apex_chain.h"
 #include "apex_calib.h"
@@ -105,12 +111,13 @@ std::vector<int> NgramIndex::propose(const std::vector<int>& ctx, int max_len, b
         return r;
     };
     auto long_enough = [&](int e) {
-        if (min_match <= 0) return true;
         int ml = 0;
         while (ml < 64 && (size_t)ml < S && (long)e - 1 - ml >= 0 && ctx[S - 1 - ml] == ctx[(size_t)e - 1 - ml]) ml++;
-        return ml >= min_match;
+        match_ = ml;
+        return min_match <= 0 || ml >= min_match;
     };
     period_ = 0;
+    match_ = 0;
     if (S >= 4) {
         auto it = map4_.find(key(&ctx[S - 4], 4));
         if (it != map4_.end() && (size_t)it->second < S && long_enough(it->second)) { auto r = take(it->second); if (!r.empty()) { period_ = (int)(S - (size_t)it->second); return r; } }
@@ -231,6 +238,41 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
     }
     m_.aux_layers.clear();
     if (eag) m_.aux_layers = {2, 24, 45};
+
+    // L3-resident EAGLE-3 drafter (--eagle3-draft PATH): greedy only, replaces MTP/chain/REST
+    EagleDrafter* eag_l3 = nullptr;
+    if (!so.eagle3_draft.empty() && greedy && opt.sampling.top_p >= 1.f && opt.sampling.top_k <= 0) {
+        static std::unique_ptr<EagleDrafter> l3_inst;
+        static std::string l3_path;
+        static Transformer* l3_owner = nullptr;
+        if (!l3_inst || l3_owner != &m_ || l3_path != so.eagle3_draft) {
+            l3_inst.reset(new EagleDrafter());
+            std::string err;
+            if (!l3_inst->load(so.eagle3_draft, &m_, &err)) fail("--eagle3-draft: " + err);
+            l3_owner = &m_;
+            l3_path = so.eagle3_draft;
+            std::fprintf(stderr, "[eagle3-l3] loaded: %s (%.2f MB)\n", l3_path.c_str(), l3_inst->store_bytes() / 1e6);
+            // calibrated stop head: a block inside an E3L4 file, or a separate stop_head_fp16.bin (VELTRA_EAGLE3_STOP_FILE; features need d_draft + 6 inputs)
+            if (const char* sf = lb::env_get("EAGLE3_STOP_FILE")) {
+                std::string serr;
+                if (!l3_inst->load_stop_file(sf, &serr)) std::fprintf(stderr, "[eagle3-l3] stop head file not usable: %s\n", serr.c_str());
+                else std::fprintf(stderr, "[eagle3-l3] stop head loaded from %s\n", sf);
+            }
+            if (lb::env_get("HYBRID_E3_STOP_HEAD") && std::atoi(lb::env_get("HYBRID_E3_STOP_HEAD")) != 0) {
+                if (l3_inst->has_stop_head()) std::fprintf(stderr, "[eagle3-l3] HYBRID_E3_STOP_HEAD=1: the EAGLE-3 chain is cut by the calibrated stop head (break-even rule)\n");
+                else std::fprintf(stderr, "[eagle3-l3] HYBRID_E3_STOP_HEAD=1 but no stop head in the file / EAGLE3_STOP_FILE: using the p / cumulative-p rule\n");
+            }
+        }
+        eag_l3 = l3_inst.get();
+        eag_l3->select(kv_slot);
+        if (eag_l3->covers(prompt, reuse)) {
+            eag_l3->rewind(reuse);
+            m_.aux_layers = eag_l3->aux_layers();
+        } else {
+            eag_l3 = nullptr;
+        }
+    }
+    const bool hybrid_e3 = (eag_l3 != nullptr && mtp_on);
     const double tst0 = (double)m_.moe_stat_tokens(), tss0 = m_.moe_avg_experts() * tst0;
 
     // ---- prefill all but the last prompt token
@@ -253,6 +295,10 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
                 eag->push_aux(m_.aux_rows.data(), c);
                 if (!eag_tracks_only) eag->catch_up(prompt, eag->positions() - 1);   // draft K/V of the prompt (counted as prefill time)
             }
+            if (eag_l3) {
+                eag_l3->push_aux(m_.aux_rows.data(), c);
+                eag_l3->catch_up(prompt, eag_l3->positions() - 1);
+            }
             if (mtp_on) {   // MTP K/V of positions i .. i+c-1 (next tokens prompt[i+1 .. i+c])
                 const auto t_m0 = Clock::now();
                 mh.assign(m_.resid_buf(), m_.resid_buf() + (size_t)c * RH);
@@ -273,7 +319,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
     int last = prompt[P - 1];
     ngram_.reset();
     int K = std::clamp(so.k_init, so.k_min, so.k_max);
-    double ema = 0.7, ngram_ema = 0.6;
+    double ema = 0.7, ngram_ema = 0.6, e3_ema = 0.65;
     // REST (--rest): static retrieval index + calibrated cost/benefit gate. Greedy only: it never touches sampling requests.
     const bool rest_on = so.rest && so.enabled && greedy && opt.sampling.top_p >= 1.f && opt.sampling.top_k <= 0 && !mtp_on;
     // MTP byte accountant: k drafts cost a verify pass of T = k + 1 (relative cost kMtpCost[k], measured on Qwen3.6: 64.1 / 86.4 / 100.0 / 114.0 ms).
@@ -344,12 +390,13 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
     const ApexChainOpts& aco = apex_chain_opts();
     // H4: only plain greedy prompt-lookup speculation (not REST / MTP / neural drafts, not sampling)
     const bool lookup_greedy = so.enabled && so.ngram && !so.neural && !rest_on && !mtp_on && screen_ok;
-    const bool chain_on = aco.chain && lookup_greedy;
+    const bool chain_on = aco.chain && lookup_greedy && !eag_l3;
     ApexChain chain;
     std::unique_ptr<ApexDtc> dtc;   // LB_APEX_DTC=1: diff-tracking copy drafts (apex_dtc.h); null = the plain copy drafts
     if (chain_on && apex_dtc_wanted() && apex_dtc_tok().piece && apex_dtc_tok().encode) dtc = std::make_unique<ApexDtc>((size_t)P);
     std::vector<int> dtc_buf;
-    std::vector<float> logits((size_t)(std::max({kmax_total, chain_on ? aco.kmax : 0, (mtp_on && ml_on) ? ml_max : 0}) + 2) * V);
+    // eag_l3: HYBRID_KMAX / EAGLE3_KMAX allow up to 14 drafts independent of --kmax / --adaptive-draft, so the verify rows must fit that
+    std::vector<float> logits((size_t)(std::max({kmax_total, chain_on ? aco.kmax : 0, (mtp_on && ml_on) ? ml_max : 0, eag_l3 ? kMtpMax : 0}) + 2) * V);
     std::vector<float> p, q;
     st.finish_reason = "length";
     EagleGate egate;
@@ -460,6 +507,31 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
         ~ProfFile() { if (f) std::fclose(f); }
     } prof_file(so.profile_drafter);
     long prof_pass_idx = 0;
+    // fase1 n-gram gate: a long copy draft is only worth a long verify pass when the suffix match is long, or n-gram drafts have been landing lately
+    static const int ng_gm = lb::env_get("NG_GATE_MATCH") ? std::atoi(lb::env_get("NG_GATE_MATCH")) : NG_GATE_MATCH_DEFAULT;
+    static const int ng_gs = lb::env_get("NG_GATE_SHORT") ? std::atoi(lb::env_get("NG_GATE_SHORT")) : NG_GATE_SHORT_DEFAULT;
+    static const double ng_ge = lb::env_get("NG_GATE_EMA") ? std::atof(lb::env_get("NG_GATE_EMA")) : NG_GATE_EMA_DEFAULT;
+    static const int ng_gh = lb::env_get("NG_GATE_HOT") ? std::atoi(lb::env_get("NG_GATE_HOT")) : NG_GATE_HOT_DEFAULT;
+    static const bool ng_trace = lb::env_get("NG_TRACE") != nullptr;
+    int ng_ml = 0;
+    int ng_last_hits = std::max(ng_gh, 0);   // a session starts hot: the first copy draft is always tried
+    auto ng_ext = [&](const std::vector<int>& c, int avail) {
+        std::vector<int> r = ngram_.propose(c, avail, false);
+        ng_ml = ngram_.last_match();
+        if (ng_gm > 0 && !r.empty() && ng_ml < ng_gm && !(ng_ge > 0.0 && ngram_ema >= ng_ge) && !(ng_gh > 0 && ng_last_hits >= ng_gh)) r.resize((size_t)std::min((int)r.size(), std::max(0, ng_gs)));
+        return r;
+    };
+    // lossy acceptance (opt-in, default off). A draft d != argmax t* is accepted when logit(t*) - logit(d) <= VELTRA_ACCEPT_EPS (never when t* or d is a stop token).
+    // VELTRA_EPS_HIST=1 records the gap histogram without changing any decision (also at eps = 0). Both unset: baseline path.
+    const float acc_eps = lb::env_get("ACCEPT_EPS") ? (float)std::atof(lb::env_get("ACCEPT_EPS")) : 0.f;
+    const bool eps_probe = acc_eps > 0.f || (lb::env_get("EPS_HIST") && std::atoi(lb::env_get("EPS_HIST")) != 0);
+    long eps_n = 0, eps_neg = 0, eps_mismatch = 0, eps_nan = 0, eps_stop_blocked = 0;
+    double eps_gap_sum = 0.0, eps_gap_max = 0.0;
+    // histogram over EVERY evaluated mismatch (first mismatch of a pass, plus each further one reached through an eps accept), accepted or not:
+    // bin 0 is gap < 0, bin i is [edge[i-1], edge[i]), the last bin is gap >= the last edge
+    static constexpr float kEpsEdge[] = {0.f, 0.1f, 0.25f, 0.5f, 0.7f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+    static constexpr int kEpsEdges = (int)(sizeof kEpsEdge / sizeof kEpsEdge[0]);
+    long eps_hist[kEpsEdges + 1] = {};
     dg_reset();
     bool done = false;
     while (!done && st.generated_tokens < opt.max_new_tokens) {
@@ -476,7 +548,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
         int md_alt[kMtpMax];
         for (int j = 0; j < kMtpMax; j++) md_alt[j] = -1;
         float mp_alt[kMtpMax] = {}, md_reach[kMtpMax] = {};
-        int m_ng = 0, m_mtp_k = 0;
+        int m_ng = 0, m_mtp_k = 0, m_e3_k = 0;
         int src = 0;                // REST: 1 = session match, 2 = static index
         RestDraft rd;
         const int krest = std::max(0, std::min(rest_k, std::min(room - 1, opt.max_new_tokens - st.generated_tokens - 1)));   // REST has its own cost gate: the adaptive K does not cap it
@@ -512,7 +584,384 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
         }
         ApexChain::Prop lprop;   // VELTRA_MTP_LONG proposal of this pass (m = 0: none)
         bool l_used = false;
-        if (mtp_on) {
+        bool tree_mode = false;
+        std::vector<int> tree_parent, tree_depth, win_path;
+        std::vector<float> tree_reach;
+        std::vector<uint8_t> tree_is_ng;
+        if (hybrid_e3) {
+            static const bool q4_tree = lb::env_get("Q4_TREE") && std::atoi(lb::env_get("Q4_TREE")) != 0;
+            static const bool q4_tree_nomtp = lb::env_get("Q4_TREE_NOMTP") && std::atoi(lb::env_get("Q4_TREE_NOMTP")) != 0;
+            static const float t_fast = lb::env_get("Q4_TREE_FAST") ? (float)std::atof(lb::env_get("Q4_TREE_FAST")) : 0.90f;
+            static const int t_kmax = lb::env_get("Q4_TREE_KMAX") ? std::clamp(std::atoi(lb::env_get("Q4_TREE_KMAX")), 1, 14) : 4;
+            static const int t_rbr = lb::env_get("Q4_TREE_RBR") ? std::clamp(std::atoi(lb::env_get("Q4_TREE_RBR")), 1, 4) : 2;
+            static const float t_rth = lb::env_get("Q4_TREE_RTH") ? (float)std::atof(lb::env_get("Q4_TREE_RTH")) : 0.40f;
+            static const float t_cth = lb::env_get("Q4_TREE_CTH") ? (float)std::atof(lb::env_get("Q4_TREE_CTH")) : 0.45f;
+            static const float t_sib = lb::env_get("Q4_TREE_SIB") ? (float)std::atof(lb::env_get("Q4_TREE_SIB")) : 0.85f;
+            static const float t_sibmin = lb::env_get("Q4_TREE_SIBMIN") ? (float)std::atof(lb::env_get("Q4_TREE_SIBMIN")) : 0.30f;
+            static const float t_wmtp = lb::env_get("Q4_TREE_WMTP") ? (float)std::atof(lb::env_get("Q4_TREE_WMTP")) : 0.90f;
+            static const float t_we3 = lb::env_get("Q4_TREE_WE3") ? (float)std::atof(lb::env_get("Q4_TREE_WE3")) : 0.85f;
+            static const int t_maxdepth = lb::env_get("Q4_TREE_DEPTH") ? std::clamp(std::atoi(lb::env_get("Q4_TREE_DEPTH")), 1, 8) : 5;
+            static const int t_sh = lb::env_get("Q4_TREE_SH") ? std::atoi(lb::env_get("Q4_TREE_SH")) : 0;
+            static const bool q4_tree_rest = lb::env_get("Q4_TREE_REST") && std::atoi(lb::env_get("Q4_TREE_REST")) != 0;
+            static const float rest_p_min = lb::env_get("Q4_TREE_REST_PMIN") ? (float)std::atof(lb::env_get("Q4_TREE_REST_PMIN")) : 0.45f;
+            static const int rest_maxlen = lb::env_get("Q4_TREE_REST_MAX") ? std::clamp(std::atoi(lb::env_get("Q4_TREE_REST_MAX")), 1, 8) : 5;
+            static const float rest_root_p = lb::env_get("Q4_TREE_REST_ROOT") ? (float)std::atof(lb::env_get("Q4_TREE_REST_ROOT")) : 2.0f;
+            static const int t_agree = lb::env_get("Q4_TREE_AGREE_MODE") ? std::atoi(lb::env_get("Q4_TREE_AGREE_MODE")) : 0;
+            static const int q4_tree_ng_match = lb::env_get("Q4_TREE_NG_MATCH") ? std::atoi(lb::env_get("Q4_TREE_NG_MATCH")) : 3;
+            static const float q4_tree_ng_reach = lb::env_get("Q4_TREE_NG_REACH") ? (float)std::atof(lb::env_get("Q4_TREE_NG_REACH")) : 0.0f;
+            static const int q4_tree_ng_max = lb::env_get("Q4_TREE_NG_MAX") ? std::clamp(std::atoi(lb::env_get("Q4_TREE_NG_MAX")), 2, 8) : 6;
+            static const int t_kmax_hi = lb::env_get("Q4_TREE_KMAX_HI") ? std::clamp(std::atoi(lb::env_get("Q4_TREE_KMAX_HI")), 0, 12) : 0;
+            static const float t_hi_reach = lb::env_get("Q4_TREE_HI_REACH") ? (float)std::atof(lb::env_get("Q4_TREE_HI_REACH")) : 0.68f;
+            static const int t_adapt = lb::env_get("Q4_TREE_ADAPT") ? std::atoi(lb::env_get("Q4_TREE_ADAPT")) : 0;
+            static const float h_mtp_stop = lb::env_get("HYBRID_MTP_STOP") ? (float)std::atof(lb::env_get("HYBRID_MTP_STOP")) : 0.45f;
+            static const float h_e3_stop = lb::env_get("EAGLE3_STOP") ? (float)std::atof(lb::env_get("EAGLE3_STOP")) : 0.20f;
+            static const float h_e3_cum = lb::env_get("EAGLE3_CUM") ? (float)std::atof(lb::env_get("EAGLE3_CUM")) : 0.08f;
+            static const int h_e3_max = lb::env_get("HYBRID_E3_MAX") ? std::clamp(std::atoi(lb::env_get("HYBRID_E3_MAX")), 0, 10) : 4;
+            static const int h_kmax = lb::env_get("HYBRID_KMAX") ? std::clamp(std::atoi(lb::env_get("HYBRID_KMAX")), 1, 14) : 12;
+            const int kcap = std::max(0, std::min({h_kmax, 14, room - 1, opt.max_new_tokens - st.generated_tokens - 1}));
+            static const int h_ng_first = lb::env_get("HYBRID_NG_FIRST") ? std::clamp(std::atoi(lb::env_get("HYBRID_NG_FIRST")), 0, 12) : 0;
+            static const int h_ng_match = lb::env_get("HYBRID_NG_MATCH") ? std::clamp(std::atoi(lb::env_get("HYBRID_NG_MATCH")), 0, 64) : 0;
+            static const double h_ng_ema = lb::env_get("HYBRID_NG_EMA") ? std::atof(lb::env_get("HYBRID_NG_EMA")) : 0.0;
+            static const int h_ng_max = lb::env_get("HYBRID_NG_MAX") ? std::clamp(std::atoi(lb::env_get("HYBRID_NG_MAX")), 2, 14) : 8;
+            static const int h_ng_long_match = lb::env_get("HYBRID_NG_LONG_MATCH") ? std::clamp(std::atoi(lb::env_get("HYBRID_NG_LONG_MATCH")), 0, 64) : 0;
+            static const int h_ng_pre = lb::env_get("HYBRID_NG_PRE") ? std::atoi(lb::env_get("HYBRID_NG_PRE")) : 0;
+            static const int h_ng_pre_match = lb::env_get("HYBRID_NG_PRE_MATCH") ? std::clamp(std::atoi(lb::env_get("HYBRID_NG_PRE_MATCH")), 0, 64) : 0;
+            static const double h_ng_pre_ema = lb::env_get("HYBRID_NG_PRE_EMA") ? std::atof(lb::env_get("HYBRID_NG_PRE_EMA")) : 0.70;
+            bool ng_taken = false;
+            if (!ng_taken && h_ng_pre > 0 && h_ng_first > 0 && (h_ng_pre_match > 0 || h_ng_long_match > 0) && adapt_ngram >= 1 && kcap >= 6 && ngram_ema >= h_ng_pre_ema) {
+                ngram_.index_upto(ctx, ctx.size() - 1);
+                const int pm = h_ng_pre_match > 0 ? h_ng_pre_match : h_ng_long_match;
+                std::vector<int> pre_ext = ngram_.propose(ctx, std::min(h_ng_max, kcap), false, pm);
+                if (h_ng_long_match > 0 && (int)pre_ext.size() > 8 && (ngram_.last_match() < h_ng_long_match || ngram_ema < 0.70)) pre_ext.resize(8);
+                if ((int)pre_ext.size() >= h_ng_first) {
+                    for (int t : pre_ext) drafts.push_back(t);
+                    m_ng = (int)pre_ext.size();
+                    ng_taken = true;
+                }
+            }
+            for (int j = 0; j < kMtpMax; j++) md[j] = -1;
+            const auto t_m0 = Clock::now();
+            int mtp_ids[3] = {-1, -1, -1};
+            float mtp_ps[3] = {0.f, 0.f, 0.f};
+            if (!(q4_tree && q4_tree_nomtp && greedy) && !mt.empty() && (kcap > 0 || (int)mt.size() >= 16)) {
+                const bool want = kcap > 0 && !ng_taken;
+                const int d1 = m_.mtp_step(mh.data(), mt.data(), (int)mt.size(), mstart, mtp_hn, want, nullptr);
+                mh.clear(); mt.clear(); mstart = n;
+                if (want) {
+                    const float p1_mtp = m_.mtp_last_p();
+                    md[0] = d1; mp[0] = p1_mtp; mb[0] = mtp_bucket(p1_mtp);
+                    mtp_ids[0] = d1; mtp_ps[0] = p1_mtp;
+                    mtp_ids[1] = m_.mtp_alt_id(0); mtp_ps[1] = m_.mtp_alt_p(0);
+                    mtp_ids[2] = m_.mtp_alt_id(1); mtp_ps[2] = m_.mtp_alt_p(1);
+                    if (p1_mtp >= h_mtp_stop) {
+                        drafts.push_back(d1);
+                        m_mtp_k = 1;
+                    } else {
+                        st.adaptive_stop_passes++;
+                    }
+                }
+            } else if (q4_tree && q4_tree_nomtp && greedy) {
+                mh.clear(); mt.clear(); mstart = n;
+            }
+            st.mtp_s += secs(t_m0, Clock::now());
+
+            // HYBRID_NG_FIRST=n (default OFF): a strong copy/n-gram proposal (>= n tokens) goes BEFORE the EAGLE-3 chain. Fixed vs the old experiment:
+            // HYBRID_NG_MATCH = min suffix-match length (0 = any), HYBRID_NG_EMA = only while the online n-gram acceptance ngram_ema >= this (0 = off).
+            if (!ng_taken && h_ng_first > 0 && adapt_ngram >= 1 && (m_mtp_k == 1 || (q4_tree && q4_tree_nomtp)) && (int)drafts.size() < kcap && ngram_ema >= h_ng_ema) {
+                ngram_.index_upto(ctx, ctx.size() - 1);
+                std::vector<int> tmp_ctx = ctx;
+                tmp_ctx.insert(tmp_ctx.end(), drafts.begin(), drafts.end());
+                const int avail = std::min(h_ng_max, kcap - (int)drafts.size());
+                if (avail >= 2) {
+                    std::vector<int> ext = ngram_.propose(tmp_ctx, avail, false, h_ng_match);
+                    if (h_ng_long_match > 0 && (int)ext.size() > 8 && (ngram_.last_match() < h_ng_long_match || ngram_ema < 0.70)) ext.resize(8);
+                    if ((int)ext.size() >= h_ng_first) { for (int t : ext) drafts.push_back(t); m_ng = (int)ext.size(); ng_taken = true; }
+                }
+            }
+            if (q4_tree && greedy && !ng_taken && kcap > 0) {
+                drafts.clear();
+                m_mtp_k = 0; m_e3_k = 0;
+                const auto tc0 = Clock::now();
+                eag_l3->catch_up(ctx, (int)ctx.size() - 2);
+                const auto td0 = Clock::now();
+                st.eagle3_catchup_s += secs(tc0, td0);
+                const bool fast_root = !q4_tree_nomtp && mtp_ids[0] >= 0 && mtp_ps[0] >= t_fast;
+                int e_ids[4] = {-1, -1, -1, -1};
+                float e_p[4] = {0.f, 0.f, 0.f, 0.f};
+                float e_sp = 0.f;
+                eag_l3->tree_begin(ctx, !fast_root, 3, e_ids, e_p, &e_sp);
+                int k_lim = std::min(t_kmax, kcap);
+                float rth_eff = t_rth, cth_eff = t_cth;
+                if (t_adapt > 0 && e3_ema < 0.55) {
+                    rth_eff += 0.04f;
+                    cth_eff += 0.08f;
+                    k_lim = std::min(k_lim, 3);
+                }
+                const int k_lim_hi = (t_kmax_hi > k_lim) ? std::min(t_kmax_hi, kcap) : k_lim;
+                const int k_lim_max = std::max(k_lim, k_lim_hi);
+                tree_parent.assign(1, -1);
+                tree_depth.assign(1, 0);
+                struct QNode { float reach; int tidx; int e3_idx; int tok; int depth; };
+                std::vector<QNode> pq;
+                std::vector<float> node_reach(1, 1.0f);
+                if (fast_root) {
+                    drafts.push_back(mtp_ids[0]);
+                    tree_parent.push_back(0);
+                    tree_depth.push_back(1);
+                    node_reach.push_back(mtp_ps[0]);
+                    pq.push_back({mtp_ps[0], 1, 0, mtp_ids[0], 1});
+                    m_mtp_k = 1;
+                } else {
+                    struct RCand { int tok; float p; };
+                    std::vector<RCand> rcands;
+                    if (!q4_tree_nomtp) {
+                        for (int i = 0; i < 3; i++) if (mtp_ids[i] >= 0) rcands.push_back({mtp_ids[i], t_wmtp * mtp_ps[i]});
+                    }
+                    for (int i = 0; i < 3; i++) {
+                        if (e_ids[i] < 0) continue;
+                        bool found = false;
+                        for (auto& rc : rcands) {
+                            if (rc.tok == e_ids[i]) {
+                                const float pm = rc.p / std::max(0.01f, t_wmtp);
+                                if (t_agree == 1) rc.p = std::min(0.98f, std::max(pm, e_p[i]) + 0.15f * std::min(pm, e_p[i]));
+                                else if (t_agree == 2) rc.p = std::max(pm, e_p[i]);
+                                else rc.p = 1.f - (1.f - pm) * (1.f - e_p[i]);
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found) rcands.push_back({e_ids[i], (q4_tree_nomtp ? 1.0f : t_we3) * e_p[i]});
+                    }
+                    std::sort(rcands.begin(), rcands.end(), [](const RCand& a, const RCand& b) { return a.p > b.p; });
+                    for (int i = 0; i < (int)rcands.size() && (int)drafts.size() < std::min(t_rbr, k_lim); i++) {
+                        if (rcands[i].p < rth_eff) break;
+                        drafts.push_back(rcands[i].tok);
+                        const int tidx = (int)drafts.size();
+                        tree_parent.push_back(0);
+                        tree_depth.push_back(1);
+                        node_reach.push_back(rcands[i].p);
+                        pq.push_back({rcands[i].p, tidx, 0, rcands[i].tok, 1});
+                        m_e3_k++;
+                    }
+                }
+                while ((int)drafts.size() < k_lim_max && !pq.empty()) {
+                    int best_i = 0;
+                    for (int i = 1; i < (int)pq.size(); i++) if (pq[i].reach > pq[best_i].reach) best_i = i;
+                    QNode u = pq[best_i];
+                    pq.erase(pq.begin() + best_i);
+                    if (u.depth >= t_maxdepth) continue;
+                    int c_ids[4] = {-1, -1, -1, -1};
+                    float c_p[4] = {0.f, 0.f, 0.f, 0.f};
+                    float c_sp = 0.f;
+                    const int e3_nd = eag_l3->tree_expand(u.e3_idx, u.tok, 2, c_ids, c_p, &c_sp);
+                    st.eagle3_steps++;
+                    float p0_eff = c_p[0];
+                    if (t_sh == 1 && eag_l3->has_stop_head()) p0_eff = c_sp;
+                    else if (t_sh == 2 && eag_l3->has_stop_head()) p0_eff = std::sqrt(std::max(0.f, c_p[0] * c_sp));
+                    if (c_ids[0] >= 0) {
+                        const float rp0 = u.reach * p0_eff;
+                        if (((int)drafts.size() < k_lim && rp0 >= cth_eff) || ((int)drafts.size() < k_lim_hi && rp0 >= t_hi_reach)) {
+                            drafts.push_back(c_ids[0]);
+                            const int tidx = (int)drafts.size();
+                            tree_parent.push_back(u.tidx);
+                            tree_depth.push_back(u.depth + 1);
+                            node_reach.push_back(rp0);
+                            pq.push_back({rp0, tidx, e3_nd, c_ids[0], u.depth + 1});
+                            m_e3_k++;
+                        }
+                    }
+                    if (c_ids[1] >= 0 && c_ids[1] != c_ids[0]) {
+                        const float p1_eff = (t_sh > 0 && eag_l3->has_stop_head()) ? c_p[1] * (p0_eff / std::max(0.05f, c_p[0])) : c_p[1];
+                        const float rp1 = u.reach * p1_eff;
+                        if (c_p[1] >= t_sibmin && rp1 >= cth_eff * t_sib && (int)drafts.size() < k_lim) {
+                            drafts.push_back(c_ids[1]);
+                            const int tidx = (int)drafts.size();
+                            tree_parent.push_back(u.tidx);
+                            tree_depth.push_back(u.depth + 1);
+                            node_reach.push_back(rp1);
+                            pq.push_back({rp1, tidx, e3_nd, c_ids[1], u.depth + 1});
+                            m_e3_k++;
+                        }
+                    }
+                }
+                st.eagle3_draft_s += secs(td0, Clock::now());
+                RestIndex* tridx = (q4_tree_rest && rest_index() && rest_index()->loaded()) ? rest_index() : nullptr;
+                if (tridx && !drafts.empty() && (int)drafts.size() < kcap) {
+                    st.rest_lookups++;
+                    auto lookup_ctx = [&](const std::vector<int>& c, int min_o, int* tok, float* pr) -> int {
+                        for (int o = 4; o >= min_o; o--) {
+                            if ((int)c.size() >= o) {
+                                int ln = tridx->lookup(c.data() + c.size() - o, o, tok, pr);
+                                if (ln > 0) return ln;
+                            }
+                        }
+                        return 0;
+                    };
+                    int rt[kRestMaxChain]; float rp[kRestMaxChain];
+                    int rlen = lookup_ctx(ctx, 2, rt, rp);
+                    bool rest_used = false;
+                    if (rlen >= 2) {
+                        int match_u = -1;
+                        for (int u = 1; u <= (int)drafts.size(); u++) {
+                            if (tree_parent[u] == 0 && drafts[u - 1] == rt[0]) { match_u = u; break; }
+                        }
+                        if (match_u > 0) {
+                            int cur_p = match_u, cur_d = tree_depth[match_u];
+                            int grafted = 0;
+                            for (int j = 1; j < rlen && grafted < rest_maxlen && (int)drafts.size() < kcap; j++) {
+                                if (rp[j] < rest_p_min) break;
+                                int child = -1;
+                                for (int u = cur_p + 1; u <= (int)drafts.size(); u++) {
+                                    if (tree_parent[u] == cur_p && drafts[u - 1] == rt[j]) { child = u; break; }
+                                }
+                                if (child > 0) { cur_p = child; cur_d = tree_depth[child]; continue; }
+                                drafts.push_back(rt[j]);
+                                tree_parent.push_back(cur_p);
+                                cur_d++;
+                                tree_depth.push_back(cur_d);
+                                node_reach.push_back(node_reach[cur_p] * rp[j]);
+                                cur_p = (int)drafts.size();
+                                grafted++;
+                            }
+                            if (grafted > 0) { st.rest_hits++; st.rest_drafted += grafted; rest_used = true; }
+                        } else if (rp[0] >= rest_root_p && rlen >= 3 && (int)drafts.size() + 2 <= kcap) {
+                            int cur_p = 0, cur_d = 0, grafted = 0;
+                            for (int j = 0; j < rlen && grafted < rest_maxlen && (int)drafts.size() < kcap; j++) {
+                                if (j > 0 && rp[j] < rest_p_min) break;
+                                drafts.push_back(rt[j]);
+                                tree_parent.push_back(cur_p);
+                                cur_d++;
+                                tree_depth.push_back(cur_d);
+                                node_reach.push_back(node_reach[cur_p] * rp[j]);
+                                cur_p = (int)drafts.size();
+                                grafted++;
+                            }
+                            if (grafted > 0) { st.rest_hits++; st.rest_drafted += grafted; rest_used = true; }
+                        }
+                    }
+                    if (!rest_used) {
+                        std::vector<int> c2 = ctx;
+                        c2.push_back(drafts[0]);
+                        int rlen2 = lookup_ctx(c2, 3, rt, rp);
+                        if (rlen2 >= 2 && rp[0] >= rest_p_min) {
+                            int cur_p = 1, cur_d = 1, grafted = 0;
+                            for (int j = 0; j < rlen2 && grafted < rest_maxlen && (int)drafts.size() < kcap; j++) {
+                                if (rp[j] < rest_p_min) break;
+                                int child = -1;
+                                for (int u = cur_p + 1; u <= (int)drafts.size(); u++) {
+                                    if (tree_parent[u] == cur_p && drafts[u - 1] == rt[j]) { child = u; break; }
+                                }
+                                if (child > 0) { cur_p = child; cur_d = tree_depth[child]; continue; }
+                                drafts.push_back(rt[j]);
+                                tree_parent.push_back(cur_p);
+                                cur_d++;
+                                tree_depth.push_back(cur_d);
+                                node_reach.push_back(node_reach[cur_p] * rp[j]);
+                                cur_p = (int)drafts.size();
+                                grafted++;
+                            }
+                            if (grafted > 0) { st.rest_hits++; st.rest_drafted += grafted; }
+                        }
+                    }
+                }
+                if (q4_tree_ng_match > 0 && adapt_ngram >= 1 && !drafts.empty() && (int)drafts.size() < kcap && ngram_ema >= 0.4) {
+                    ngram_.index_upto(ctx, ctx.size() - 1);
+                    // Graft n-gram onto the deepest high-reach node along path 1 (or best leaf)
+                    int best_leaf = 1;
+                    for (int u = 2; u <= (int)drafts.size(); u++) {
+                        if (tree_depth[u] > tree_depth[best_leaf] || (tree_depth[u] == tree_depth[best_leaf] && node_reach[u] > node_reach[best_leaf])) best_leaf = u;
+                    }
+                    if (node_reach[best_leaf] >= q4_tree_ng_reach) {
+                        std::vector<int> path_toks;
+                        for (int cur = best_leaf; cur > 0; cur = tree_parent[cur]) path_toks.push_back(drafts[cur - 1]);
+                        std::vector<int> tmp_ctx = ctx;
+                        for (int i = (int)path_toks.size() - 1; i >= 0; i--) tmp_ctx.push_back(path_toks[i]);
+                        const int avail = std::min(q4_tree_ng_max, kcap - (int)drafts.size());
+                        if (avail >= 2) {
+                            std::vector<int> ext = ngram_.propose(tmp_ctx, avail, false, q4_tree_ng_match);
+                            if ((int)ext.size() >= 2) {
+                                int cur_p = best_leaf;
+                                int cur_d = tree_depth[best_leaf];
+                                tree_is_ng.resize(drafts.size() + 1, 0);
+                                for (int t : ext) {
+                                    drafts.push_back(t);
+                                    tree_parent.push_back(cur_p);
+                                    cur_d++;
+                                    tree_depth.push_back(cur_d);
+                                    node_reach.push_back(node_reach[cur_p] * 0.5f);
+                                    tree_is_ng.push_back(1);
+                                    cur_p = (int)drafts.size();
+                                    m_ng++;
+                                }
+                            }
+                        }
+                    }
+                }
+                bool has_branch = false;
+                for (int u = 1; u < (int)tree_parent.size(); u++) if (tree_parent[u] != u - 1) { has_branch = true; break; }
+                tree_mode = has_branch && !drafts.empty();
+                tree_reach = std::move(node_reach);
+            } else {
+            if (!ng_taken && m_mtp_k == 1 && h_e3_max > 0 && (int)drafts.size() < kcap) {
+                const auto tc0 = Clock::now();
+                eag_l3->catch_up(ctx, (int)ctx.size() - 2);
+                const auto td0 = Clock::now();
+                st.eagle3_catchup_s += secs(tc0, td0);
+                eag_l3->prime_first(ctx);
+                int prev_tok = drafts[0];
+                double cum_e3 = 1.0;
+                // HYBRID_E3_STOP_HEAD=1 (default OFF): cut the chain with the calibrated P(accept) of the stop head instead of the raw softmax p / cumulative p.
+                // Break-even (derived in v4/E3HDR_V2_DESIGN.md): an extra drafted token costs c_v (marginal MoE verify cost, measured 9.5 ms) + d (one draft step) and yields
+                // C_k (cumulative acceptance probability) tokens; it pays iff C_k > theta = (c_v + d) * R, R = committed tokens per ms. theta is fixed with EAGLE3_SH_CUM,
+                // otherwise computed from the running token rate (c_v: HYBRID_E3_CV_MS, default 9.5).
+                static const bool h_sh = lb::env_get("HYBRID_E3_STOP_HEAD") && std::atoi(lb::env_get("HYBRID_E3_STOP_HEAD")) != 0 && eag_l3->has_stop_head();
+                static const float h_sh_fixed = lb::env_get("EAGLE3_SH_CUM") ? (float)std::atof(lb::env_get("EAGLE3_SH_CUM")) : -1.f;
+                static const float h_sh_step = lb::env_get("EAGLE3_SH_STEP") ? (float)std::atof(lb::env_get("EAGLE3_SH_STEP")) : 0.f;   // optional floor on the per-step calibrated P
+                static const double h_cv_ms = lb::env_get("HYBRID_E3_CV_MS") ? std::atof(lb::env_get("HYBRID_E3_CV_MS")) : 9.5;
+                double sh_theta = 0.0;
+                if (h_sh) {
+                    double rate = 0.03;   // tokens per ms before there is a measurement
+                    const double el_ms = secs(t_dec0, Clock::now()) * 1000.0;
+                    if (st.generated_tokens >= 8 && el_ms > 1.0) rate = st.generated_tokens / el_ms;
+                    const double dms = st.eagle3_steps > 8 ? st.eagle3_draft_s * 1000.0 / (double)st.eagle3_steps : 0.5;
+                    sh_theta = h_sh_fixed >= 0.f ? (double)h_sh_fixed : std::clamp((h_cv_ms + dms) * rate, 0.10, 0.85);
+                    cum_e3 = md[0] >= 0 ? mcal[0][mb[0]] : 1.0;   // the EAGLE tokens only count when the MTP token before them is accepted as well
+                }
+                for (int s = 0; s < h_e3_max && (int)drafts.size() < kcap; s++) {
+                    float p_ej = 0.f;
+                    const int tok = eag_l3->next(prev_tok, &p_ej);
+                    st.eagle3_steps++;
+                    if (h_sh) {
+                        const float pa = eag_l3->stop_prob(s + 1);   // training step s+1: a chain step fed with a drafted token (step 0 = the real pair, which the MTP head replaces)
+                        cum_e3 *= (double)pa;
+                        if (pa < h_sh_step || cum_e3 < sh_theta) { st.adaptive_stop_passes++; break; }
+                    } else {
+                        cum_e3 *= (double)p_ej;
+                        if (p_ej < h_e3_stop || cum_e3 < h_e3_cum) { st.adaptive_stop_passes++; break; }
+                    }
+                    drafts.push_back(tok);
+                    prev_tok = tok;
+                    m_e3_k++;
+                }
+                st.eagle3_draft_s += secs(td0, Clock::now());
+            }
+
+            if (adapt_ngram >= 1 && (int)drafts.size() < kcap) {
+                ngram_.index_upto(ctx, ctx.size() - 1);
+                std::vector<int> tmp_ctx = ctx;
+                tmp_ctx.insert(tmp_ctx.end(), drafts.begin(), drafts.end());
+                const int avail = std::min(8, kcap - (int)drafts.size());
+                if (avail >= 2) {
+                    std::vector<int> ext = ng_ext(tmp_ctx, avail);
+                    if ((int)ext.size() >= 2) {
+                        for (int t : ext) drafts.push_back(t);
+                        m_ng = (int)ext.size();
+                    }
+                }
+            }
+            }
+        }
+        if (mtp_on && !hybrid_e3) {
             const int adapt_kbase = adapt_kbase_env >= 0 ? adapt_kbase_env : std::max(1, so.mtp_k);
             const int kcap_lim = (so.adaptive_draft && mtp_fixed < 0) ? adapt_kmax : (mtp_fixed >= 0 ? std::min(so.mtp_k, mtp_fixed) : so.mtp_k);
             const int kcap = std::max(0, std::min({kcap_lim, kMtpMax, kmax_total, room - 1, opt.max_new_tokens - st.generated_tokens - 1}));
@@ -577,7 +1026,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
                             tmp_ctx.insert(tmp_ctx.end(), drafts.begin(), drafts.end());
                             const int avail = std::min(8, kcap - k);
                             if (avail >= 2) {
-                                std::vector<int> ext = ngram_.propose(tmp_ctx, avail, false);
+                                std::vector<int> ext = ng_ext(tmp_ctx, avail);
                                 if ((int)ext.size() >= 2) {
                                     for (int t : ext) drafts.push_back(t);
                                     m_ng = (int)ext.size();
@@ -722,7 +1171,53 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
                 }
             }
         }
-        if (!chain_on && !rest_on && !mtp_on && Kc > 0) {
+        if (eag_l3 && !hybrid_e3) {
+            static const int e3_kmax = lb::env_get("EAGLE3_KMAX") ? std::clamp(std::atoi(lb::env_get("EAGLE3_KMAX")), 1, 14) : 10;
+            static const int e3_kbase = lb::env_get("EAGLE3_KBASE") ? std::clamp(std::atoi(lb::env_get("EAGLE3_KBASE")), 1, 14) : 6;
+            const int kcap = std::max(0, std::min({e3_kmax, 14, room - 1, opt.max_new_tokens - st.generated_tokens - 1}));
+            if (kcap > 0) {
+                const auto tc0 = Clock::now();
+                eag_l3->catch_up(ctx, (int)ctx.size() - 2);
+                const auto td0 = Clock::now();
+                st.eagle3_catchup_s += secs(tc0, td0);
+                int ed[16];
+                double cum = 1.0;
+                float prev_p1 = 1.0f, prev_dp = 1.0f;
+                for (int j = 0; j < kcap; j++) {
+                    if (j >= e3_kbase && !(prev_p1 >= adapt_push && prev_dp >= adapt_margin)) break;
+                    float p1 = 0.f;
+                    const int tok = (j == 0) ? eag_l3->first(ctx, &p1) : eag_l3->next(ed[j - 1], &p1);
+                    st.eagle3_steps++;
+                    const float dp = p1 - eag_l3->second_p();
+                    cum *= (double)p1;
+                    if (p1 < adapt_stop || cum < adapt_cum) { st.adaptive_stop_passes++; break; }
+                    if (j >= e3_kbase) {
+                        if (!(p1 >= adapt_push && dp >= adapt_margin)) break;
+                        if (j == e3_kbase) st.adaptive_push_passes++;
+                    }
+                    ed[j] = tok;
+                    drafts.push_back(tok);
+                    prev_p1 = p1;
+                    prev_dp = dp;
+                }
+                st.eagle3_draft_s += secs(td0, Clock::now());
+            }
+            m_e3_k = (int)drafts.size();
+            if (adapt_ngram >= 1 && m_e3_k < kcap) {
+                ngram_.index_upto(ctx, ctx.size() - 1);
+                std::vector<int> tmp_ctx = ctx;
+                tmp_ctx.insert(tmp_ctx.end(), drafts.begin(), drafts.end());
+                const int avail = std::min(8, kcap - m_e3_k);
+                if (avail >= 2) {
+                    std::vector<int> ext = ng_ext(tmp_ctx, avail);
+                    if ((int)ext.size() >= 2) {
+                        for (int t : ext) drafts.push_back(t);
+                        m_ng = (int)ext.size();
+                    }
+                }
+            }
+        }
+        if (!chain_on && !rest_on && !mtp_on && !eag_l3 && Kc > 0) {
             // ---- Stage A: n-gram lookahead
             if (so.ngram) {
                 ngram_.index_upto(ctx, ctx.size() - 1);
@@ -762,15 +1257,35 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
         }
 
         // ---- Stage C: batched verify through the full model
+        static const bool tree_selftest = lb::env_get("TREE_SELFTEST") && std::atoi(lb::env_get("TREE_SELFTEST")) != 0;
+        if (tree_selftest && !tree_mode && greedy && room >= 7 && opt.max_new_tokens - st.generated_tokens >= 7) {
+            const int d1 = !drafts.empty() ? drafts[0] : (md[0] >= 0 ? md[0] : 100);
+            const int d2 = (d1_alt1 >= 0 && d1_alt1 != d1) ? d1_alt1 : ((d1 + 1) % V);
+            const int d3 = drafts.size() >= 2 ? drafts[1] : 101;
+            drafts = {d1, d2, d3, 102, 103};
+            tree_parent = {-1, 0, 0, 1, 1, 2};
+            tree_depth = {0, 1, 1, 2, 2, 2};
+            tree_mode = true;
+        }
         const int Kd = (int)drafts.size();
         std::vector<int> in;
         in.push_back(last);
         in.insert(in.end(), drafts.begin(), drafts.end());
         std::vector<int> cand_ids(std::max(Kd + 1, kRestMaxChain + 1), -1);
-        for (int i = 0; i < Kd; i++) cand_ids[i] = drafts[i];   // cand[t] = the draft that position t must reproduce (last position: none)
+        if (tree_mode) {
+            for (int u = 1; u < Kd + 1; u++) {
+                const int p_idx = tree_parent[u];
+                if (p_idx >= 0 && cand_ids[p_idx] < 0) cand_ids[p_idx] = in[u];
+            }
+        } else {
+            for (int i = 0; i < Kd; i++) cand_ids[i] = drafts[i];   // cand[t] = the draft that position t must reproduce (last position: none)
+        }
         ForwardOpts vo; vo.draft = false; vo.use_res = true; vo.logits_from = 0; vo.greedy = greedy; vo.screen_ok = screen_ok;
+        if (tree_mode) { vo.tree_parent = tree_parent.data(); vo.tree_depth = tree_depth.data(); }
         std::vector<int> greedy_ids(Kd + 1, -1);
         if (greedy) vo.greedy_argmax = greedy_ids.data();
+        const bool hf_prev = m_.capture_h_final;
+        if (eps_probe && greedy) { m_.capture_h_final = true; m_.h_final_rows.clear(); }   // cleared: a pass that captures nothing gives NaN gaps, not stale ones
         const auto t_f0 = Clock::now();
         if (rest_on || (mtp_on && Kd > 0) || (aco.unionh && lookup_greedy && Kd > 0)) { vo.union_head = true; vo.head_cand = drafts.empty() ? nullptr : cand_ids.data(); }   // union head: one shared screened scan for all T positions (needs --screen-head)
         std::vector<uint64_t> alt_mask;
@@ -786,14 +1301,16 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
         } else if (tree_audit && mtp_on) {
             m_.set_tree_capture(true);
         }
-        if (mtp_on && Kd >= 1 && !l_used) {
+        if (hybrid_e3 && !tree_reach.empty()) {
+            m_.set_verify_reach(tree_reach.data(), (int)tree_reach.size());
+        } else if (mtp_on && Kd >= 1 && !l_used) {
             float reach[kMtpMax + 2];
             reach[0] = 1.0f;
             for (int i = 0; i < Kd && i < kMtpMax; i++) reach[i + 1] = reach[i] * std::clamp(mp[i], 0.f, 1.f);
             m_.set_verify_reach(reach, std::min(Kd, kMtpMax) + 1);
         }
         m_.forward(in.data(), Kd + 1, n, vo, logits.data());
-        if (mtp_on && Kd >= 1 && !l_used) m_.set_verify_reach(nullptr, 0);
+        if ((hybrid_e3 && !tree_reach.empty()) || (mtp_on && Kd >= 1 && !l_used)) m_.set_verify_reach(nullptr, 0);
         if (mtp_drift && mtp_on && md_passes > 0) {
         std::fprintf(stderr, "MTP_DRIFT {\"passes\":%ld,\"avg_k\":%.3f,\"pred_acc_p\":%.3f,\"act_acc_p\":%.3f,\"d1_pct\":%.1f,\"d2_pct\":%.1f,\"d3_pct\":%.1f,\"miss_tot\":%ld,\"miss_r2_pct\":%.1f}\n",
                      md_passes, md_k_sum / md_passes, md_pred_acc / md_passes, md_actual_acc / md_passes,
@@ -843,12 +1360,53 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
         std::vector<int> emit;
         int accepted = 0;
         bool rejected = false;
+        if (tree_mode) {
+            int cur = 0;
+            win_path.push_back(0);
+            while (true) {
+                const float* L = &logits[(size_t)cur * V];
+                const int tgt = (greedy_ids[cur] >= 0) ? greedy_ids[cur] : argmax(L, V);
+                int next_node = -1;
+                for (int u = cur + 1; u < Kd + 1; u++) {
+                    if (tree_parent[u] == cur && in[u] == tgt) { next_node = u; break; }
+                }
+                if (next_node >= 0) {
+                    accepted++;
+                    emit.push_back(tgt);
+                    win_path.push_back(next_node);
+                    cur = next_node;
+                } else {
+                    emit.push_back(tgt);
+                    break;
+                }
+            }
+            m_.hyb_commit_path(win_path.data(), (int)win_path.size());
+        } else {
         for (int i = 0; i < Kd; i++) {
             const float* L = &logits[(size_t)i * V];
             const int d = drafts[i];
             if (greedy) {
                 int tgt = (greedy_ids[i] >= 0) ? greedy_ids[i] : argmax(L, V);
                 if (tgt == d) { accepted++; emit.push_back(d); continue; }
+                if (eps_probe) {
+                    const float gap = m_.exact_logit(i, tgt) - m_.exact_logit(i, d);
+                    eps_mismatch++;
+                    if (std::isnan(gap)) eps_nan++;
+                    else {
+                        int b = 0;
+                        while (b < kEpsEdges && gap >= kEpsEdge[b]) b++;
+                        eps_hist[b]++;
+                    }
+                    if (acc_eps > 0.f && gap <= acc_eps) {   // NaN compares false: never accepts without exact logits
+                        // an eps accept must neither end the reply early (d = stop) nor run past the model's own end (t* = stop)
+                        if (is_stop(d) || is_stop(tgt)) eps_stop_blocked++;
+                        else {
+                            accepted++; emit.push_back(d); eps_n++;
+                            eps_gap_sum += std::max(0.f, gap); eps_gap_max = std::max(eps_gap_max, (double)gap); if (gap < 0.f) eps_neg++;
+                            continue;
+                        }
+                    }
+                }
                 emit.push_back(tgt);
                 rejected = true;
                 break;
@@ -872,13 +1430,15 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
             rejected = true;
             break;
         }
-        if (!rejected) {
+        if (!tree_mode && !rejected) {
             const float* L = &logits[(size_t)Kd * V];
             int bonus;
             if (greedy) bonus = (greedy_ids[Kd] >= 0) ? greedy_ids[Kd] : argmax(L, V);
             else { sampling_probs(L, V, opt.sampling, p); bonus = sample_from(p, rng); }
             emit.push_back(bonus);
         }
+        }
+        m_.capture_h_final = hf_prev;
         if (eag) {
             eag->push_aux(m_.aux_rows.data(), accepted + 1);   // rows of the committed positions n .. n+accepted
             if (e_comp > 0) {
@@ -897,8 +1457,34 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
                 if (e_src) { e_used++; e_drafted += Kd; e_accepted += accepted; }
             }
         }
+        if (eag_l3) {
+            if (tree_mode) {
+                for (int idx : win_path) eag_l3->push_aux(m_.aux_rows.data() + (size_t)idx * (3 * H), 1);
+            } else {
+                eag_l3->push_aux(m_.aux_rows.data(), accepted + 1);
+            }
+            st.eagle3_drafted += m_e3_k;
+            const int e3_acc_pass = tree_mode
+                ? [&]() { int c = 0; for (int j = 1; j <= accepted; j++) if (win_path[j] >= (int)tree_is_ng.size() || !tree_is_ng[win_path[j]]) c++; return std::clamp(c - m_mtp_k, 0, m_e3_k); }()
+                : std::clamp(accepted - m_mtp_k, 0, m_e3_k);
+            st.eagle3_accepted += e3_acc_pass;
+            if (m_e3_k > 0) e3_ema = 0.80 * e3_ema + 0.20 * ((double)e3_acc_pass / m_e3_k);
+        }
         st.accepted += accepted;
-        st.ngram_accepted += (so.adaptive_draft && m_ng > 0) ? std::max(0, accepted - m_mtp_k) : std::min(accepted, m_ng);
+        int ng_acc_actual = 0;
+        if (eag_l3 && m_ng > 0) {
+            if (tree_mode) {
+                for (int j = 1; j <= accepted; j++) {
+                    if (win_path[j] < (int)tree_is_ng.size() && tree_is_ng[win_path[j]]) ng_acc_actual++;
+                }
+            } else {
+                ng_acc_actual = std::max(0, accepted - m_mtp_k - m_e3_k);
+            }
+            st.ngram_accepted += ng_acc_actual;
+        } else {
+            ng_acc_actual = (so.adaptive_draft && m_ng > 0) ? std::max(0, accepted - m_mtp_k) : std::min(accepted, m_ng);
+            st.ngram_accepted += ng_acc_actual;
+        }
         if (mtp_drift && mtp_on && Kd >= 1 && !emit.empty()) {
             md_passes++;
             md_k_sum += Kd;
@@ -944,11 +1530,25 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
         if (mtp_on) {   // rows 0..accepted of the verify pass are real positions n..n+accepted: queue them as MTP entries (next token = emit[j])
             if (mstart + (int)mt.size() != n) fail("MTP: pending entries out of sync");
             const float* xr = m_.resid_buf();
-            mh.insert(mh.end(), xr, xr + (size_t)(accepted + 1) * RH);
+            if (tree_mode) {
+                for (int j = 0; j <= accepted; j++) {
+                    const int idx = win_path[j];
+                    mh.insert(mh.end(), xr + (size_t)idx * RH, xr + (size_t)(idx + 1) * RH);
+                }
+            } else {
+                mh.insert(mh.end(), xr, xr + (size_t)(accepted + 1) * RH);
+            }
             for (int j = 0; j <= accepted; j++) mt.push_back(emit[j]);
-            for (int j = 0; j < kMtpMax && Kd > j && (j == 0 || accepted >= j); j++) {
-                st.mtp_drafted[j]++;
-                if (accepted > j) st.mtp_accepted[j]++;
+            if (hybrid_e3) {
+                if (m_mtp_k > 0) {
+                    st.mtp_drafted[0]++;
+                    if (accepted >= 1) st.mtp_accepted[0]++;
+                }
+            } else {
+                for (int j = 0; j < kMtpMax && Kd > j && (j == 0 || accepted >= j); j++) {
+                    st.mtp_drafted[j]++;
+                    if (accepted > j) st.mtp_accepted[j]++;
+                }
             }
             // shadow calibration: emit[j] is the true token after position n + j - 1 when all earlier steps matched
             for (int j = 0; j < kMtpMax && md[j] >= 0 && j < (int)emit.size(); j++) {
@@ -1026,7 +1626,12 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
                 if (ema > 0.80 && K < so.k_max) K++;
                 else if (ema < 0.45 && K > so.k_min) K--;
             }
-            if (m_ng > 0) ngram_ema = 0.7 * ngram_ema + 0.3 * ((double)std::min(accepted, m_ng) / m_ng);
+            if (ng_trace && m_ng > 0) std::fprintf(stderr, "NGT match=%d ng=%d before=%d accepted=%d ng_acc=%d ema=%.3f\n", ng_ml, m_ng, Kd - m_ng, accepted, ng_acc_actual, ngram_ema);
+            if (m_ng > 0) {
+                static const double q4_tree_ng_miss_decay = lb::env_get("Q4_TREE_NG_MISS_DECAY") ? std::atof(lb::env_get("Q4_TREE_NG_MISS_DECAY")) : 0.7;
+                ng_last_hits = ng_acc_actual;
+                ngram_ema = (ng_acc_actual == 0) ? (q4_tree_ng_miss_decay * ngram_ema) : (0.7 * ngram_ema + 0.3 * ((double)ng_acc_actual / m_ng));
+            }
         }
     }
     if (rest_on && rest_trace) {
@@ -1060,6 +1665,10 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
                      ta_ov_n ? ta_jacc_sum / ta_ov_n : 0.0, ta_ov_n ? ta_uniq_base_sum / ta_ov_n : 0.0,
                      ta_ov_n ? ta_duniq_alt_sum / ta_ov_n : 0.0, ta_ov_n ? ta_duniq_chain_sum / ta_ov_n : 0.0);
     }
+    if (eag_l3) {
+        m_.aux_layers.clear();
+        eag_l3->set_history(ctx);
+    }
     if (eag) {
         if (r3_vgate >= 0.f) std::fprintf(stderr, "[eagle] vocabulary gate %.2f: %ld drafter steps skipped\n", r3_vgate, r3_vskip);
         std::fprintf(stderr, "[eagle] verify_passes=%d draft_passes=%ld used=%ld drafted=%ld accepted=%ld steps=%ld step_ms=%.2f catchup_ms=%.1f d=%.3f base_ms=%.1f lookup_strong=%ld off_periods=%ld\n",
@@ -1073,6 +1682,17 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
     committed_.assign(ctx.begin(), ctx.begin() + std::min<size_t>(ctx.size() - 1, (size_t)kv.len));
     st.decode_s = secs(t_dec0, Clock::now());
     dg_finish(st.decode_s * 1000.0, st.generated_tokens, (int)st.verify_passes);
+    if (eps_probe || lb::env_get("ACCEPT_EPS")) {
+        std::fprintf(stderr, "EPS_STATS eps=%.3f emitted=%d accepted=%d drafted=%d via_eps=%ld gap_sum=%.5f gap_max=%.4f neg=%ld mismatches=%ld nan=%ld stop_blocked=%ld\n",
+                     acc_eps, (int)st.generated_tokens, (int)st.accepted, (int)st.drafted, eps_n, eps_gap_sum, eps_gap_max, eps_neg, eps_mismatch, eps_nan, eps_stop_blocked);
+        if (eps_probe) {
+            std::fprintf(stderr, "EPS_HIST eps=%.3f edges=", acc_eps);
+            for (int i = 0; i < kEpsEdges; i++) std::fprintf(stderr, "%s%g", i ? "," : "", kEpsEdge[i]);
+            std::fprintf(stderr, " counts=");
+            for (int i = 0; i <= kEpsEdges; i++) std::fprintf(stderr, "%s%ld", i ? "," : "", eps_hist[i]);
+            std::fprintf(stderr, "\n");
+        }
+    }
     st.tokens_per_s = st.decode_s > 0 ? st.generated_tokens / st.decode_s : 0;
     st.head_screened = (int)(m_.head_screened_calls - scr0); st.head_full = (int)(m_.head_full_calls - full0);
     return st;

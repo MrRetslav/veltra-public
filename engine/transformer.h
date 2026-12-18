@@ -1,5 +1,6 @@
 // Llama/Qwen2/Qwen3 transformer built from LittleBitLinear layers + compressed INT8 KV cache.
 #pragma once
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -80,6 +81,11 @@ struct DnLayerState {
     int cur = 0;
     // log of the pending chain (T <= kDnLogMax): replay of the first n tokens after a partial accept
     AlignedVec<float> lx, lk, ld, la;   // pre-conv qkv [T][C], normalised k [T][KH*dk], delta [T][VH*dv], decay a [T][VH]
+    // Lazy rollback (HCW_LAZY): after a partial accept the replay of the first lazy_n logged tokens is NOT done at commit time. The base state stays in S16[cur ^ 1]
+    // (cur has already been flipped) and the saved copy of the log (rk/rd/ra, same layout as lk/ld/la) is replayed IN PLACE inside the next DeltaNet forward,
+    // right before that head's chain, so the state is read and written once instead of twice.
+    int lazy_n = 0;
+    AlignedVec<float> rk, rd, ra;
 };
 
 // KV cache for one sequence. Keys are stored AFTER RoPE (so cached keys never need re-rotation);
@@ -203,6 +209,8 @@ struct ForwardOpts {
     bool union_head = false;
     const int* head_cand = nullptr;
     int* greedy_argmax = nullptr;  // optional [Tl]: when greedy && screen1_on_, fills exact argmax ids directly without writing Tl*V logits
+    const int* tree_parent = nullptr;  // optional [T]: tree_parent[0] = -1, tree_parent[t] in [0, t-1]
+    const int* tree_depth = nullptr;   // optional [T]: tree_depth[0] = 0, tree_depth[t] = depth[parent[t]] + 1
 };
 
 // Weight-stationary batched decode (engine/batch_forward.cpp): one pass over the weights for T tokens of independent streams (or of several consecutive
@@ -288,8 +296,21 @@ public:
     // [T][aux_layers.size()][H] (read-only side copy, no effect on the computation).
     std::vector<int> aux_layers;
     std::vector<float> aux_rows;
+    bool capture_h_final = false;
+    // lab: exact output logit of one token for row `row` of the last captured h_final (int8 head only; NaN if unavailable)
+    float exact_logit(int row, int tok) const {
+        const int H = cfg_.hidden_size;
+        if (row < 0 || (size_t)(row + 1) * H > h_final_rows.size() || !out_w_ || out_w_->dtype != DT_I8) return std::nanf("");
+        const float* h = &h_final_rows[(size_t)row * H];
+        const int8_t* r = (const int8_t*)out_w_->data + (size_t)tok * H;
+        float s = 0.f;
+        for (int i = 0; i < H; i++) s += h[i] * (float)r[i];
+        return s * (out_scale_f_.empty() ? 1.f : out_scale_f_[tok]);
+    }
+    std::vector<float> h_final_rows;
     int hidden_size() const { return cfg_.hidden_size; }
     void embed_row(int id, float* dst) const;
+    void lm_head_row(int id, float* dst) const;
     std::vector<float> probe_x;
     void probe_logits(const float* x, int mode, float* logits);
     // Turbo MoE routing (decode T=1; opt-in, default off = strict top-k, bit-identical): keep expert j (j >= min_k) only while p[j] >= alpha * p[0]
@@ -368,6 +389,7 @@ public:
     void set_tree_capture(bool on) { tree_capture_ = on; if (!on) tree_tok_mask_.clear(); }
     const std::vector<uint64_t>& tree_tok_mask() const { return tree_tok_mask_; }
     void set_verify_reach(const float* reach, int n) { if (reach && n > 0) verify_reach_.assign(reach, reach + n); else verify_reach_.clear(); }
+    void hyb_commit_path(const int* path, int n_keep);
     const float* resid_buf() const { return cfg_.has_hc() ? hyper_x_.data() : x_.data(); }    // pre output-norm hidden rows of every token of the last forward()
     int resid_dim() const { return cfg_.has_hc() ? cfg_.hc_count * cfg_.hidden_size : cfg_.hidden_size; }
     const std::vector<float>& mtp_last_logits_debug() const { return mtp_tmp_; }
@@ -427,7 +449,11 @@ private:
     bool tree_capture_ = false;
     std::vector<uint64_t> tree_tok_mask_;
     std::vector<float> verify_reach_;
+    bool tree_active_ = false;
+    std::vector<int> tree_parent_, tree_depth_;
     void hyb_begin(int start, int T, const ForwardOpts& o);          // commit / roll back the pending DeltaNet chain so that the state is at `start`
+    void hyb_lazy_flush(int l);                                     // eager replay of a pending lazy rollback of layer l (S16[cur^1] -> S16[cur])
+    void hyb_lazy_flush_all();
     void hyb_commit(int n);                                         // keep the first n tokens of the pending chain (n == pend_T: just swap the buffers)
     void hyb_mixer(int layer, int T, int start, bool use_res);      // h_ (normed) -> x_ += mixer output, for a DeltaNet or a gated full-attention layer
     void hyb_deltanet(int layer, int T, bool use_res, DnLayerState* st_in = nullptr,
@@ -438,6 +464,11 @@ private:
     void hyb_shared_expert(const LayerWeights& w, int T, bool use_res);   // o_ += sigmoid(h_ . sh_router) * shared_expert(h_)
     void hyb_hc_pre(const LayerWeights::HcWeights& hc, const float* hyper, int T, bool use_res, float* mixed_out, float* inj_out);
     void hyb_hc_inject(float* hyper, const float* sub_out, const float* inj, int T);
+    // F5: the inject that is immediately followed by an hc_pre on the same rows may be deferred into that pre's (fused) row hook; `allow` = the caller guarantees
+    // nothing reads hyper_x_ in between. hyb_hc_pre applies or flushes a pending inject before doing anything else.
+    void hyb_hc_inject_defer(float* hyper, const float* sub_out, const float* inj, int T, bool allow);
+    void hyb_hc_flush_pending();
+    struct HcPending { bool on = false; float* hyper = nullptr; const float* sub = nullptr; int T = 0; float inj[256]; } hc_pend_;
     void hyb_ple(int l, const int* tokens, int T, bool use_res, float* hyper = nullptr, PleLayerState* ple = nullptr);
     void attention_qsa(int layer, const float* q, const float* iq, int T, int start, float* out);
     bool hybrid_ = false;
@@ -458,6 +489,7 @@ private:
     int rope_half_ = 0;
     std::vector<float> hy_qkv_, hy_z_, hy_ab_, hy_qn_, hy_kn_, hy_y_, hy_delta_, hy_a_, hy_qg_, hy_gate_, hy_sg_, hy_su_, hy_st_, hy_sy_, hy_o_;
     void attention(int layer, const float* q, int T, int start, float* out);
+    void attention_tree(int layer, const float* q, int T, int start, float* out);
     void attention_gqa(int layer, const float* q, int T, int start, float* out);
     bool attn_force_old_ = false;      // debug (LB_ATTN_CHECK): run the old kernel inside attention()
     std::vector<float> attn_part_;     // split-chunk attention partials

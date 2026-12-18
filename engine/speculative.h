@@ -33,6 +33,7 @@ public:
     // stores 3/4-grams; the true length is measured backwards from the match).  Used to avoid a long
     // verify pass on prose, where a 4-gram match does not imply a reliable continuation.
     std::vector<int> propose(const std::vector<int>& ctx, int max_len, bool allow3, int min_match = 0);
+    int last_match() const { return match_; }     // true suffix-match length of that match (<= 64, 0 = none)
     int last_period() const { return period_; }   // S - e of the match used by the last propose() (0 = none)
     // Make all grams that END at positions <= limit available for later lookups.
     void index_upto(const std::vector<int>& ctx, size_t limit);
@@ -45,6 +46,7 @@ private:
     std::unordered_map<uint64_t, int> map3_, map4_;   // gram hash -> end index (next token position)
     size_t indexed_ = 0;                              // grams ending at e <= indexed_ are inserted
     int period_ = 0;                                  // S - e of the last returned match
+    int match_ = 0;
 };
 
 struct SpecResult {

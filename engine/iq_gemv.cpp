@@ -304,13 +304,17 @@ IQ_AVX2 static void iq_pass(const QkView& v, const int8_t* q, size_t qs, int e0,
 template <int TYPE>
 IQ_AVX2 static void iq_type(const QkView& v, const int8_t* q, size_t qs, int E, float* yE, size_t yst, int g0, int g1, const float* ss) {
     for (int e0 = 0; e0 < E;) {
-        const int tg = std::min(4, E - e0);
-        if (dgs().on) { __atomic_fetch_add(&dgs().iq_calls[(TYPE >= 3 ? TYPE - 3 : 0)][tg], 1L, __ATOMIC_RELAXED); __atomic_fetch_add(&dgs().iq_rows[(TYPE >= 3 ? TYPE - 3 : 0)][tg], (long)(g1 - g0) * 4, __ATOMIC_RELAXED); }
+        const int tg = std::min(8, E - e0);
+        if (dgs().on) { const int dgtg = std::min(4, tg); __atomic_fetch_add(&dgs().iq_calls[(TYPE >= 3 ? TYPE - 3 : 0)][dgtg], 1L, __ATOMIC_RELAXED); __atomic_fetch_add(&dgs().iq_rows[(TYPE >= 3 ? TYPE - 3 : 0)][dgtg], (long)(g1 - g0) * 4, __ATOMIC_RELAXED); }
         switch (tg) {
             case 1: iq_pass<TYPE, 1>(v, q, qs, e0, yE, yst, g0, g1, ss); break;
             case 2: iq_pass<TYPE, 2>(v, q, qs, e0, yE, yst, g0, g1, ss); break;
             case 3: iq_pass<TYPE, 3>(v, q, qs, e0, yE, yst, g0, g1, ss); break;
-            default: iq_pass<TYPE, 4>(v, q, qs, e0, yE, yst, g0, g1, ss); break;
+            case 4: iq_pass<TYPE, 4>(v, q, qs, e0, yE, yst, g0, g1, ss); break;
+            case 5: iq_pass<TYPE, 5>(v, q, qs, e0, yE, yst, g0, g1, ss); break;
+            case 6: iq_pass<TYPE, 6>(v, q, qs, e0, yE, yst, g0, g1, ss); break;
+            case 7: iq_pass<TYPE, 7>(v, q, qs, e0, yE, yst, g0, g1, ss); break;
+            default: iq_pass<TYPE, 8>(v, q, qs, e0, yE, yst, g0, g1, ss); break;
         }
         e0 += tg;
     }

@@ -73,6 +73,7 @@ struct SpecOptions {
     int mtp_k = 2;             // maximum MTP drafts per verify pass (verify T <= 4 when --mtp-k 3); the byte accountant picks 0..mtp_k per pass
     std::string profile_drafter;   // --profile-drafter PATH: log per-draft-step JSONL telemetry
     bool adaptive_draft = false;   // --adaptive-draft: model-agnostic dynamic Early-Stop + Deep-Push
+    std::string eagle3_draft;      // --eagle3-draft PATH: L3-resident EAGLE-3 drafter (.e3 / .egl)
 };
 
 inline float ModelConfig::attention_scale() const { return attn_scale > 0.f ? attn_scale : 1.0f / std::sqrt((float)head_dim); }
@@ -110,6 +111,9 @@ struct GenStats {
     double mtp_s = 0;                                       // time in MTP steps (prompt + decode)
     long long unique_experts_total = 0;                     // total unique MoE experts loaded across decode verify passes
     int adaptive_push_passes = 0, adaptive_stop_passes = 0; // --adaptive-draft telemetry
+    double eagle3_draft_s = 0, eagle3_catchup_s = 0;        // --eagle3-draft timing
+    long eagle3_steps = 0;                                  // --eagle3-draft steps
+    int eagle3_drafted = 0, eagle3_accepted = 0;            // --eagle3-draft counts
     std::string finish_reason;                              // "stop" | "length" | "cancelled"
     // test-time search (search_branches == 0: off). generated_tokens / tokens_per_s describe the returned (winning) answer.
     int search_branches = 0, search_valid = 0, search_pruned = 0, search_winner = 0;
