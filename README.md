@@ -172,6 +172,19 @@ VELTRA_Q4_TREE_NG_MATCH=3 VELTRA_Q4_TREE_NG_REACH=0.0 \
 
 </details>
 
+#### EAGLE-3 Drafter Download (Qwen4-35B-A3B)
+
+- **Repository:** [mrretslav/veltra-qwen4-35b-a3b-eagle3-v5](https://huggingface.co/mrretslav/veltra-qwen4-35b-a3b-eagle3-v5) (`37,314,690` bytes / `37.31 MB`, drafter only — base `Qwen4-35B-A3B` `.lbt`/`.vlt` required separately)
+- **SHA-256:** `cd917009d2a56dd20f00fe7354782bb4a3ef0a67d64b10ac61263f7a8659ec3d`
+- **Download & flag:**
+
+```sh
+curl -L -o qwen4_eagle3_v5_d_v32768_i2560.e3 \
+  https://huggingface.co/mrretslav/veltra-qwen4-35b-a3b-eagle3-v5/resolve/main/qwen4_eagle3_v5_d_v32768_i2560.e3
+# Pass to veltra-gen with:
+--eagle3-draft qwen4_eagle3_v5_d_v32768_i2560.e3
+```
+
 ---
 
 ### 2. Qwen3.6-35B-A3B (`11.44 GiB` GGUF vs. `11.90 GiB` `.vlt`, 12 Cores)
