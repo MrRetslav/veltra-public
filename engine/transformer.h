@@ -205,6 +205,10 @@ struct ForwardOpts {
     int logits_from = 0;              // compute logits for token indices >= logits_from (T => none)
     bool greedy = false;              // only the argmax of the logits is used: allows the exact 2-stage head
     bool screen_ok = true;            // false: never use the probabilistic 4-bit screened head (--screen-head) for this forward (any sampling request)
+    // VELTRA_SAMP_SCREEN: sampling may use the screened head - surviving rows get exact int8
+    // logits, excluded rows -inf (sampling sees the distribution over the support; it distorts only
+    // around the rejected mass - measurable via same-seed agreement).
+    bool screen_sampling = false;
     // REST union head (greedy verify passes only, needs --screen-head and screen_ok): the T <= 16 logits rows share ONE 4-bit scan of the head (the 256-row chunk stays in
     // L2 across the tokens) instead of streaming the full int8 head; head_cand[t] (or -1) is the drafted token whose exact score lifts the pruning threshold of position t.
     bool union_head = false;
@@ -381,6 +385,10 @@ public:
     // rng/sp/q_out (VELTRA_MTP_SAMP=2): sample the draft from the MTP distribution over the draft
     // vocab (temperature/top-k/top-p like the target request) and write q back SPARSE to *q_out
     // (leaving n=0 = argmax/one-hot as before).
+    bool head_screen_ready() const { return screen_head_; }   // --screen-head gebaut (4-bit/2-bit-Kopien existieren)
+    // rng/sp/q_out (VELTRA_MTP_SAMP=2): sample the draft from the MTP distribution over the draft
+    // vocab (temperature/top-k/top-p like the target request) and write q back SPARSE to *q_out
+    // (leaving n=0 = argmax/one-hot as before).
     int mtp_step(const float* hid, const int* next, int T, int start, int hnorm, bool draft, float* out_hidden,
                  std::mt19937_64* rng = nullptr, const SamplingParams* sp = nullptr, MtpQ* q_out = nullptr);
     void set_mtp_extra(const std::vector<int>& ids) {
@@ -441,6 +449,7 @@ private:
     float screen_sg() const { return screen_bits_ == 2 ? screen_sigma2 : screen_sigma; }
     bool screen_head_ = false;
     bool lm_head_screen_ok_ = true;   // from ForwardOpts::screen_ok of the running forward
+    bool lm_head_screen_sample_ = false;   // VELTRA_SAMP_SCREEN: screening allowed for this (sampling) forward
     float* screen_est_out_ = nullptr; // probe only: lm_head_screen() copies the raw 4-bit scores here and returns
     int* lm_head_argmax_ = nullptr;
     void probe_capture(int l, int T);

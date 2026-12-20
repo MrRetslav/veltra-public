@@ -2171,11 +2171,11 @@ void Transformer::lm_head(const float* hidden, int Tl, float* logits) {
         for (int t0 = 0; t0 < Tl; t0 += 16) lm_head_exact(hidden + (size_t)t0 * H, std::min(16, Tl - t0), logits + (size_t)t0 * V);
         return;
     }
-    if (screen_head_ && Tl == 1) {   // screening is probabilistic and only valid for argmax decoding: ForwardOpts::screen_ok / greedy gate it per request
-        if (lm_head_screen_ok_ && (head_mode == 3 || (head_mode < 0 && lm_head_exact_ && !lm_head_draft_))) { head_screened_calls++; lm_head_screen(hidden, logits); return; }
+    if (screen_head_ && Tl == 1) {   // screening is probabilistic; under sampling only via ForwardOpts::screen_sampling (VELTRA_SAMP_SCREEN)
+        if ((lm_head_screen_ok_ || lm_head_screen_sample_) && (head_mode == 3 || (head_mode < 0 && !lm_head_draft_ && (lm_head_exact_ || lm_head_screen_sample_)))) { head_screened_calls++; lm_head_screen(hidden, logits); return; }
         head_full_calls++;
     }
-    if (screen_head_ && union_head_ && Tl > 1 && Tl <= 16 && lm_head_screen_ok_ && !screen_est_out_ && (head_mode == 3 || (head_mode < 0 && lm_head_exact_ && !lm_head_draft_))) {
+    if (screen_head_ && union_head_ && Tl > 1 && Tl <= 16 && (lm_head_screen_ok_ || lm_head_screen_sample_) && !screen_est_out_ && (head_mode == 3 || (head_mode < 0 && !lm_head_draft_ && (lm_head_exact_ || lm_head_screen_sample_)))) {
         head_screened_calls++;
         lm_head_screen_multi(hidden, Tl, head_cand_, logits);
         return;
@@ -2504,6 +2504,7 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
         lm_head_draft_ = o.draft && !draft_vocab_.empty() && out_w_->dtype != DT_I8;
         lm_head_exact_ = o.greedy && !o.draft && head_vocab_.empty();
         lm_head_screen_ok_ = o.screen_ok;
+        lm_head_screen_sample_ = o.screen_sampling && !o.draft;   // VELTRA_SAMP_SCREEN: screened head enabled for this (sampling) forward
         union_head_ = o.union_head; head_cand_ = o.head_cand;
         lm_head_argmax_ = (o.greedy && o.greedy_argmax) ? o.greedy_argmax : nullptr;
         { PfScope pf(PF_HEAD); ProfScope ps(5); lm_head(h_.data(), Tl, logits); }
@@ -2512,6 +2513,7 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
         lm_head_draft_ = false;
         lm_head_exact_ = false;
         lm_head_screen_ok_ = true;
+        lm_head_screen_sample_ = false;
     }
     tree_active_ = false;
 }

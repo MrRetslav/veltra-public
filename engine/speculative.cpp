@@ -49,6 +49,7 @@ void sampling_probs(const float* logits, int V, const SamplingParams& sp, std::v
     const float inv_t = 1.f / sp.temperature;
     float m = logits[0];
     for (int i = 1; i < V; i++) m = std::max(m, logits[i]);
+            if (m == -INFINITY) { out[0] = 1.f; return; }   // empty screen support (unexpected): deterministic instead of NaN
     // top-k threshold
     float thresh = -INFINITY;
     if (sp.top_k > 0 && sp.top_k < V) {
@@ -168,6 +169,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
     // draft from the MTP distribution and carry its q into the acceptance min(1, p/q) (higher acceptance at T>0).
     static const int mtp_samp_mode = lb::env_get("MTP_SAMP") ? std::atoi(lb::env_get("MTP_SAMP")) : 0;   // env is VELTRA_MTP_SAMP (env_get adds the VELTRA_ prefix itself)
     const bool mtp_samp = mtp_samp_mode > 0 && !greedy;
+    static const bool samp_screen = lb::env_get("SAMP_SCREEN") && std::atoi(lb::env_get("SAMP_SCREEN")) != 0;   // VELTRA_SAMP_SCREEN: let sampling use the screened head
     const bool mtp_on = so.mtp && ((greedy && opt.sampling.top_p >= 1.f && opt.sampling.top_k <= 0) || mtp_samp) && m_.mtp_available() && (reuse == 0 || reuse_mtp_valid);
     static const int mtp_hn_env = lb::env_get("MTP_H") ? std::atoi(lb::env_get("MTP_H")) : 1;        // main hidden into MTP: 0 = pre output_norm, 1 = post output_norm
     static const int mtp_rn_env = lb::env_get("MTP_R") ? std::atoi(lb::env_get("MTP_R")) : 1;        // recursive (2nd draft) hidden: 0 = pre mtp.norm, 1 = post mtp.norm (measured: 1 is better, 93% vs 79% on code)
@@ -1328,6 +1330,11 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
         }
         ForwardOpts vo; vo.draft = false; vo.use_res = true; vo.logits_from = 0; vo.greedy = greedy; vo.screen_ok = screen_ok;
         if (tree_mode) { vo.tree_parent = tree_parent.data(); vo.tree_depth = tree_depth.data(); }
+        // VELTRA_SAMP_SCREEN: the screened head (4-bit screen + exact int8 re-ranks, --screen-head 2 via
+        // --apex) used to be greedy-only - sampling paid the full int8 head (~V x H bytes per position)
+        // every pass. With screening, sampling sees only the survivor distribution (excluded rows = -inf):
+        // a speed win with a small distortion around the rejected mass.
+        vo.screen_sampling = samp_screen && m_.head_screen_ready();
         std::vector<int> greedy_ids(Kd + 1, -1);
         if (greedy) vo.greedy_argmax = greedy_ids.data();
         const bool hf_prev = m_.capture_h_final;
