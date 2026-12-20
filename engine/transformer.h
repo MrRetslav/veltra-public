@@ -230,6 +230,14 @@ struct BatchOpts {
     int* greedy_argmax = nullptr; // optional [T]: greedy rows get their exact argmax id written here instead of T*V logits (screened head)
 };
 
+struct MtpQ {   // sparse draft distribution (renormalized) for the rejection acceptance min(1, p/q)
+    static constexpr int kMax = 96;
+    int n = 0;
+    int id[kMax] = {};
+    float p[kMax] = {};
+    float at(int tok) const { for (int i = 0; i < n; i++) if (id[i] == tok) return p[i]; return 0.f; }
+};
+
 class Transformer {
 public:
     Transformer(const LbtFile& f, const ModelConfig& cfg, int max_ctx, KvMode kvmode, int n_threads, Isa isa);
@@ -371,10 +379,10 @@ public:
     float rc3_nrm_g = 1.f;
     bool mtp_available() const { return mtp_l_ >= 0; }
     // rng/sp/q_out (VELTRA_MTP_SAMP=2): sample the draft from the MTP distribution over the draft
-    // vocab (temperature/top-k/top-p like the target request) and write q back to *q_out
-    // (dense vector; one-hot when the draft was an argmax proposal).
+    // vocab (temperature/top-k/top-p like the target request) and write q back SPARSE to *q_out
+    // (leaving n=0 = argmax/one-hot as before).
     int mtp_step(const float* hid, const int* next, int T, int start, int hnorm, bool draft, float* out_hidden,
-                 std::mt19937_64* rng = nullptr, const SamplingParams* sp = nullptr, std::vector<float>* q_out = nullptr);
+                 std::mt19937_64* rng = nullptr, const SamplingParams* sp = nullptr, MtpQ* q_out = nullptr);
     void set_mtp_extra(const std::vector<int>& ids) {
         mtp_extra_.clear();
         mtp_extra_seen_.assign((size_t)cfg_.vocab_size, 0);
@@ -440,7 +448,7 @@ private:
     void load_hybrid_layer(int i, LayerWeights& w);
     void load_mtp();
     int mtp_draft_argmax(const float* x);
-    int mtp_draft_sample(const float* x, const SamplingParams* sp, std::mt19937_64* rng, std::vector<float>* q_out);
+    int mtp_draft_sample(const float* x, const SamplingParams* sp, std::mt19937_64* rng, MtpQ* q_out);
     int mtp_l_ = -1;                       // MTP layer index in layers_ (-1 = no MTP block)
     LbLinear mtp_fc_, mtp_fc_emb_, mtp_fc_hid_;
     LayerWeights::HcWeights hc_mixer_, mtp_hc_mixer_;
@@ -449,7 +457,10 @@ private:
     std::vector<uint8_t> mtp_extra_seen_;
     struct MtpBest { float v; int id; float s; };   // per chunk: best score, its id, sum of exp(score - v)
     std::vector<MtpBest> mtp_best_;
-    std::vector<float> mtp_scores_;   // dichte Score-Zeile der Draft-Vocab (-inf ausserhalb), nur mtp_draft_sample
+    std::vector<float> mtp_scores_;   // draft-vocab scores [0,N) (scratch, used only by mtp_draft_sample)
+    std::vector<float> mtp_x_sc_;     // prompt-extra scores with id >= N (overlapping ids already sit in [0,N))
+    std::vector<int> mtp_xi_;         // indices of the extras used in mtp_extra_
+    std::vector<float> mtp_kscr_;     // scratch for the top-k threshold (copy of the support scores)
     float mtp_p_ = 0.f;
     int mtp_alt_id_[2] = {-1, -1};
     float mtp_alt_p_[2] = {0.f, 0.f};

@@ -52,7 +52,8 @@ void sampling_probs(const float* logits, int V, const SamplingParams& sp, std::v
     // top-k threshold
     float thresh = -INFINITY;
     if (sp.top_k > 0 && sp.top_k < V) {
-        std::vector<float> tmp(logits, logits + V);
+        static thread_local std::vector<float> tmp;   // reused buffer instead of a 600 KB malloc per call
+        tmp.assign(logits, logits + V);
         std::nth_element(tmp.begin(), tmp.begin() + (sp.top_k - 1), tmp.end(), std::greater<float>());
         thresh = tmp[sp.top_k - 1];
     }
@@ -345,6 +346,15 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
         const double q4[kMtpMax + 1] = {1.0, 1.33, 1.70, 1.94, 2.30, 2.58, 2.84, 3.08, 3.32, 3.56, 3.80, 4.04, 4.28, 4.52, 4.76};
         for (int j = 0; j <= kMtpMax; j++) mcost[j] = q4[j];
     }
+    // VELTRA_MTP_SAMP: measured verify cost is nearly flat under sampling (MoE weight-based: T=2 is ~+2%
+    // over T=1 on this box/model, 55.4 vs 54.4 ms per pass), so the tables above (+25..33% from T=2) are
+    // too pessimistic for the accountant here. Flat table (measured + ~3% MTP layer per extra draft) in
+    // sampling mode only; MTP_MCOST_SAMP=0 falls back to the standard table.
+    static const int mcost_samp_env = lb::env_get("MTP_MCOST_SAMP") ? std::atoi(lb::env_get("MTP_MCOST_SAMP")) : 1;
+    if (mtp_samp && mcost_samp_env) {
+        const double sm[kMtpMax + 1] = {1.0, 1.05, 1.11, 1.18, 1.26, 1.34, 1.43, 1.52, 1.62, 1.72, 1.83, 1.94, 2.06, 2.18, 2.31};
+        for (int j = 0; j <= kMtpMax; j++) mcost[j] = sm[j];
+    }
     ApexChain lchain;                         // VELTRA_MTP_LONG: longest-suffix copy proposals (shadow-calibrated on every pass)
     double lcost[kApexChainMax + 2];          // lcost[k] = verify cost of k drafts (T = k + 1) relative to T = 1, learned online (prior = mcost, then +slope per row)
     for (int k = 0; k <= kApexChainMax + 1; k++) lcost[k] = k <= kMtpMax ? mcost[k] : mcost[kMtpMax] + (k - kMtpMax) * std::max(0.20, mcost[kMtpMax] - mcost[kMtpMax - 1]);
@@ -368,8 +378,8 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
     int md[kMtpMax], mb[kMtpMax] = {};   // drafts computed this step (verified or not) and their confidence buckets
     for (int j = 0; j < kMtpMax; j++) md[j] = -1;
     float mp[kMtpMax] = {};
-    std::vector<std::vector<float>> mdq(kMtpMax);   // VELTRA_MTP_SAMP=2: per-draft MTP distributions (dense in v1)
-    auto mtp_step_q = [&](const float* hid, const int* next, int T, int start, int hnorm, bool want, float* out_hidden, std::vector<float>* qdst) -> int {
+    std::vector<MtpQ> mdq(kMtpMax);   // VELTRA_MTP_SAMP=2: per-draft MTP distributions (n=0 = one-hot)
+    auto mtp_step_q = [&](const float* hid, const int* next, int T, int start, int hnorm, bool want, float* out_hidden, MtpQ* qdst) -> int {
         if (mtp_samp_mode == 2 && !greedy && want && qdst)
             return m_.mtp_step(hid, next, T, start, hnorm, want, out_hidden, &rng, &opt.sampling, qdst);
         return m_.mtp_step(hid, next, T, start, hnorm, want, out_hidden);
@@ -511,6 +521,13 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
     static const int adapt_kbase_env = lb::env_get("ADAPT_KBASE") ? std::atoi(lb::env_get("ADAPT_KBASE")) : -1;
     static const int adapt_kmax = lb::env_get("ADAPT_KMAX") ? std::clamp(std::atoi(lb::env_get("ADAPT_KMAX")), 1, kMtpMax) : 14;
     static const int adapt_ngram = lb::env_get("ADAPT_NGRAM") ? std::atoi(lb::env_get("ADAPT_NGRAM")) : 0;
+    // VELTRA_MTP_SAMP: the early-stop / deep-push thresholds are greedy-calibrated; under sampling the
+    // MTP head is knowingly uncertain (it trains on the argmax, not the target distribution) and runs
+    // too many passes without a draft. Relaxed sampling thresholds (overridable via env).
+    static const float adapt_stop_samp = lb::env_get("ADAPT_STOP_SAMP") ? (float)std::atof(lb::env_get("ADAPT_STOP_SAMP")) : 0.20f;
+    static const float adapt_cum_samp = lb::env_get("ADAPT_CUM_SAMP") ? (float)std::atof(lb::env_get("ADAPT_CUM_SAMP")) : 0.10f;
+    static const float adapt_push_samp = lb::env_get("ADAPT_PUSH_SAMP") ? (float)std::atof(lb::env_get("ADAPT_PUSH_SAMP")) : 0.70f;
+    static const float adapt_margin_samp = lb::env_get("ADAPT_MARGIN_SAMP") ? (float)std::atof(lb::env_get("ADAPT_MARGIN_SAMP")) : 0.25f;
     struct ProfFile {
         FILE* f = nullptr;
         explicit ProfFile(const std::string& path) {
@@ -554,7 +571,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
         Kc = std::max(0, std::min(Kc, opt.max_new_tokens - st.generated_tokens - 1));
 
         std::vector<int> drafts;
-        std::vector<std::vector<float>> qd;  // draft distributions (sampling mode, neural drafts only)
+        std::vector<MtpQ> qd;  // draft distributions (sampling mode, neural drafts only; n=0 = one-hot)
         int d1_alt1 = -1, d1_alt2 = -1;
         float p1_alt1 = 0.f;
         int md_alt[kMtpMax];
@@ -1003,16 +1020,20 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
                         }
                     }
                     if (so.adaptive_draft && mtp_fixed < 0) {
+                        const float a_stop = mtp_samp ? adapt_stop_samp : adapt_stop;
+                        const float a_cum = mtp_samp ? adapt_cum_samp : adapt_cum;
+                        const float a_push = mtp_samp ? adapt_push_samp : adapt_push;
+                        const float a_margin = mtp_samp ? adapt_margin_samp : adapt_margin;
                         double cum = (double)mp[0];
                         float prev_p1 = mp[0];
                         float prev_dp = mp[0] - mp_alt[0];
-                        if (prev_p1 < adapt_stop || cum < adapt_cum) {
+                        if (prev_p1 < a_stop || cum < a_cum) {
                             k = 0;
                             st.adaptive_stop_passes++;
                         } else {
                             k = 1;
                             for (int j = 1; j < kcap; j++) {
-                                if (j >= adapt_kbase && !(prev_p1 >= adapt_push && prev_dp >= adapt_margin)) break;
+                                if (j >= adapt_kbase && !(prev_p1 >= a_push && prev_dp >= a_margin)) break;
                                 float* next_h = (j + 1 < kcap) ? mhout.data() : nullptr;
                                 md[j] = mtp_step_q(mhout.data(), &md[j - 1], 1, n + j - 1, mtp_rn ? 2 : 0, true, next_h, &mdq[j]);
                                 mp[j] = m_.mtp_last_p(); mb[j] = mtp_bucket(mp[j]);
@@ -1020,9 +1041,9 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
                                 md_reach[j] = (float)cum;
                                 const float dp = mp[j] - mp_alt[j];
                                 cum *= (double)mp[j];
-                                if (mp[j] < adapt_stop || cum < adapt_cum) { st.adaptive_stop_passes++; break; }
+                                if (mp[j] < a_stop || cum < a_cum) { st.adaptive_stop_passes++; break; }
                                 if (j >= adapt_kbase) {
-                                    if (!(mp[j] >= adapt_push && dp >= adapt_margin)) break;
+                                    if (!(mp[j] >= a_push && dp >= a_margin)) break;
                                     if (j == adapt_kbase) st.adaptive_push_passes++;
                                 }
                                 k = j + 1;
@@ -1030,7 +1051,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
                                 prev_dp = dp;
                             }
                         }
-                        for (int j = 0; j < k; j++) { drafts.push_back(md[j]); qd.push_back(mtp_samp_mode == 2 && !greedy ? std::move(mdq[j]) : std::vector<float>()); }
+                        for (int j = 0; j < k; j++) { drafts.push_back(md[j]); qd.push_back(mtp_samp_mode == 2 && !greedy ? std::move(mdq[j]) : MtpQ()); }
                         m_mtp_k = k;
                         if (adapt_ngram >= 1 && k < kcap) {
                             if (mtp_ngram_mode == 0) ngram_.index_upto(ctx, ctx.size() - 1);
@@ -1070,7 +1091,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
                             while (nd < kMtpMax && md[nd] >= 0) nd++;
                             k = std::min(mtp_fixed, nd);
                         }
-                        for (int j = 0; j < k; j++) { drafts.push_back(md[j]); qd.push_back(mtp_samp_mode == 2 && !greedy ? std::move(mdq[j]) : std::vector<float>()); }
+                        for (int j = 0; j < k; j++) { drafts.push_back(md[j]); qd.push_back(mtp_samp_mode == 2 && !greedy ? std::move(mdq[j]) : MtpQ()); }
                         if (mtp_ngram_mode >= 1 && mtp_fixed < 0 && !drafts.empty() && (int)drafts.size() < kcap_ext) {
                             std::vector<int> tmp_ctx = ctx;
                             tmp_ctx.insert(tmp_ctx.end(), drafts.begin(), drafts.end());
@@ -1257,7 +1278,19 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
                     else { sampling_probs(dl.data(), V, opt.sampling, q); d = sample_from(q, rng); }
                     if (!greedy) {
                         qd.resize(drafts.size() + 1);  // entries before neural ones stay empty (one-hot ngram)
-                        qd[drafts.size()] = q;
+                        MtpQ& mq = qd[drafts.size()];   // densify -> sparse: acceptance/residual only need q[d] + p's support
+                        mq.n = 0;
+                        if ((int)q.size() > MtpQ::kMax) {
+                            std::vector<std::pair<float, int>> nz;
+                            for (int j = 0; j < V; j++) if (q[j] > 0.f) nz.push_back({q[j], j});
+                            std::sort(nz.begin(), nz.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                            if ((int)nz.size() > MtpQ::kMax) nz.resize(MtpQ::kMax);
+                            double s = 0;
+                            for (auto& kv : nz) s += kv.first;
+                            for (auto& kv : nz) { mq.id[mq.n] = kv.second; mq.p[mq.n] = (float)(kv.first / s); mq.n++; }
+                        } else {
+                            for (int j = 0; j < V; j++) if (q[j] > 0.f) { mq.id[mq.n] = j; mq.p[mq.n] = q[j]; mq.n++; }
+                        }
                     }
                     drafts.push_back(d);
                     if (i + 1 < need) {
@@ -1425,21 +1458,22 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
                 break;
             }
             sampling_probs(L, V, opt.sampling, p);
-            const bool onehot = (size_t)i >= qd.size() || qd[i].empty();
+            const bool onehot = (size_t)i >= qd.size() || qd[i].n == 0;
             const float pd = p[d];
-            const float qdv = onehot ? 1.f : qd[i][d];
+            const float qdv = onehot ? 1.f : qd[i].at(d);
             const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
             if (qdv > 0.f && u < std::min(1.0, (double)pd / qdv)) { accepted++; emit.push_back(d); continue; }
-            // residual distribution max(p - q, 0), renormalised
-            std::vector<float> r(V);
+            // residual distribution max(p - q, 0), renormalized - in a reused buffer (v1 allocated V
+            // floats per rejection) and corrected only on q's sparse support (outside p's support,
+            // max(p-q,0) = p, and 0 for one-hot).
+            static thread_local std::vector<float> resid;
+            resid.assign(p.begin(), p.end());
+            if (onehot) resid[d] = 0.f;
+            else for (int j = 0; j < qd[i].n; j++) { const float v = p[qd[i].id[j]] - qd[i].p[j]; resid[qd[i].id[j]] = v > 0.f ? v : 0.f; }
             double s = 0;
-            for (int j = 0; j < V; j++) {
-                float qj = onehot ? (j == d ? 1.f : 0.f) : qd[i][j];
-                r[j] = std::max(0.f, p[j] - qj);
-                s += r[j];
-            }
-            if (s <= 0) r = p; else for (auto& x : r) x = (float)(x / s);
-            emit.push_back(sample_from(r, rng));
+            for (int j = 0; j < V; j++) s += resid[j];
+            if (s <= 0) resid = p; else for (auto& x : resid) x = (float)(x / s);
+            emit.push_back(sample_from(resid, rng));
             rejected = true;
             break;
         }

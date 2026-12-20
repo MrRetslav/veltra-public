@@ -2721,7 +2721,7 @@ int Transformer::mtp_draft_argmax(const float* x) {
 }
 
 int Transformer::mtp_step(const float* hid, const int* next, int T, int start, int hnorm, bool draft, float* out_hidden,
-                          std::mt19937_64* rng, const SamplingParams* sp, std::vector<float>* q_out) {
+                          std::mt19937_64* rng, const SamplingParams* sp, MtpQ* q_out) {
     DgMtp dg_mtp;
     if (mtp_l_ < 0) fail("MTP block not loaded");
     if (T <= 0) return -1;
@@ -2858,41 +2858,98 @@ int Transformer::mtp_step(const float* hid, const int* next, int T, int start, i
     return mtp_draft_argmax(mtp_tmp_.data());
 }
 
-// VELTRA_MTP_SAMP=2 (variant B): sample the draft token from the MTP distribution over the
-// draft vocab (dense scores in mtp_scores_, -inf outside the vocab), confidence/alt ids like
-// the argmax path, then the same temperature/top-k/top-p cut as the target request
-// (lb::sampling_probs) and sample; q goes back as a dense V-vector to min(1, p/q).
-int Transformer::mtp_draft_sample(const float* x, const SamplingParams* sp, std::mt19937_64* rng, std::vector<float>* q_out) {
+// VELTRA_MTP_SAMP=2 (variant B): sample the draft token from the MTP distribution over the draft
+// vocab. q comes back SPARSE (MtpQ, <= kMax entries, renormalized): a dense V-vector per draft
+// (assign(-inf) + full-vocab scan + sampling_probs + 600 KB malloc per draft) cost ~+14 ms per
+// verify pass, while acceptance only needs q[d] and q on p's support (outside p's support the
+// residual max(p-q,0) is just p). MTP_QTEMP (<1 sharpens q toward the argmax) only moves the
+// acceptance rate (speed), never the output distribution: rejection sampling is exact for any q.
+int Transformer::mtp_draft_sample(const float* x, const SamplingParams* sp, std::mt19937_64* rng, MtpQ* q_out) {
+    static const double qtemp = lb::env_get("MTP_QTEMP") ? std::atof(lb::env_get("MTP_QTEMP")) : 1.0;
     const int V = cfg_.vocab_size, H = cfg_.hidden_size, N = std::min(V, std::max(1, mtp_vocab));
     const bool i8 = out_w_->dtype == DT_I8;
     auto score = [&](int r) -> float {
         if (i8) return dot_f32_i8(x, (const int8_t*)out_w_->data + (size_t)r * H, H) * (out_scale_f_.empty() ? 1.f : out_scale_f_[r]);
         return dot_f16(x, head_ptr_ + (size_t)r * H, H);
     };
-    mtp_scores_.assign((size_t)V, -INFINITY);
-    const int chunk = 512, nch = (N + chunk - 1) / chunk, ntask = nch + (mtp_extra_.empty() ? 0 : 1);
-    pool_.run(ntask, [&](int ti) {
+    // scores for [0,N) and the prompt extras with id >= N (add_mtp_extra admits ids from 16384 on -
+    // ids in [16384, N) already sit densely in the vocab scores; duplicates were miscounted in v1);
+    // buffers are reused, nothing outside the support is read.
+    mtp_scores_.resize((size_t)N);
+    mtp_xi_.clear();
+    for (int j = 0; j < (int)mtp_extra_.size(); j++) if (mtp_extra_[j] >= N) mtp_xi_.push_back(j);
+    const int nx = (int)mtp_xi_.size();
+    mtp_x_sc_.resize((size_t)nx);
+    const int chunk = 512, nch = (N + chunk - 1) / chunk;
+    pool_.run(nch + (nx ? 1 : 0), [&](int ti) {
         if (ti < nch) { const int r0 = ti * chunk, r1 = std::min(N, r0 + chunk); for (int r = r0; r < r1; r++) mtp_scores_[r] = score(r); }
-        else for (int r : mtp_extra_) if (r >= N && r < V) mtp_scores_[r] = score(r);
+        else for (int t = 0; t < nx; t++) mtp_x_sc_[t] = score(mtp_extra_[mtp_xi_[t]]);
     });
+    // top-2 + summed exp over the support (confidence mtp_p_ like the argmax path, temperature 1)
     float bv = -INFINITY; int bi = -1; float b2 = -INFINITY; int bi2 = -1;
-    for (int r = 0; r < V; r++) {
-        const float s = mtp_scores_[r];
-        if (s == -INFINITY) continue;
-        if (s > bv) { b2 = bv; bi2 = bi; bv = s; bi = r; }
-        else if (s > b2) { b2 = s; bi2 = r; }
-    }
+    auto top2 = [&](float s, int id) {
+        if (s > bv) { b2 = bv; bi2 = bi; bv = s; bi = id; }
+        else if (s > b2) { b2 = s; bi2 = id; }
+    };
+    for (int r = 0; r < N; r++) top2(mtp_scores_[r], r);
+    for (int t = 0; t < nx; t++) top2(mtp_x_sc_[t], mtp_extra_[mtp_xi_[t]]);
     double se = 0.0;
-    for (int r = 0; r < V; r++) { const float s = mtp_scores_[r]; if (s != -INFINITY) se += std::exp((double)s - bv); }
+    for (int r = 0; r < N; r++) se += std::exp((double)mtp_scores_[r] - bv);
+    for (int t = 0; t < nx; t++) se += std::exp((double)mtp_x_sc_[t] - bv);
     mtp_p_ = se > 0.0 ? (float)(1.0 / se) : 0.f;
     mtp_alt_id_[0] = bi2; mtp_alt_id_[1] = -1;
     mtp_alt_p_[0] = (se > 0.0 && bi2 >= 0) ? (float)(std::exp((double)b2 - bv) / se) : 0.f;
     mtp_alt_p_[1] = 0.f;
-    lb::sampling_probs(mtp_scores_.data(), V, *sp, *q_out);
-    const double u = std::uniform_real_distribution<double>(0.0, 1.0)(*rng);
+    // the same cut rules as lb::sampling_probs (temperature, top-k, top-p) but over the support and
+    // sparse; the top-k threshold comes from nth_element on a copy.
+    const int sup = N + nx;
+    float thresh = -INFINITY;
+    if (sp->top_k > 0 && sp->top_k < sup) {
+        mtp_kscr_.resize((size_t)sup);
+        for (int r = 0; r < N; r++) mtp_kscr_[r] = mtp_scores_[r];
+        for (int t = 0; t < nx; t++) mtp_kscr_[N + t] = mtp_x_sc_[t];
+        std::nth_element(mtp_kscr_.begin(), mtp_kscr_.begin() + (sp->top_k - 1), mtp_kscr_.end(), std::greater<float>());
+        thresh = mtp_kscr_[sp->top_k - 1];
+    }
+    const double Tq = std::max(1e-6, (double)sp->temperature * qtemp);
+    std::vector<std::pair<double, int>> kept;   // (exp((s-max)/Tq), id)
+    kept.reserve((size_t)std::min(sup, sp->top_k > 0 ? sp->top_k * 2 + 64 : 4096));
+    auto collect = [&](float s, int id) {
+        if (s >= thresh) kept.push_back({std::exp(((double)s - bv) / Tq), id});
+    };
+    for (int r = 0; r < N; r++) collect(mtp_scores_[r], r);
+    for (int t = 0; t < nx; t++) collect(mtp_x_sc_[t], mtp_extra_[mtp_xi_[t]]);
+    if (sp->top_p < 1.f && !kept.empty()) {
+        std::sort(kept.begin(), kept.end(), [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+        double z = 0.0;
+        for (auto& kv : kept) z += kv.first;
+        double c = 0.0;
+        size_t keep = kept.size();
+        for (size_t j = 0; j < kept.size(); j++) { c += kept[j].first / z; if (c >= sp->top_p) { keep = j + 1; break; } }
+        kept.resize(keep);
+    }
+    if ((int)kept.size() > MtpQ::kMax) {   // truncate + renormalize: q stays a valid distribution
+        std::sort(kept.begin(), kept.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        kept.resize(MtpQ::kMax);
+    }
+    double s2 = 0.0;
+    for (auto& kv : kept) s2 += kv.first;
+    q_out->n = 0;
+    if (s2 <= 0.0 || kept.empty()) {   // degenerate: one-hot on the argmax
+        q_out->n = 1; q_out->id[0] = bi >= 0 ? bi : 0; q_out->p[0] = 1.f;
+        return q_out->id[0];
+    }
+    const double u = std::uniform_real_distribution<double>(0.0, 1.0)(*rng) * s2;
     double c = 0.0;
-    for (int r = 0; r < V; r++) { c += (double)(*q_out)[r]; if (u < c) return r; }
-    return bi >= 0 ? bi : 0;
+    int chosen = bi >= 0 ? bi : 0;
+    for (size_t j = 0; j < kept.size(); j++) {
+        q_out->id[q_out->n] = kept[j].second;
+        q_out->p[q_out->n] = (float)(kept[j].first / s2);
+        q_out->n++;
+        c += kept[j].first;
+        if (u < c) { chosen = kept[j].second; break; }
+    }
+    return chosen;
 }
 
 int run_screen2lvl_selftest(std::string& report) {
