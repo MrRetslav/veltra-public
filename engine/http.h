@@ -66,6 +66,18 @@ inline constexpr size_t kMaxLineBytes = 8 * 1024;        // one request line or 
 inline constexpr size_t kMaxHeaderBytes = 16 * 1024;     // all header lines together
 inline constexpr size_t kMaxBodyBytes = 1024 * 1024;     // request body
 inline constexpr size_t kMaxLargeBodyBytes = 2 * 1024 * 1024;   // request body of POST /api/chats (one stored chat)
+
+// VELTRA_BODY_MB=N raises the body limit of the inference routes (/v1/chat/completions, /v1/completions)
+// to N MiB (default 1 = unchanged). Vision requests carry base64 images: one 896px photo is ~1.5 MB base64.
+// 1..256 MiB accepted, anything else falls back to 1. Other routes keep their fixed limits.
+inline size_t inference_body_bytes() {
+    static const size_t bytes = [] {
+        const char* e = std::getenv("VELTRA_BODY_MB");
+        const long mb = e ? std::atol(e) : 1;
+        return (mb >= 1 && mb <= 256 ? size_t(mb) : 1) * 1024 * 1024;
+    }();
+    return bytes;
+}
 inline constexpr int kRecvTimeoutMs = 15000;
 inline constexpr int kSendTimeoutMs = 30000;
 
@@ -400,7 +412,7 @@ inline bool read_chunked_body(SockReader& rd, std::string& body, HttpError& err,
         }
         if (size == 0) break;
         if (body.size() + size > max_body) {
-            err = {413, max_body == kMaxBodyBytes ? "request body exceeds 1 MiB" : "request body exceeds 2 MiB"};
+            err = {413, "request body exceeds " + std::to_string(max_body / (1024 * 1024)) + " MiB"};
             return false;
         }
         std::string part;
@@ -474,7 +486,8 @@ inline bool read_request(sock_t s, Request& req, HttpError& err) {
                                  std::string(trim_ws(std::string_view(line).substr(colon + 1))));
     }
 
-    const size_t max_body = req.path == "/api/chats" ? kMaxLargeBodyBytes : kMaxBodyBytes;
+    size_t max_body = req.path == "/api/chats" ? kMaxLargeBodyBytes : kMaxBodyBytes;
+    if (req.path == "/v1/chat/completions" || req.path == "/v1/completions") max_body = inference_body_bytes();
     const bool chunked = lower_ascii(req.header("transfer-encoding")).find("chunked") != std::string::npos;
     const bool expect_continue = lower_ascii(req.header("expect")).find("100-continue") != std::string::npos;
     const std::string cl = req.header("content-length");
@@ -491,7 +504,7 @@ inline bool read_request(sock_t s, Request& req, HttpError& err) {
             return false;
         }
         if (n > max_body) {
-            err = {413, max_body == kMaxBodyBytes ? "request body exceeds 1 MiB" : "request body exceeds 2 MiB"};
+            err = {413, "request body exceeds " + std::to_string(max_body / (1024 * 1024)) + " MiB"};
             return false;
         }
         if (n > 0) {
