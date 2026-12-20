@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <random>
 #include <utility>
 #include <string>
 #include <vector>
@@ -369,7 +370,11 @@ public:
     int rc3_nrm = 0;
     float rc3_nrm_g = 1.f;
     bool mtp_available() const { return mtp_l_ >= 0; }
-    int mtp_step(const float* hid, const int* next, int T, int start, int hnorm, bool draft, float* out_hidden);
+    // rng/sp/q_out (VELTRA_MTP_SAMP=2): sample the draft from the MTP distribution over the draft
+    // vocab (temperature/top-k/top-p like the target request) and write q back to *q_out
+    // (dense vector; one-hot when the draft was an argmax proposal).
+    int mtp_step(const float* hid, const int* next, int T, int start, int hnorm, bool draft, float* out_hidden,
+                 std::mt19937_64* rng = nullptr, const SamplingParams* sp = nullptr, std::vector<float>* q_out = nullptr);
     void set_mtp_extra(const std::vector<int>& ids) {
         mtp_extra_.clear();
         mtp_extra_seen_.assign((size_t)cfg_.vocab_size, 0);
@@ -435,6 +440,7 @@ private:
     void load_hybrid_layer(int i, LayerWeights& w);
     void load_mtp();
     int mtp_draft_argmax(const float* x);
+    int mtp_draft_sample(const float* x, const SamplingParams* sp, std::mt19937_64* rng, std::vector<float>* q_out);
     int mtp_l_ = -1;                       // MTP layer index in layers_ (-1 = no MTP block)
     LbLinear mtp_fc_, mtp_fc_emb_, mtp_fc_hid_;
     LayerWeights::HcWeights hc_mixer_, mtp_hc_mixer_;
@@ -443,6 +449,7 @@ private:
     std::vector<uint8_t> mtp_extra_seen_;
     struct MtpBest { float v; int id; float s; };   // per chunk: best score, its id, sum of exp(score - v)
     std::vector<MtpBest> mtp_best_;
+    std::vector<float> mtp_scores_;   // dichte Score-Zeile der Draft-Vocab (-inf ausserhalb), nur mtp_draft_sample
     float mtp_p_ = 0.f;
     int mtp_alt_id_[2] = {-1, -1};
     float mtp_alt_p_[2] = {0.f, 0.f};

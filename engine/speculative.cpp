@@ -158,10 +158,16 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
                std::find(opt.stop_tokens.begin(), opt.stop_tokens.end(), t) != opt.stop_tokens.end();
     };
 
-    // ---- MTP (native multi-token prediction block, greedy argmax requests only): drafts come from the model's own MTP layer, verification is the
+    // ---- MTP (native multi-token prediction block): drafts come from the model's own MTP layer, verification is the
     // usual exact batched forward, so the output is token-identical to plain greedy decoding. MTP entry i = (hidden of position i, token i+1) at
     // RoPE position i; its K/V must exist for every position, so the prompt is run through the MTP layer too (one extra layer of prefill).
-    const bool mtp_on = so.mtp && greedy && opt.sampling.top_p >= 1.f && opt.sampling.top_k <= 0 && m_.mtp_available() && (reuse == 0 || reuse_mtp_valid);
+    // VELTRA_MTP_SAMP: 0 = MTP drafts greedy passes only (default), 1 = draft the MTP argmax under
+    // sampling too - the argmax stays a proposal, acceptance is min(1, p_target) through the existing
+    // rejection path (output distribution exactly plain sampling, not bit-identical), 2 = sample the
+    // draft from the MTP distribution and carry its q into the acceptance min(1, p/q) (higher acceptance at T>0).
+    static const int mtp_samp_mode = lb::env_get("MTP_SAMP") ? std::atoi(lb::env_get("MTP_SAMP")) : 0;   // env is VELTRA_MTP_SAMP (env_get adds the VELTRA_ prefix itself)
+    const bool mtp_samp = mtp_samp_mode > 0 && !greedy;
+    const bool mtp_on = so.mtp && ((greedy && opt.sampling.top_p >= 1.f && opt.sampling.top_k <= 0) || mtp_samp) && m_.mtp_available() && (reuse == 0 || reuse_mtp_valid);
     static const int mtp_hn_env = lb::env_get("MTP_H") ? std::atoi(lb::env_get("MTP_H")) : 1;        // main hidden into MTP: 0 = pre output_norm, 1 = post output_norm
     static const int mtp_rn_env = lb::env_get("MTP_R") ? std::atoi(lb::env_get("MTP_R")) : 1;        // recursive (2nd draft) hidden: 0 = pre mtp.norm, 1 = post mtp.norm (measured: 1 is better, 93% vs 79% on code)
     const int mtp_hn = cfg.has_hc() ? 0 : mtp_hn_env;
@@ -362,6 +368,12 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
     int md[kMtpMax], mb[kMtpMax] = {};   // drafts computed this step (verified or not) and their confidence buckets
     for (int j = 0; j < kMtpMax; j++) md[j] = -1;
     float mp[kMtpMax] = {};
+    std::vector<std::vector<float>> mdq(kMtpMax);   // VELTRA_MTP_SAMP=2: per-draft MTP distributions (dense in v1)
+    auto mtp_step_q = [&](const float* hid, const int* next, int T, int start, int hnorm, bool want, float* out_hidden, std::vector<float>* qdst) -> int {
+        if (mtp_samp_mode == 2 && !greedy && want && qdst)
+            return m_.mtp_step(hid, next, T, start, hnorm, want, out_hidden, &rng, &opt.sampling, qdst);
+        return m_.mtp_step(hid, next, T, start, hnorm, want, out_hidden);
+    };
     static const int mtp_ngram_mode = lb::env_get("MTP_NGRAM") ? std::atoi(lb::env_get("MTP_NGRAM")) : 0;
     static const int mtp_ngram_match = lb::env_get("MTP_NGRAM_MATCH") ? std::atoi(lb::env_get("MTP_NGRAM_MATCH")) : 0;   // min suffix-match length for a long n-gram draft (0 = off)
     static const double mtp_ngram_ema = lb::env_get("MTP_NGRAM_EMA") ? std::atof(lb::env_get("MTP_NGRAM_EMA")) : 0.0;   // only take long n-gram drafts while the online n-gram acceptance is at least this (0 = off)
@@ -971,7 +983,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
             if (!mt.empty() && (kcap > 0 || (int)mt.size() >= 16)) {
                 const bool want = kcap > 0;
                 if (mtp_ngram_mode > 0 && want) ngram_.index_upto(ctx, ctx.size() - 1);
-                const int d1 = m_.mtp_step(mh.data(), mt.data(), (int)mt.size(), mstart, mtp_hn, want, want && kcap > 1 ? mhout.data() : nullptr);
+                const int d1 = mtp_step_q(mh.data(), mt.data(), (int)mt.size(), mstart, mtp_hn, want, want && kcap > 1 ? mhout.data() : nullptr, &mdq[0]);
                 mh.clear(); mt.clear(); mstart = n;
                 int k = 0;
                 if (want) {
@@ -1002,7 +1014,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
                             for (int j = 1; j < kcap; j++) {
                                 if (j >= adapt_kbase && !(prev_p1 >= adapt_push && prev_dp >= adapt_margin)) break;
                                 float* next_h = (j + 1 < kcap) ? mhout.data() : nullptr;
-                                md[j] = m_.mtp_step(mhout.data(), &md[j - 1], 1, n + j - 1, mtp_rn ? 2 : 0, true, next_h);
+                                md[j] = mtp_step_q(mhout.data(), &md[j - 1], 1, n + j - 1, mtp_rn ? 2 : 0, true, next_h, &mdq[j]);
                                 mp[j] = m_.mtp_last_p(); mb[j] = mtp_bucket(mp[j]);
                                 md_alt[j] = m_.mtp_alt_id(0); mp_alt[j] = m_.mtp_alt_p(0);
                                 md_reach[j] = (float)cum;
@@ -1018,7 +1030,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
                                 prev_dp = dp;
                             }
                         }
-                        for (int j = 0; j < k; j++) drafts.push_back(md[j]);
+                        for (int j = 0; j < k; j++) { drafts.push_back(md[j]); qd.push_back(mtp_samp_mode == 2 && !greedy ? std::move(mdq[j]) : std::vector<float>()); }
                         m_mtp_k = k;
                         if (adapt_ngram >= 1 && k < kcap) {
                             if (mtp_ngram_mode == 0) ngram_.index_upto(ctx, ctx.size() - 1);
@@ -1058,7 +1070,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
                             while (nd < kMtpMax && md[nd] >= 0) nd++;
                             k = std::min(mtp_fixed, nd);
                         }
-                        for (int j = 0; j < k; j++) drafts.push_back(md[j]);
+                        for (int j = 0; j < k; j++) { drafts.push_back(md[j]); qd.push_back(mtp_samp_mode == 2 && !greedy ? std::move(mdq[j]) : std::vector<float>()); }
                         if (mtp_ngram_mode >= 1 && mtp_fixed < 0 && !drafts.empty() && (int)drafts.size() < kcap_ext) {
                             std::vector<int> tmp_ctx = ctx;
                             tmp_ctx.insert(tmp_ctx.end(), drafts.begin(), drafts.end());
@@ -1085,6 +1097,7 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
                     if (ml_trace) std::fprintf(stderr, "MTP_LONG n=%d m=%d kl=%d cur=%d g_cur=%.3f g_long=%.3f\n", n, lprop.m, kl, cur, g_cur, g_long);
                     if (kl >= 2 && kl > cur && g_long > ml_gain * g_cur) {
                         drafts.assign(lprop.tok, lprop.tok + kl);
+                        qd.clear();   // copy drafts are one-hot; no aligned MTP distributions anymore
                         m_ng = kl;
                         l_used = true;
                     }

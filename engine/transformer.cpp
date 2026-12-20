@@ -19,6 +19,7 @@
 #endif
 #include "lb_common.h"
 #include "ops.h"
+#include "speculative.h"   // lb::sampling_probs (variant B: draft distribution cut with the same rules as the target request)
 #include "pfprof.h"
 #include "dgprof.h"
 #include "iq_gemv.h"
@@ -2719,7 +2720,8 @@ int Transformer::mtp_draft_argmax(const float* x) {
     return bi;
 }
 
-int Transformer::mtp_step(const float* hid, const int* next, int T, int start, int hnorm, bool draft, float* out_hidden) {
+int Transformer::mtp_step(const float* hid, const int* next, int T, int start, int hnorm, bool draft, float* out_hidden,
+                          std::mt19937_64* rng, const SamplingParams* sp, std::vector<float>* q_out) {
     DgMtp dg_mtp;
     if (mtp_l_ < 0) fail("MTP block not loaded");
     if (T <= 0) return -1;
@@ -2802,6 +2804,7 @@ int Transformer::mtp_step(const float* hid, const int* next, int T, int start, i
         if (!draft) return -1;
         mtp_tmp_.resize(H);
         hyb_hc_pre(mtp_hc_mixer_, &hyper_x_[last_off], 1, true, mtp_tmp_.data(), nullptr);
+        if (q_out && rng && sp && sp->temperature > 0.f) return mtp_draft_sample(mtp_tmp_.data(), sp, rng, q_out);
         return mtp_draft_argmax(mtp_tmp_.data());
     }
     mtp_cat_.resize((size_t)T * 2 * H);
@@ -2851,7 +2854,45 @@ int Transformer::mtp_step(const float* hid, const int* next, int T, int start, i
     if (out_hidden) std::memcpy(out_hidden, xl, (size_t)H * 4);
     if (!draft) return -1;
     rmsnorm(xl, mtp_norm_.data(), H, eps, mtp_tmp_.data());
+    if (q_out && rng && sp && sp->temperature > 0.f) return mtp_draft_sample(mtp_tmp_.data(), sp, rng, q_out);
     return mtp_draft_argmax(mtp_tmp_.data());
+}
+
+// VELTRA_MTP_SAMP=2 (variant B): sample the draft token from the MTP distribution over the
+// draft vocab (dense scores in mtp_scores_, -inf outside the vocab), confidence/alt ids like
+// the argmax path, then the same temperature/top-k/top-p cut as the target request
+// (lb::sampling_probs) and sample; q goes back as a dense V-vector to min(1, p/q).
+int Transformer::mtp_draft_sample(const float* x, const SamplingParams* sp, std::mt19937_64* rng, std::vector<float>* q_out) {
+    const int V = cfg_.vocab_size, H = cfg_.hidden_size, N = std::min(V, std::max(1, mtp_vocab));
+    const bool i8 = out_w_->dtype == DT_I8;
+    auto score = [&](int r) -> float {
+        if (i8) return dot_f32_i8(x, (const int8_t*)out_w_->data + (size_t)r * H, H) * (out_scale_f_.empty() ? 1.f : out_scale_f_[r]);
+        return dot_f16(x, head_ptr_ + (size_t)r * H, H);
+    };
+    mtp_scores_.assign((size_t)V, -INFINITY);
+    const int chunk = 512, nch = (N + chunk - 1) / chunk, ntask = nch + (mtp_extra_.empty() ? 0 : 1);
+    pool_.run(ntask, [&](int ti) {
+        if (ti < nch) { const int r0 = ti * chunk, r1 = std::min(N, r0 + chunk); for (int r = r0; r < r1; r++) mtp_scores_[r] = score(r); }
+        else for (int r : mtp_extra_) if (r >= N && r < V) mtp_scores_[r] = score(r);
+    });
+    float bv = -INFINITY; int bi = -1; float b2 = -INFINITY; int bi2 = -1;
+    for (int r = 0; r < V; r++) {
+        const float s = mtp_scores_[r];
+        if (s == -INFINITY) continue;
+        if (s > bv) { b2 = bv; bi2 = bi; bv = s; bi = r; }
+        else if (s > b2) { b2 = s; bi2 = r; }
+    }
+    double se = 0.0;
+    for (int r = 0; r < V; r++) { const float s = mtp_scores_[r]; if (s != -INFINITY) se += std::exp((double)s - bv); }
+    mtp_p_ = se > 0.0 ? (float)(1.0 / se) : 0.f;
+    mtp_alt_id_[0] = bi2; mtp_alt_id_[1] = -1;
+    mtp_alt_p_[0] = (se > 0.0 && bi2 >= 0) ? (float)(std::exp((double)b2 - bv) / se) : 0.f;
+    mtp_alt_p_[1] = 0.f;
+    lb::sampling_probs(mtp_scores_.data(), V, *sp, *q_out);
+    const double u = std::uniform_real_distribution<double>(0.0, 1.0)(*rng);
+    double c = 0.0;
+    for (int r = 0; r < V; r++) { c += (double)(*q_out)[r]; if (u < c) return r; }
+    return bi >= 0 ? bi : 0;
 }
 
 int run_screen2lvl_selftest(std::string& report) {
