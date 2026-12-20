@@ -23,6 +23,7 @@
 #include "teal_text.h"
 #include "transformer.h"
 #include "lb_common.h"
+#include "vision.h"
 
 namespace lb {
 namespace {
@@ -134,43 +135,91 @@ public:
         int reuse = hyb ? hyb_select(prompt, &reuse_mtp) : (prefix_cache_ ? select_slot(prompt) : 0);
         const double sel_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sel0).count();
         if (!prefix_cache_) { slots_[0].tokens.clear(); slots_[1].tokens.clear(); }
-        if (opt.search.n > 1) return generate_search(prompt, opt, cb, reuse);
+        // Vision (Route A): encode the images, expand the <|image_pad|> runs to the grid size and hand the
+        // embeddings to the transformer as an overlay. Image content is not part of the token prefix, so no
+        // prefix/hybrid cache may be reused or stored for such a request (v1: cold prefill, no snapshot).
+        Transformer::ImageOverlay vis_ovl;
+        std::vector<std::vector<float>> vis_emb;
+        std::vector<int> work_prompt = prompt;
+        const bool has_images = !opt.images.empty();
+        if (has_images) {
+            if (opt.search.n > 1) throw std::runtime_error("vision requests do not support search branches");
+            std::string ve;
+            if (!ensure_vision(&ve)) throw std::runtime_error("vision: " + ve);
+            const int img_tok = vision_->cfg().image_token_id;
+            std::vector<int> work;
+            work.reserve(prompt.size());
+            size_t img_i = 0;
+            for (size_t i = 0; i < prompt.size();) {
+                if (prompt[i] != img_tok) { work.push_back(prompt[i++]); continue; }
+                size_t j = i;
+                while (j < prompt.size() && prompt[j] == img_tok) j++;
+                if (img_i >= opt.images.size()) throw std::runtime_error("more <|image_pad|> runs than images in the prompt");
+                const PromptImage& im = opt.images[img_i++];
+                const int n = vision_->image_tokens(im.width, im.height);
+                if (n <= 0) throw std::runtime_error("vision: image size unusable after smart_resize");
+                std::vector<float> emb;
+                std::string ee;
+                const auto t_enc0 = std::chrono::steady_clock::now();
+                if (!vision_->encode(im.rgb.data(), im.width, im.height, &emb, &ee)) throw std::runtime_error("vision encode: " + ee);
+                std::fprintf(stderr, "[vision] img %dx%d -> %d tok: enc=%.0fms threads=%d\n", im.width, im.height, n,
+                             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_enc0).count(),
+                             vision_->last_threads());
+                if ((size_t)n * cfg_.hidden_size != emb.size()) throw std::runtime_error("vision: grid/token mismatch");
+                vis_emb.push_back(std::move(emb));
+                vis_ovl.pos.push_back((int)work.size());
+                vis_ovl.len.push_back(n);
+                vis_ovl.emb.push_back(vis_emb.back().data());
+                for (int k = 0; k < n; k++) work.push_back(img_tok);
+                i = j;
+            }
+            if (img_i != opt.images.size()) throw std::runtime_error("more images than <|image_pad|> runs in the prompt");
+            vis_ovl.image_token = img_tok;
+            model_->set_image_overlay(&vis_ovl);
+            reuse = 0;
+            work_prompt.swap(work);
+        }
+        const std::vector<int>& run_prompt = has_images ? work_prompt : prompt;
+        if (opt.search.n > 1) return generate_search(run_prompt, opt, cb, reuse);
         SpecDecoder dec(*model_);
         dec.kv_slot = active_;
         double save_ms = 0;
-        if (hyb) {
+        if (hyb && !has_images) {
             dec.reuse_mtp_valid = reuse_mtp;
             const int chunk = prefill_chunk();
             // snapshot position: at least hyb_margin_ tokens before the end of the prompt (the chat template re-renders the tail of the previous turn, e.g. the
             // generation prompt), and at least 16 tokens away from the chunk boundaries: prefill forwards of < 16 tokens use other kernels (other float order)
             // than the >= 16 ones, so the pieces on both sides of the snapshot have to stay >= 16 tokens, the same as in a cold prefill (see hyb_hit_ok)
-            const int snap = hyb_snap_pos((int)prompt.size() - 1 - hyb_margin_, chunk);
+            const int snap = hyb_snap_pos((int)run_prompt.size() - 1 - hyb_margin_, chunk);
             if (snap >= 64 && snap >= reuse + 64) {   // (a piece [reuse, snap) shorter than 16 tokens would run the other kernels)
                 dec.snap_at = snap;
                 dec.on_snapshot = [&](int pos, bool mtp_valid) {
                     const auto t0 = std::chrono::steady_clock::now();
-                    hyb_store(prompt, pos, chunk, mtp_valid);
+                    hyb_store(run_prompt, pos, chunk, mtp_valid);
                     save_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 };
             }
         }
         GenStats st;
         try {
-            st = dec.run(prompt, opt, cfg_.eos_token_ids, [&](int id) {
+            st = dec.run(run_prompt, opt, cfg_.eos_token_ids, [&](int id) {
                 if (!cb) return true;
                 if (!cb(id, detok.push(id))) { cancelled = true; return false; }
                 return true;
             }, reuse);
         } catch (...) {
+            if (has_images) model_->set_image_overlay(nullptr);
             slots_[active_].tokens.clear();
             hyb_hit_ = nullptr;
             throw;
         }
+        if (has_images) model_->set_image_overlay(nullptr);
         hyb_hit_ = nullptr;
-        slots_[active_].tokens = dec.committed();
+        if (has_images) slots_[active_].tokens.clear();   // image KV must not enter the token-keyed prefix cache
+        else slots_[active_].tokens = dec.committed();
         slots_[active_].stamp = ++clock_;
         st.cached_tokens = reuse;
-        if (hyb && lb::env_get("DEBUG_PC")) std::fprintf(stderr, "[pc-hyb] P=%zu cached=%d restore_ms=%.1f save_ms=%.1f snap_at=%d entries=%zu bytes=%zu budget=%zu prefill_s=%.2f\n", prompt.size(), reuse, sel_ms, save_ms, dec.snap_at, hyb_cache_.size(), hyb_bytes(), hyb_budget_, st.prefill_s);
+        if (hyb && lb::env_get("DEBUG_PC")) std::fprintf(stderr, "[pc-hyb] P=%zu cached=%d restore_ms=%.1f save_ms=%.1f snap_at=%d entries=%zu bytes=%zu budget=%zu prefill_s=%.2f\n", run_prompt.size(), reuse, sel_ms, save_ms, dec.snap_at, hyb_cache_.size(), hyb_bytes(), hyb_budget_, st.prefill_s);
         if (cancelled) st.finish_reason = "cancelled";
         if (model_->moe_turbo.active() && model_->moe_stat_tokens() > 0)
             std::fprintf(stderr, "[moe-turbo] avg experts/token-layer %.3f over %ld decode tokens*layers\n", model_->moe_avg_experts(), model_->moe_stat_tokens());
@@ -447,6 +496,33 @@ private:
     std::unique_ptr<Tokenizer> tok_;
     Isa isa_ = Isa::Scalar;
     std::unique_ptr<Transformer> model_;
+    std::string lbt_path_;                          // for the vision sidecar (<stem>.visual.vlt)
+    std::unique_ptr<LbtFile> vision_file_;          // must outlive vision_
+    std::unique_ptr<VisionEncoder> vision_;         // loaded lazily on the first image request
+
+    bool ensure_vision(std::string* err) {
+        if (vision_) return true;
+        std::string path;
+        if (const char* e = lb::env_get("VISION_SIDECAR")) path = e;
+        if (path.empty()) {
+            path = lbt_path_;
+            const size_t dot = path.rfind('.');
+            if (dot != std::string::npos) path = path.substr(0, dot);
+            path += ".visual.vlt";
+        }
+        auto vf = std::make_unique<LbtFile>();
+        if (!vf->open(path, err)) return false;
+        auto ve = std::make_unique<VisionEncoder>();
+        if (!ve->load(*vf, err)) return false;
+        vision_file_ = std::move(vf);
+        vision_ = std::move(ve);
+        return true;
+    }
+
+public:
+    void set_lbt_path(std::string p) { lbt_path_ = std::move(p); }
+
+private:
 };
 
 }  // namespace
@@ -470,7 +546,9 @@ std::unique_ptr<Engine> Engine::load(const std::string& lbt_path, std::string* e
     if (!tok) { if (err) *err = "tokenizer: " + e; return nullptr; }
     if (cfg.eos_token_ids.empty() && tok->eos_token_id() >= 0) cfg.eos_token_ids.push_back(tok->eos_token_id());
     try {
-        return std::make_unique<EngineImpl>(std::move(file), std::move(cfg), std::move(tok), opts);
+        auto eng = std::make_unique<EngineImpl>(std::move(file), std::move(cfg), std::move(tok), opts);
+        eng->set_lbt_path(lbt_path);   // vision sidecar lookup (<stem>.visual.vlt), loaded lazily
+        return eng;
     } catch (const std::exception& ex) {
         if (err) *err = ex.what();
         return nullptr;

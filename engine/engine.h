@@ -51,6 +51,10 @@ struct ModelConfig {
 
 struct ChatMessage { std::string role, content; };
 
+// One image of a vision request: RGB8, already decoded (stb_image on the server side). The engine
+// smart-resizes, runs the vision tower and substitutes the embeddings at the <|image_pad|> positions.
+struct PromptImage { std::vector<uint8_t> rgb; int width = 0, height = 0; };
+
 struct SamplingParams {
     float temperature = 0.f;   // 0 => greedy (argmax)
     float top_p = 1.f;
@@ -96,6 +100,7 @@ struct GenOptions {
     std::vector<int> stop_tokens;   // additional stop ids (eos ids from the model are always stops)
     int n_threads = 0;              // 0 => hardware concurrency
     SearchOptions search;
+    std::vector<PromptImage> images;   // vision: in prompt order; the prompt must carry one <|image_pad|> run per image
 };
 
 struct GenStats {

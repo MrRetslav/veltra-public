@@ -239,6 +239,23 @@ public:
     const std::vector<char>& draft_skip_mask() const { return draft_skip_; }
     // Draft-only vocabulary shortlist (ids). Empty = full vocab. Verify passes always use the full head.
     void set_draft_vocab(const std::vector<int>& ids);
+
+    // Vision overlay (Route A): precomputed image embeddings that replace the token embedding at the
+    // given absolute prompt positions (the <|image_pad|> runs). Set by the Engine before prefill, cleared after.
+    struct ImageOverlay {
+        int image_token = -1;              // informational: the id the runs were detected for
+        std::vector<int> pos;              // absolute start position of each image run
+        std::vector<int> len;              // run length (grid tokens) per image
+        std::vector<const float*> emb;     // len * hidden f32 row-major per image
+        bool empty() const { return pos.empty(); }
+        // Row of the embedding for absolute position p, or nullptr when p is not inside any image run.
+        const float* row_at(int p, int hidden) const {
+            for (size_t j = 0; j < pos.size(); j++)
+                if (p >= pos[j] && p < pos[j] + len[j]) return emb[j] + (size_t)(p - pos[j]) * hidden;
+            return nullptr;
+        }
+    };
+    void set_image_overlay(const ImageOverlay* o) { img_overlay_ = o; }
     // Permanently restrict the output head to these token ids (others get -inf): fewer bytes streamed per token.
     void set_head_vocab(const std::vector<int>& ids);
     // Exact greedy head over ALL ids: INT8 screening with a per-row error bound, then f16 re-evaluation of every row
@@ -514,6 +531,7 @@ private:
     Isa isa_;
     ThreadPool pool_;
     KvCache kv_;
+    const ImageOverlay* img_overlay_ = nullptr;   // image embeddings for the current prefill (not owned)
     std::vector<LayerWeights> layers_;
     std::vector<char> draft_skip_;
     std::vector<int> draft_vocab_;

@@ -2351,7 +2351,10 @@ void Transformer::forward(const int* tokens, int T, int start, const ForwardOpts
         int id = tokens[t];
         if (id < 0 || id >= cfg_.vocab_size) fail("token id out of range");
         float* dst = use_hc ? &hyper_x_[(size_t)t * CH] : &x_[(size_t)t * H];
-        if (tok_emb_->dtype == DT_I8) {
+        const float* ovr = img_overlay_ ? img_overlay_->row_at(start + t, H) : nullptr;
+        if (ovr) {
+            std::memcpy(dst, ovr, (size_t)H * 4);   // vision tower output replaces the <|image_pad|> embedding
+        } else if (tok_emb_->dtype == DT_I8) {
             const int8_t* r = (const int8_t*)tok_emb_->data + (size_t)id * H;
             float s = 1.f;
             if (tok_scale_) { uint16_t hs; std::memcpy(&hs, tok_scale_->data + 2 * (size_t)id, 2); s = f16_to_f32(hs); }
