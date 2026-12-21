@@ -145,7 +145,10 @@ public:
         if (has_images) {
             if (opt.search.n > 1) throw std::runtime_error("vision requests do not support search branches");
             std::string ve;
-            if (!ensure_vision(&ve)) throw std::runtime_error("vision: " + ve);
+            if (!ensure_vision(&ve)) {
+                std::fprintf(stderr, "[vision] %s\n", ve.c_str());   // the path stays in the server log, not in the API reply
+                throw std::runtime_error("vision: no usable vision sidecar (<model name>.visual.vlt) for this model");
+            }
             const int img_tok = vision_->cfg().image_token_id;
             std::vector<int> work;
             work.reserve(prompt.size());
