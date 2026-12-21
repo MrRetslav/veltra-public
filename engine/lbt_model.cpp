@@ -1599,8 +1599,16 @@ void linear_forward(const LbLinear& w, Isa isa, const float* x, int T, float* y,
             }
             for (; t < T; t++) y[(size_t)t * m + r] = dot_f16(x + (size_t)t * n, wr, n);
         };
-        if (pool && pool->size() > 1 && m >= 16) pool->run(m, fn);
-        else for (int r = 0; r < m; r++) fn(r);
+        if (pool && pool->size() > 1 && m >= 16) {
+            // chunk rows (~4 tasks per thread): one task per row means thousands of atomic
+            // done_ increments on the same cache line - on small hot gemvs (MTP fc 2048x2048,
+            // T<=4) that costs milliseconds per pass instead of microseconds
+            const int ntask = std::max(1, pool->size() * 4);
+            const int chunk = (m + ntask - 1) / ntask;
+            pool->run((m + chunk - 1) / chunk, [&](int ti) {
+                for (int r = ti * chunk, r1 = std::min(m, (ti + 1) * chunk); r < r1; r++) fn(r);
+            });
+        } else for (int r = 0; r < m; r++) fn(r);
         if (!w.bias.empty())
             for (int t = 0; t < T; t++)
                 for (int i = 0; i < m; i++) y[(size_t)t * m + i] += w.bias[i];
