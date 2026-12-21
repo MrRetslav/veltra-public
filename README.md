@@ -87,6 +87,20 @@ to stay in memory. Measured on this tree (reference machine, 9 December 2026, 4 
 27.37 with `--adaptive-draft`, 27.71 with `--adaptive-draft` + `VELTRA_ADAPT_NGRAM=1`; the greedy output was identical in all four (4/4 MD5, same configuration without drafting as the reference). The gain of adaptive drafting over
 plain MTP here (+0.7% / +1.9%) is within run-to-run noise; the R&D report (+7.8% for the n-gram extension) was not reproduced on these short prompts.
 
+## Optional features
+
+All of these are off by default.
+
+| feature | how to turn it on | notes |
+|---|---|---|
+| MTP drafting with temperature > 0 | `--mtp 1` and `VELTRA_MTP_SAMP=1` (draft the most likely token) or `2` (draft a sampled token) | rejection sampling keeps the output distribution; the text differs from a run without it at the same seed. Short smoke test on Qwen3.6 only |
+| screened output head with temperature > 0 | `VELTRA_SAMP_SCREEN=1` together with `--screen-head` or `--apex` | an approximation: tokens outside the screened set get no probability |
+| larger request bodies | `VELTRA_BODY_MB=N` (1 to 256) for `/v1/chat/completions` and `/v1/completions`, default 1 MiB | the body is read before the token check, so raise it only on a trusted network |
+| MTP fusion weights in f16 | `--mtp-fc f16` on `python/export_qwen4_stream.py` | no full conversion was run with this option yet |
+| image input, Qwen4 only, experimental | `python python/export_qwen4_visual.py --mmproj mmproj-BF16.gguf --out <model name>.visual.vlt`, put the file next to the model (or set `VELTRA_VISION_SIDECAR`), send `image_url` parts with a base64 `data:` URI | request handling is tested, image answers are not. The text model uses plain positions for image tokens, not the 3D positions of the reference model, so answers can differ from it |
+
+Image limits per request: at most 8 images, 16384 pixels per side, 64 megapixels and an aspect ratio of 200:1. Images do not work in batch mode. A photo often needs `VELTRA_BODY_MB` above the default.
+
 ## Hardware requirements
 
 | model | `.vlt` size | RAM the start-up check wants free | measured here (reference machine, decode) |

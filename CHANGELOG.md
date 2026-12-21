@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased: community pull requests #11 to #16
+
+- MTP drafting under sampling (`VELTRA_MTP_SAMP`) and a screened head under sampling (`VELTRA_SAMP_SCREEN`), both off by default (#13, @Reschuna). Fixed while merging: the draft distribution is now stored completely, otherwise the output distribution was biased.
+- Experimental Qwen4 image input through a `*.visual.vlt` sidecar (#15, @Reschuna). Fixed while merging: a heap buffer overflow in the image resize, plus limits on image size and count.
+- `VELTRA_BODY_MB` (#14), `--mtp-fc f16` for the Qwen4 converter (#12) and row chunking for f16 `linear_forward` (#11), all by @Reschuna.
+- Fixed a use-after-scope in the hybrid prefix cache snapshot (#16, @YacineSot).
+
 ## Unreleased: `veltra_v5_lossless` (Qwen4-35B-A3B 38.48 tok/s) & `de-1` benchmarks
 
 - **Qwen4-35B-A3B `veltra_v5_lossless`:** Ported L3-resident EAGLE-3 drafter (`--eagle3-draft`), tree-aware DeltaNet/PLE/Attention/QSA verifier (`VELTRA_Q4_TREE`), parallel 2-level `lm_head` screening, wide-batch AVX2 nibble kernels (`NIB_WIDE`), fused `quant_ts`, `HCW_F1..F6` fusions, and `v7B` grouped-head attention (`38.48 tok/s` mean / `57.34` edit / `33.73` long_ctx, `14/14` bit-exact MD5 parity vs `8.77-12.74 tok/s` `llama.cpp`).
