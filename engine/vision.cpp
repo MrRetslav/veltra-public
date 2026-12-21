@@ -17,7 +17,14 @@
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STB_IMAGE_STATIC
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"   // STB_IMAGE_STATIC leaves unused decoders
+#endif
 #include "../third_party/stb/stb_image.h"
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
 
 namespace lb {
 namespace {
@@ -125,7 +132,11 @@ bool image_size_allowed(int w, int h, std::string* err) {
 
 bool vision_load_image_mem(const uint8_t* data, size_t n, std::vector<uint8_t>* rgb, int* w, int* h, std::string* err) {
     int cw = 0, ch = 0, comp = 0;
-    if (stbi_info_from_memory(data, (int)n, &cw, &ch, &comp) && !image_size_allowed(cw, ch, err)) return false;
+    if (!stbi_info_from_memory(data, (int)n, &cw, &ch, &comp)) {
+        if (err) *err = "stb_image: not a supported image";
+        return false;
+    }
+    if (!image_size_allowed(cw, ch, err)) return false;
     unsigned char* px = stbi_load_from_memory(data, (int)n, &cw, &ch, &comp, 3);
     if (!px) {
         if (err) *err = std::string("stb_image: ") + stbi_failure_reason();
@@ -140,7 +151,11 @@ bool vision_load_image_mem(const uint8_t* data, size_t n, std::vector<uint8_t>* 
 
 bool vision_load_image_file(const std::string& path, std::vector<uint8_t>* rgb, int* w, int* h, std::string* err) {
     int cw = 0, ch = 0, comp = 0;
-    if (stbi_info(path.c_str(), &cw, &ch, &comp) && !image_size_allowed(cw, ch, err)) return false;
+    if (!stbi_info(path.c_str(), &cw, &ch, &comp)) {
+        if (err) *err = "stb_image: not a supported image";
+        return false;
+    }
+    if (!image_size_allowed(cw, ch, err)) return false;
     unsigned char* px = stbi_load(path.c_str(), &cw, &ch, &comp, 3);
     if (!px) {
         if (err) *err = "stb_image: cannot load " + path + " (" + stbi_failure_reason() + ")";

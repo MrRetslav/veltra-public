@@ -41,7 +41,7 @@ int main(int argc, char** argv) {
     const double n = (double)out.size() - bad;
     const double mean = n > 0 ? sum / n : 0.0;
     const double std_ = n > 1 ? std::sqrt(std::max(0.0, sum2 / n - mean * mean)) : 0.0;
-    std::fprintf(stderr, "out: %zu floats (%dx%d) mean=%.6f std=%.6f min=%.6f max=%.6f nonfinite=%ld\n",
+    std::fprintf(stderr, "out: %zu floats (%dx%zu) mean=%.6f std=%.6f min=%.6f max=%.6f nonfinite=%ld\n",
                  out.size(), c.out_hidden, out.size() / c.out_hidden, mean, std_, mn, mx, bad);
     if (argc > 3) {
         FILE* o = std::fopen(argv[3], "wb");
