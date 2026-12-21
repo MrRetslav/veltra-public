@@ -3,7 +3,7 @@
 
 The main .vlt (export_qwen4_stream.py) drops the vision tower on purpose ("Vision tower dropped").
 This script packages JUST the tower (447M params) as a sidecar container that the engine loads
-next to the main model (`<main-stem>.visual.vlt`, or --visual / VELTRA_VISUAL).
+next to the main model (`<main-stem>.visual.vlt`, or VELTRA_VISION_SIDECAR).
 
 Source: the mmproj-BF16.gguf that ships with the Qwen4 GGUFs (llama.cpp naming, verified against
 llama.cpp v1.1.1 tools/mtmd/models/qwen3vl.cpp — projector_type qwen3vl_merger):

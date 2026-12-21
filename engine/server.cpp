@@ -423,6 +423,8 @@ std::string message_text(const Json& m, std::vector<lb::PromptImage>* images) {
                 lb::PromptImage im;
                 if (!lb::vision_load_image_mem(reinterpret_cast<const uint8_t*>(raw.data()), raw.size(), &im.rgb, &im.width, &im.height, &err))
                     throw bad_request("image decode failed: " + err);
+                if (images->size() >= static_cast<size_t>(lb::kVisionMaxImagesPerRequest))
+                    throw bad_request("too many images in one request (at most " + itos(lb::kVisionMaxImagesPerRequest) + ")");
                 images->push_back(std::move(im));
                 text += "<|vision_start|><|image_pad|><|vision_end|>";
             } else {

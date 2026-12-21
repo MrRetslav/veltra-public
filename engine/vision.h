@@ -19,6 +19,12 @@ namespace lb {
 class LbtFile;
 class ThreadPool;
 
+// Input limits for one image. They bound what an API request can make the server allocate.
+constexpr int kVisionMaxSide = 16384;
+constexpr long long kVisionMaxPixels = 64LL << 20;
+constexpr int kVisionMaxAspect = 200;
+constexpr int kVisionMaxImagesPerRequest = 8;
+
 struct VisionPreprocess {
     int factor = 32;                    // patch * spatial_merge
     long long min_pixels = 8 * 1024;    // mtmd set_limit_image_tokens(8, 4096) * (16*16*2*2)

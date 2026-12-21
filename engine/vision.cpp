@@ -1,6 +1,7 @@
 // Qwen4-VL vision tower — see vision.h for the semantics contract (llama.cpp mtmd qwen3vl 1:1).
 #include "vision.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -82,6 +83,7 @@ bool round_by_factor(int x, int f, bool half_even, int* out) {
 
 bool vision_smart_resize(int w, int h, const VisionPreprocess& pp, int* ow, int* oh) {
     if (w <= 0 || h <= 0) return false;
+    if (std::max(w, h) > (long long)kVisionMaxAspect * std::min(w, h)) return false;
     const int f = pp.factor;
     int wb, hb;
     round_by_factor(w, f, pp.round_half_even, &wb);
@@ -110,8 +112,20 @@ int vision_image_tokens(int w, int h, const VisionPreprocess& pp) {
 
 // ----------------------------------------------------------------------------- stb decode
 
+namespace {
+bool image_size_allowed(int w, int h, std::string* err) {
+    if (w > 0 && h > 0 && w <= kVisionMaxSide && h <= kVisionMaxSide && (long long)w * h <= kVisionMaxPixels &&
+        std::max(w, h) <= (long long)kVisionMaxAspect * std::min(w, h)) return true;
+    if (err) *err = "image " + std::to_string(w) + "x" + std::to_string(h) + " is outside the limits (side " +
+                    std::to_string(kVisionMaxSide) + ", " + std::to_string(kVisionMaxPixels) + " pixels, aspect ratio " +
+                    std::to_string(kVisionMaxAspect) + ":1)";
+    return false;
+}
+}  // namespace
+
 bool vision_load_image_mem(const uint8_t* data, size_t n, std::vector<uint8_t>* rgb, int* w, int* h, std::string* err) {
     int cw = 0, ch = 0, comp = 0;
+    if (stbi_info_from_memory(data, (int)n, &cw, &ch, &comp) && !image_size_allowed(cw, ch, err)) return false;
     unsigned char* px = stbi_load_from_memory(data, (int)n, &cw, &ch, &comp, 3);
     if (!px) {
         if (err) *err = std::string("stb_image: ") + stbi_failure_reason();
@@ -126,6 +140,7 @@ bool vision_load_image_mem(const uint8_t* data, size_t n, std::vector<uint8_t>* 
 
 bool vision_load_image_file(const std::string& path, std::vector<uint8_t>* rgb, int* w, int* h, std::string* err) {
     int cw = 0, ch = 0, comp = 0;
+    if (stbi_info(path.c_str(), &cw, &ch, &comp) && !image_size_allowed(cw, ch, err)) return false;
     unsigned char* px = stbi_load(path.c_str(), &cw, &ch, &comp, 3);
     if (!px) {
         if (err) *err = "stb_image: cannot load " + path + " (" + stbi_failure_reason() + ")";
@@ -587,14 +602,14 @@ bool VisionEncoder::prep(const uint8_t* rgb, int w, int h, std::vector<float>* n
         if (err) *err = "image size invalid for smart_resize";
         return false;
     }
-    img_u8_.resize((size_t)w * h * 3);
+    img_u8_.resize((size_t)ow * oh * 3);   // resample_v writes the OUTPUT size (larger than the input when upscaling)
     ResampleAxis ax_h, ax_v;
     if (!precompute_axis(w, ow, &ax_h) || !precompute_axis(h, oh, &ax_v)) {
         if (err) *err = "resize axis precompute failed";
         return false;
     }
     // horizontal then vertical (uint8 between passes, like mtmd/Pillow)
-    std::vector<uint8_t> tmp((size_t)oh * w * 3);
+    std::vector<uint8_t> tmp((size_t)h * ow * 3);   // after the horizontal pass: h rows of ow pixels
     resample_h(rgb, w, h, ow, ax_h, tmp.data());
     resample_v(tmp.data(), ow, h, oh, ax_v, img_u8_.data());
     // normalize -> channel planar [-1, 1]

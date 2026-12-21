@@ -107,12 +107,12 @@ if(LB_BUILD_TESTS)
   target_compile_options(veltra-pctest PRIVATE ${LB_WARN} ${LB_OPT})
   add_executable(veltra-qwen4-parity engine/qwen4_parity.cpp)
   target_link_libraries(veltra-qwen4-parity PRIVATE littlebit_core)
+  target_compile_options(veltra-qwen4-parity PRIVATE ${LB_WARN} ${LB_OPT})
 
 if(UNIX AND NOT APPLE)
   add_executable(veltra-vision-probe engine/vision_probe.cpp)
   target_link_libraries(veltra-vision-probe PRIVATE littlebit_core)
 endif()
-  target_compile_options(veltra-qwen4-parity PRIVATE ${LB_WARN} ${LB_OPT})
 endif()
 
 # ---- web UI -> generated/embedded_ui.h (served by veltra-server / veltra.exe when no --web-dir is given)

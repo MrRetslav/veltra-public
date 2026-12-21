@@ -45,3 +45,8 @@ Copyright (c) 1991-2026 Unicode, Inc. Distributed under the Unicode License V3: 
 
 No model weights are part of this repository. Model files keep the licence of their authors. The Qwen3 and Qwen3.6 models used in the
 benchmarks are published under Apache-2.0 by the Qwen team; check the model card of every file you download.
+
+## stb_image (MIT or public domain)
+
+`third_party/stb/stb_image.h` (v2.34, https://github.com/nothings/stb) decodes the images of vision requests. It is unmodified.
+It is dual licensed; the full text of both options (MIT License, Copyright (c) 2017 Sean Barrett, or the Unlicense) is at the end of the file.
