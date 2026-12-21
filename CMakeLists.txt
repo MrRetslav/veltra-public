@@ -68,6 +68,7 @@ set(LB_CORE_SRC
   engine/q4k_quant.cpp
   engine/budget_probe.cpp
   engine/membw.cpp
+  engine/vision.cpp
   engine/cpu_topology.cpp
   engine/veltra_config.cpp
   engine/setup_selftest.cpp
@@ -106,6 +107,11 @@ if(LB_BUILD_TESTS)
   target_compile_options(veltra-pctest PRIVATE ${LB_WARN} ${LB_OPT})
   add_executable(veltra-qwen4-parity engine/qwen4_parity.cpp)
   target_link_libraries(veltra-qwen4-parity PRIVATE littlebit_core)
+
+if(UNIX AND NOT APPLE)
+  add_executable(veltra-vision-probe engine/vision_probe.cpp)
+  target_link_libraries(veltra-vision-probe PRIVATE littlebit_core)
+endif()
   target_compile_options(veltra-qwen4-parity PRIVATE ${LB_WARN} ${LB_OPT})
 endif()
 

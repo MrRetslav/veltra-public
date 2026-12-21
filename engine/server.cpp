@@ -78,6 +78,7 @@
 #include "cluster.h"
 #include "cpu_topology.h"
 #include "engine.h"
+#include "vision.h"
 #include "http.h"
 #include <filesystem>
 
@@ -361,8 +362,34 @@ std::optional<bool> opt_bool(const Json& o, std::string_view key) {
     return v->boolean;
 }
 
-// Message content: a string, null, or an array of {"type":"text","text":...} parts.
-std::string message_text(const Json& m) {
+// Message content: a string, null, or an array of {"type":"text"} and {"type":"image_url"} parts.
+// Image parts are decoded (data: URI, base64) and collected in `images` (in order); the text gets the
+// Qwen vision markers so the tokenizer yields <|vision_start|><|image_pad|><|vision_end|>.
+std::string b64_decode(const std::string& in, std::string* err) {
+    auto val = [](char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    };
+    std::string out;
+    out.reserve(in.size() / 4 * 3);
+    int acc = 0, bits = 0;
+    for (char c : in) {
+        if (c == '\n' || c == '\r' || c == ' ' || c == '\t') continue;
+        if (c == '=') break;
+        const int v = val(c);
+        if (v < 0) { *err = "invalid base64 character"; return {}; }
+        acc = (acc << 6) | v;
+        bits += 6;
+        if (bits >= 8) { bits -= 8; out.push_back((char)((acc >> bits) & 0xFF)); }
+    }
+    return out;
+}
+
+std::string message_text(const Json& m, std::vector<lb::PromptImage>* images) {
     const Json* c = present(m, "content");
     if (!c) return {};
     if (c->kind == Json::Kind::String) return c->str;
@@ -370,15 +397,41 @@ std::string message_text(const Json& m) {
         std::string text;
         for (const Json& part : c->items) {
             const Json* type = part.get("type");
-            const Json* t = part.get("text");
-            if (part.kind != Json::Kind::Object || !type || type->kind != Json::Kind::String ||
-                type->str != "text" || !t || t->kind != Json::Kind::String)
-                throw bad_request("only text content parts are supported");
-            text += t->str;
+            if (part.kind != Json::Kind::Object || !type || type->kind != Json::Kind::String)
+                throw bad_request("each content part needs a string 'type'");
+            if (type->str == "text") {
+                const Json* t = part.get("text");
+                if (!t || t->kind != Json::Kind::String) throw bad_request("'text' part needs a string 'text'");
+                text += t->str;
+            } else if (type->str == "image_url") {
+                const Json* iu = part.get("image_url");
+                const Json* url = nullptr;
+                if (iu && iu->kind == Json::Kind::Object) url = iu->get("url");
+                else if (iu && iu->kind == Json::Kind::String) url = iu;
+                if (!url || url->kind != Json::Kind::String)
+                    throw bad_request("'image_url' part needs image_url.url (a data: URI)");
+                const std::string& u = url->str;
+                const std::string marker = "data:";
+                if (u.rfind(marker, 0) != 0)
+                    throw bad_request("only data: URIs are supported for images (base64); http(s) fetch is not implemented");
+                const size_t b64 = u.find(";base64,");
+                if (b64 == std::string::npos)
+                    throw bad_request("image data URI must be base64-encoded (;base64,)");
+                std::string err;
+                const std::string raw = b64_decode(u.substr(b64 + 8), &err);
+                if (raw.empty()) throw bad_request("image decode failed: " + err);
+                lb::PromptImage im;
+                if (!lb::vision_load_image_mem(reinterpret_cast<const uint8_t*>(raw.data()), raw.size(), &im.rgb, &im.width, &im.height, &err))
+                    throw bad_request("image decode failed: " + err);
+                images->push_back(std::move(im));
+                text += "<|vision_start|><|image_pad|><|vision_end|>";
+            } else {
+                throw bad_request("only 'text' and 'image_url' content parts are supported");
+            }
         }
         return text;
     }
-    throw bad_request("'content' must be a string or an array of text parts");
+    throw bad_request("'content' must be a string or an array of parts");
 }
 
 ChatRequest parse_chat(const Json& root, const Server& srv) {
@@ -413,7 +466,7 @@ ChatRequest parse_chat(const Json& root, const Server& srv) {
             const Json* role = present(m, "role");
             if (!role || role->kind != Json::Kind::String || role->str.empty())
                 throw bad_request("each message needs a non-empty string 'role'");
-            cr.messages.push_back(lb::ChatMessage{role->str, message_text(m)});
+            cr.messages.push_back(lb::ChatMessage{role->str, message_text(m, &cr.gen.images)});
         }
     }
 
@@ -707,7 +760,10 @@ void generate_and_reply(Server& srv, sock_t c, const ChatRequest& cr, const std:
     lb::GenStats st;
     bool failed = false;
     std::string failure;
-    if (use_sched && srv.sched) {
+    if (use_sched && srv.sched && !cr.gen.images.empty()) {
+        failed = true;   // batch decode has no vision overlay path (v1)
+        failure = "vision (image) requests are not supported in batch mode";
+    } else if (use_sched && srv.sched) {
         auto job = std::make_shared<BatchJob>();
         job->prompt = prompt;
         job->opt = cr.gen;
