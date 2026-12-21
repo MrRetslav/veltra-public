@@ -2943,15 +2943,17 @@ int Transformer::mtp_draft_sample(const float* x, const SamplingParams* sp, std:
     }
     const double u = std::uniform_real_distribution<double>(0.0, 1.0)(*rng) * s2;
     double c = 0.0;
-    int chosen = bi >= 0 ? bi : 0;
+    int chosen = -1;
+    // q_out has to hold the whole distribution, also the entries after the drawn one: the rejection step takes the
+    // residual max(p - q, 0) over all of q, a prefix of q would bias the output.
     for (size_t j = 0; j < kept.size(); j++) {
         q_out->id[q_out->n] = kept[j].second;
         q_out->p[q_out->n] = (float)(kept[j].first / s2);
         q_out->n++;
         c += kept[j].first;
-        if (u < c) { chosen = kept[j].second; break; }
+        if (chosen < 0 && u < c) chosen = kept[j].second;
     }
-    return chosen;
+    return chosen >= 0 ? chosen : kept.back().second;
 }
 
 int run_screen2lvl_selftest(std::string& report) {

@@ -1277,8 +1277,9 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
                 for (int i = 0; i < need; i++) {
                     int d;
                     if (greedy) d = argmax(dl.data(), V);
-                    else { sampling_probs(dl.data(), V, opt.sampling, q); d = sample_from(q, rng); }
-                    if (!greedy) {
+                    else {
+                        // the draft must be drawn from exactly the q that the acceptance test uses: build the sparse q first, then draw from it
+                        sampling_probs(dl.data(), V, opt.sampling, q);
                         qd.resize(drafts.size() + 1);  // entries before neural ones stay empty (one-hot ngram)
                         MtpQ& mq = qd[drafts.size()];   // densify -> sparse: acceptance/residual only need q[d] + p's support
                         mq.n = 0;
@@ -1293,6 +1294,11 @@ GenStats SpecDecoder::run(const std::vector<int>& prompt, const GenOptions& opt,
                         } else {
                             for (int j = 0; j < V; j++) if (q[j] > 0.f) { mq.id[mq.n] = j; mq.p[mq.n] = q[j]; mq.n++; }
                         }
+                        if (mq.n == 0) { mq.id[0] = argmax(dl.data(), V); mq.p[0] = 1.f; mq.n = 1; }
+                        const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+                        double c = 0.0;
+                        d = mq.id[mq.n - 1];
+                        for (int j = 0; j < mq.n; j++) { c += mq.p[j]; if (u < c) { d = mq.id[j]; break; } }
                     }
                     drafts.push_back(d);
                     if (i + 1 < need) {
