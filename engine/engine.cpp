@@ -147,7 +147,7 @@ public:
             const int snap = hyb_snap_pos((int)prompt.size() - 1 - hyb_margin_, chunk);
             if (snap >= 64 && snap >= reuse + 64) {   // (a piece [reuse, snap) shorter than 16 tokens would run the other kernels)
                 dec.snap_at = snap;
-                dec.on_snapshot = [&](int pos, bool mtp_valid) {
+                dec.on_snapshot = [&, chunk](int pos, bool mtp_valid) {
                     const auto t0 = std::chrono::steady_clock::now();
                     hyb_store(prompt, pos, chunk, mtp_valid);
                     save_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
