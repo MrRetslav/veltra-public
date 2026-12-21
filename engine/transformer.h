@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <random>
 #include <utility>
 #include <string>
 #include <vector>
@@ -204,6 +205,10 @@ struct ForwardOpts {
     int logits_from = 0;              // compute logits for token indices >= logits_from (T => none)
     bool greedy = false;              // only the argmax of the logits is used: allows the exact 2-stage head
     bool screen_ok = true;            // false: never use the probabilistic 4-bit screened head (--screen-head) for this forward (any sampling request)
+    // VELTRA_SAMP_SCREEN: sampling may use the screened head - surviving rows get exact int8
+    // logits, excluded rows -inf (sampling sees the distribution over the support; it distorts only
+    // around the rejected mass - measurable via same-seed agreement).
+    bool screen_sampling = false;
     // REST union head (greedy verify passes only, needs --screen-head and screen_ok): the T <= 16 logits rows share ONE 4-bit scan of the head (the 256-row chunk stays in
     // L2 across the tokens) instead of streaming the full int8 head; head_cand[t] (or -1) is the drafted token whose exact score lifts the pruning threshold of position t.
     bool union_head = false;
@@ -227,6 +232,14 @@ struct BatchOpts {
     int fast = -1;            // -1 = prefill-sized forwards (T >= 64) use the weight-stationary K-quant kernel / tile scales (float order != T=1), 0 = never (bit-identical to B=1), 1 = always
     bool count_experts = false;   // accumulate unique-expert statistics (T <= 256)
     int* greedy_argmax = nullptr; // optional [T]: greedy rows get their exact argmax id written here instead of T*V logits (screened head)
+};
+
+struct MtpQ {   // sparse draft distribution (renormalized) for the rejection acceptance min(1, p/q)
+    static constexpr int kMax = 96;
+    int n = 0;
+    int id[kMax] = {};
+    float p[kMax] = {};
+    float at(int tok) const { for (int i = 0; i < n; i++) if (id[i] == tok) return p[i]; return 0.f; }
 };
 
 class Transformer {
@@ -369,7 +382,15 @@ public:
     int rc3_nrm = 0;
     float rc3_nrm_g = 1.f;
     bool mtp_available() const { return mtp_l_ >= 0; }
-    int mtp_step(const float* hid, const int* next, int T, int start, int hnorm, bool draft, float* out_hidden);
+    // rng/sp/q_out (VELTRA_MTP_SAMP=2): sample the draft from the MTP distribution over the draft
+    // vocab (temperature/top-k/top-p like the target request) and write q back SPARSE to *q_out
+    // (leaving n=0 = argmax/one-hot as before).
+    bool head_screen_ready() const { return screen_head_; }   // --screen-head gebaut (4-bit/2-bit-Kopien existieren)
+    // rng/sp/q_out (VELTRA_MTP_SAMP=2): sample the draft from the MTP distribution over the draft
+    // vocab (temperature/top-k/top-p like the target request) and write q back SPARSE to *q_out
+    // (leaving n=0 = argmax/one-hot as before).
+    int mtp_step(const float* hid, const int* next, int T, int start, int hnorm, bool draft, float* out_hidden,
+                 std::mt19937_64* rng = nullptr, const SamplingParams* sp = nullptr, MtpQ* q_out = nullptr);
     void set_mtp_extra(const std::vector<int>& ids) {
         mtp_extra_.clear();
         mtp_extra_seen_.assign((size_t)cfg_.vocab_size, 0);
@@ -428,6 +449,7 @@ private:
     float screen_sg() const { return screen_bits_ == 2 ? screen_sigma2 : screen_sigma; }
     bool screen_head_ = false;
     bool lm_head_screen_ok_ = true;   // from ForwardOpts::screen_ok of the running forward
+    bool lm_head_screen_sample_ = false;   // VELTRA_SAMP_SCREEN: screening allowed for this (sampling) forward
     float* screen_est_out_ = nullptr; // probe only: lm_head_screen() copies the raw 4-bit scores here and returns
     int* lm_head_argmax_ = nullptr;
     void probe_capture(int l, int T);
@@ -435,6 +457,7 @@ private:
     void load_hybrid_layer(int i, LayerWeights& w);
     void load_mtp();
     int mtp_draft_argmax(const float* x);
+    int mtp_draft_sample(const float* x, const SamplingParams* sp, std::mt19937_64* rng, MtpQ* q_out);
     int mtp_l_ = -1;                       // MTP layer index in layers_ (-1 = no MTP block)
     LbLinear mtp_fc_, mtp_fc_emb_, mtp_fc_hid_;
     LayerWeights::HcWeights hc_mixer_, mtp_hc_mixer_;
@@ -443,6 +466,10 @@ private:
     std::vector<uint8_t> mtp_extra_seen_;
     struct MtpBest { float v; int id; float s; };   // per chunk: best score, its id, sum of exp(score - v)
     std::vector<MtpBest> mtp_best_;
+    std::vector<float> mtp_scores_;   // draft-vocab scores [0,N) (scratch, used only by mtp_draft_sample)
+    std::vector<float> mtp_x_sc_;     // prompt-extra scores with id >= N (overlapping ids already sit in [0,N))
+    std::vector<int> mtp_xi_;         // indices of the extras used in mtp_extra_
+    std::vector<float> mtp_kscr_;     // scratch for the top-k threshold (copy of the support scores)
     float mtp_p_ = 0.f;
     int mtp_alt_id_[2] = {-1, -1};
     float mtp_alt_p_[2] = {0.f, 0.f};
