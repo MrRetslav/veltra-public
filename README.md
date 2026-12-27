@@ -130,6 +130,14 @@ All benchmarks below were measured on the same reference machine: **AMD Ryzen 9 
 
 ---
 
+### Faster Qwen4 prefill (opt-in)
+
+`VELTRA_HC_FUSE_TILE=1` reads prompts about **8.5% faster** on Qwen4-35B-A3B, with bit-identical output (AVX2, measured with MTP off).
+
+![Qwen4-35B prefill: 130.0 to 139.8 tok/s at 512 tokens, 132.1 to 143.3 at 2048 tokens](docs/charts/prefill_hc_fuse.svg)
+
+Method and raw figures: [docs/BENCHMARKS.md](docs/BENCHMARKS.md#qwen4-prefill-veltra_hc_fuse_tile-27-december-2026).
+
 ### 1. Qwen4-35B-A3B (`veltra_v5_lossless`, 9 Threads, 14/14 Bit-Exact MD5)
 
 *Methodology: 9 pinned physical threads, `temp=0`, `n_predict=128`, 3-rep median across 4 fixed prompts (`code_cpp_gen`, `chat_nl`, `chat_en`, `code_cpp_edit`) + 2-rep `long_ctx` (2,362 prompt tokens). `llama.cpp` (`03ab4fa`, 2026-12-10) ran `unsloth/Qwen4-35B-A3B-GGUF` (`UD-Q4_K_M`, 2 shards, `32.8 GiB`, `-t 9 -c 4096 --parallel 1 -ngl 0`). Veltra ran `q4_35b_qk.lbt` (`--apex --moe-k 5`) with the 37.31 MB L3-resident EAGLE-3 drafter (`v5_bigft`) + `VELTRA_Q4_TREE=1`.*

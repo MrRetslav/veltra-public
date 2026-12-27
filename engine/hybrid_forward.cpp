@@ -213,10 +213,12 @@ static void hc_silu_scale_avx512(float* d, size_t n, float invC) {
 }
 
 __attribute__((target("avx2,fma,f16c")))
-static void hc_mix4_chunk_avx2(const float* hn, const float* up, int H, int j0, int j1, float invC, float* mo) {
+// u_stride / u_off: the up outputs may sit in a small local buffer (stride u_stride, column j at j + u_off) instead of rows of H.
+static void hc_mix4_chunk_avx2(const float* hn, const float* up, int H, int j0, int j1, float invC, float* mo, int u_stride = 0, int u_off = 0) {
     const __m256 vc = _mm256_set1_ps(invC);
     const float *h0 = hn, *h1 = hn + H, *h2 = hn + 2 * H, *h3 = hn + 3 * H;
-    const float *u0 = up, *u1 = up + H, *u2 = up + 2 * H, *u3 = up + 3 * H;
+    const int us = u_stride > 0 ? u_stride : H;
+    const float *u0 = up + u_off, *u1 = up + us + u_off, *u2 = up + 2 * us + u_off, *u3 = up + 3 * us + u_off;
     int j = j0;
     for (; j + 8 <= j1; j += 8) {
         __m256 acc = _mm256_mul_ps(fast_sigmoid_avx2(_mm256_loadu_ps(u0 + j)), _mm256_loadu_ps(h0 + j));
@@ -809,6 +811,25 @@ static void hcf_mix(void* c, int j0, int j1) {   // F3b: mix of output columns [
         hc_mix4_chunk_avx2(f->norm_out + (size_t)t * f->CH, f->u + (size_t)t * f->CH, f->H, j0, j1, f->invC, f->mixed + (size_t)t * f->H);
 #endif
 }
+static void hcf_pre_at(void* c, int t, float* norm_dst) {
+    const HcFuse* f = (const HcFuse*)c;
+#if defined(__x86_64__) || defined(_M_X64)
+    if (f->pend_sub)
+        for (int s = 0; s < f->C; s++) hc_fmadd_avx2(f->hyper_w + (size_t)t * f->CH + (size_t)s * f->H, f->pend_sub + (size_t)t * f->H, f->pend_inj[(size_t)t * f->C + s], f->H);
+#endif
+    rmsnorm_rows(f->hyper + (size_t)t * f->CH, f->norm_w, f->C, f->C, f->H, f->eps, norm_dst);
+}
+static void hcf_inj_tok(void* c, int t, const float* norm_t) {
+    const HcFuse* f = (const HcFuse*)c;
+    for (int s = 0; s < f->C; s++)
+        f->inj_out[(size_t)t * f->C + s] = 2.f * sigmoidf(dot_f16(norm_t, f->inject + (size_t)s * f->CH, f->CH) * f->invC);
+}
+static void hcf_mix_loc_at(void* c, int t, const float* norm_t, const float* u_loc, int j0, int j1) {
+    const HcFuse* f = (const HcFuse*)c;
+#if defined(__x86_64__) || defined(_M_X64)
+    hc_mix4_chunk_avx2(norm_t, u_loc, f->H, j0, j1, f->invC, f->mixed + (size_t)t * f->H, 64, -j0);
+#endif
+}
 static bool g_hcw_nofuse = false, g_hcw_in_verify = false;
 void Transformer::hyb_hc_flush_pending() {
     if (!hc_pend_.on) return;
@@ -839,11 +860,15 @@ void Transformer::hyb_hc_pre(const LayerWeights::HcWeights& hc, const float* hyp
     static const int hf3 = lb::env_get("HCW_F3") ? std::atoi(lb::env_get("HCW_F3")) : 1;
     static const bool hverify = lb::env_get("HCW_VERIFY") && std::atoi(lb::env_get("HCW_VERIFY")) != 0;
     if (hc_pend_.on && !(hf1 && !g_hcw_nofuse && hyper == hc_pend_.hyper && T == hc_pend_.T)) hyb_hc_flush_pending();
+    static const bool hc_fuse_tile = lb::env_get("HC_FUSE_TILE") && std::atoi(lb::env_get("HC_FUSE_TILE")) != 0;   // opt-in: prefill-sized forwards, see docs/CPU_TUNING.md
+    const bool can_fuse_tile = hf1 && !g_hcw_nofuse && hc_fuse_tile && C == 4 && isa_ == Isa::Avx2 && cpu_has_f16c_fma() && pool_.size() > 1 && T >= 8 && T <= 1024 &&
+                               (H % 64) == 0 && hc.down.is_nibble() && hc.up.is_nibble() && hc.down.nib.ntile > 0 && hc.up.nib.ntile > 0 && hc.down.bias.empty() && hc.up.bias.empty() &&
+                               lscratch_.tile_act && !get_nibble_act_tile();
     const bool can_fuse = hf1 && !g_hcw_nofuse && C == 4 && isa_ == Isa::Avx2 && cpu_has_f16c_fma() && pool_.size() > 1 && T <= 64 && (H % 64) == 0 &&
                           hc.down.is_nibble() && hc.up.is_nibble() && hc.down.nib.ntile > 0 && hc.up.nib.ntile > 0 && !lscratch_.tile_act && !get_nibble_act_tile();
-    if (hc_pend_.on && !can_fuse) hyb_hc_flush_pending();   // a deferred inject must never outlive a pre that cannot apply it
+    if (hc_pend_.on && !can_fuse && !can_fuse_tile) hyb_hc_flush_pending();   // a deferred inject must never outlive a pre that cannot apply it
     if (lb::env_get("HCW_DBG")) { static int shown = 0; if (shown++ < 3) std::fprintf(stderr, "HCW_DBG hf1=%d nofuse=%d C=%d isa=%d f16c=%d pool=%d T=%d H=%d down_nib=%d up_nib=%d dnt=%d upt=%d tile_act=%d nibtile=%d can=%d\n", hf1, (int)g_hcw_nofuse, C, (int)isa_, (int)cpu_has_f16c_fma(), pool_.size(), T, H, (int)hc.down.is_nibble(), (int)hc.up.is_nibble(), hc.down.nib.ntile, hc.up.nib.ntile, (int)lscratch_.tile_act, (int)get_nibble_act_tile(), (int)can_fuse); }
-    if (hverify && can_fuse && !g_hcw_in_verify) {   // run fused, keep its outputs, run the unfused reference, compare bitwise
+    if (hverify && (can_fuse || can_fuse_tile) && !g_hcw_in_verify) {   // run fused, keep its outputs, run the unfused reference, compare bitwise
         g_hcw_in_verify = true;
         const bool had_pend = hc_pend_.on;
         std::vector<float> hyper0, pend_sub0, pend_inj0;
@@ -865,11 +890,19 @@ void Transformer::hyb_hc_pre(const LayerWeights::HcWeights& hc, const float* hyp
         hyb_hc_pre(hc, hyper, T, use_res, mixed_out, inj_out);
         g_hcw_nofuse = false; g_hcw_in_verify = false;
         g_hcw_vcalls++;
-        bool bad = (had_pend && std::memcmp(hy1.data(), hyper, hy1.size() * 4)) || std::memcmp(m1.data(), mixed_out, m1.size() * 4) || std::memcmp(d1.data(), hc_d_buf_.data(), d1.size() * 4) ||
-                   std::memcmp(u1.data(), hc_u_buf_.data(), u1.size() * 4) || std::memcmp(n1.data(), hc_norm_buf_.data(), n1.size() * 4) ||
+        bool bad = (had_pend && std::memcmp(hy1.data(), hyper, hy1.size() * 4)) || std::memcmp(m1.data(), mixed_out, m1.size() * 4) ||
+                   (!can_fuse_tile && (std::memcmp(d1.data(), hc_d_buf_.data(), d1.size() * 4) ||   // the tiled path keeps d / u / norm in per-thread buffers
+                   std::memcmp(u1.data(), hc_u_buf_.data(), u1.size() * 4) || std::memcmp(n1.data(), hc_norm_buf_.data(), n1.size() * 4))) ||
                    (hi && std::memcmp(i1.data(), inj_out, i1.size() * 4));
-        if (bad) { g_hcw_vbad++; if (g_hcw_vbad <= 5) std::fprintf(stderr, "HCW_VERIFY MISMATCH T=%d mix=%d d=%d u=%d norm=%d inj=%d\n", T, (int)!!std::memcmp(m1.data(), mixed_out, m1.size() * 4), (int)!!std::memcmp(d1.data(), hc_d_buf_.data(), d1.size() * 4), (int)!!std::memcmp(u1.data(), hc_u_buf_.data(), u1.size() * 4), (int)!!std::memcmp(n1.data(), hc_norm_buf_.data(), n1.size() * 4), hi ? (int)!!std::memcmp(i1.data(), inj_out, i1.size() * 4) : -1); }
+        if (bad) { g_hcw_vbad++; if (g_hcw_vbad <= 5) std::fprintf(stderr, "HCW_VERIFY MISMATCH T=%d tiled=%d\n", T, (int)can_fuse_tile); }
         return;
+    }
+    if (can_fuse_tile) {
+        HcFuse hf{hyper, hc.norm.data(), nullptr, hc.inject, inj_out, nullptr, mixed_out, T, C, H, CH, cfg_.rms_norm_eps, 1.f / (float)C};
+        if (hc_pend_.on) { hf.hyper_w = hc_pend_.hyper; hf.pend_sub = hc_pend_.sub; hf.pend_inj = hc_pend_.inj; }
+        const HcFusedOps ops{hcf_silu, hcf_pre_at, (inj_out && hc.inject) ? hcf_inj_tok : nullptr, hcf_mix_loc_at, &hf, H};
+        if (nibble_hc_fused_tile(hc.down, hc.up, isa_, T, hc_d_buf_.data(), ops, lscratch_, &pool_)) { hc_pend_.on = false; return; }
+        hyb_hc_flush_pending();   // the kernel declined (shape or thread count) before touching anything: take the regular path
     }
     HCW_T0(hp0); HCW_CTX(2);
     if (T <= 2 && hc.down.is_nibble() && hc.up.is_nibble() && hc.down.nib.ntile > 0 && hc.up.nib.ntile > 0) {   // idle pool threads warm the down-projection weights while this thread does the serial norm/quantisation
