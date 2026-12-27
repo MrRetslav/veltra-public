@@ -182,6 +182,8 @@ std::vector<NvmlGpu> query_nvml() {
     return out;
 }
 
+#if defined(_WIN32)
+// ---------------------------------------------------------------- Windows
 std::string vendor_of(unsigned id) {
     switch (id) {
         case 0x10DE: return "NVIDIA";
@@ -191,9 +193,6 @@ std::string vendor_of(unsigned id) {
         default: return "other";
     }
 }
-
-#if defined(_WIN32)
-// ---------------------------------------------------------------- Windows
 std::string utf8(const wchar_t* w) {
     const int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
     if (n <= 1) return {};

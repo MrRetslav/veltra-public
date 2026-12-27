@@ -21,7 +21,6 @@ bool apex_quant_row(const float* x, int n, int8_t* q, int16_t* b, float* s) {
     return two;
 }
 
-namespace {
 constexpr int kApexT = 32;   // flow path: forwards of fewer than 16 tokens (decode and verify)
 
 struct ApexSlots {           // the E activation slots an expert's matrix is multiplied with
@@ -41,7 +40,6 @@ struct alignas(64) ApexExState {
     int ngu = 0, ndn = 0, cg = 1, cd = 1;
     size_t qoff = 0, boff = 0, dqoff = 0, dboff = 0, ygoff = 0, yuoff = 0, ydoff = 0;
 };
-}  // namespace
 
 struct ApexFlow {
     std::unique_ptr<ApexExState[]> st;

@@ -754,13 +754,12 @@ struct NibShapeGuard {
 }  // namespace
 
 
-static double g_ol_ms = 0.0;
 struct NibT {
     struct E { int m, n, nw, tb; long calls; double tab, tprep, trun, tred, ttot; };
     E e[24]; int ne = 0; bool on = false;
     NibT() { const char* v = std::getenv("VELTRA_NIBT"); on = v && *v == '1'; }
     E* get(int m, int n, int nw, int tb) { for (int i = 0; i < ne; i++) if (e[i].m == m && e[i].n == n && e[i].nw == nw && e[i].tb == tb) return &e[i]; if (ne >= 24) return &e[23]; e[ne] = E{m, n, nw, tb, 0, 0, 0, 0, 0, 0}; return &e[ne++]; }
-    ~NibT() { if (!on) return; std::fprintf(stderr, "NIBT outlier-apply total %.1f ms" "\n", g_ol_ms); for (int i = 0; i < ne; i++) { const E& x = e[i]; if (!x.calls) continue; std::fprintf(stderr, "NIBT m=%d n=%d nw=%d Tb=%d calls=%ld  us/call: abs %.1f prep %.1f run %.1f reduce %.1f total %.1f\n", x.m, x.n, x.nw, x.tb, x.calls, 1e3 * x.tab / x.calls, 1e3 * x.tprep / x.calls, 1e3 * x.trun / x.calls, 1e3 * x.tred / x.calls, 1e3 * x.ttot / x.calls); } }
+    ~NibT() { if (!on) return; for (int i = 0; i < ne; i++) { const E& x = e[i]; if (!x.calls) continue; std::fprintf(stderr, "NIBT m=%d n=%d nw=%d Tb=%d calls=%ld  us/call: abs %.1f prep %.1f run %.1f reduce %.1f total %.1f\n", x.m, x.n, x.nw, x.tb, x.calls, 1e3 * x.tab / x.calls, 1e3 * x.tprep / x.calls, 1e3 * x.trun / x.calls, 1e3 * x.tred / x.calls, 1e3 * x.ttot / x.calls); } }
 } g_nibt;
 static inline int nibt_tb(int T) { return T <= 2 ? T : T <= 8 ? 8 : T <= 16 ? 16 : 99; }
 static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, const float* x, int T, float* const* ys, LinearScratch& s, ThreadPool* pool) {
@@ -771,7 +770,6 @@ static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, con
     const int hcw = g_nibpath.which(nw, ws[0]->m, n);
     NibShapeGuard hcguard(T <= 4 ? hcw : -1);   // decode only; prefill T=512 dominates otherwise
     float slot_scale[2 * kMaxSub];
-    float amax_t[kMaxSub];   // per-token max|x| from absmax_sumsq, reused by the quantiser (bit-identical)
     int slot1[kMaxSub], slot2[kMaxSub], E = 0;
     const bool nt_on = g_nibt.on; const double nt0 = nt_on ? nib_now_ms() : 0.0; double nt_ab = 0, nt_pr = 0, nt_run = 0, nt_red = 0;
 #ifdef HCW_TIMERS
@@ -925,39 +923,6 @@ static void nibble_forward_multi(const LbLinear* const* ws, int nw, Isa isa, con
             for (int i = 0; i < nw; i++) nv[i].ol = &olt;
         }
     }
-    auto apply_outl = [&]() {
-        if (!outl_ok) return;
-        const double ao0 = nt_on ? nib_now_ms() : 0.0;
-        struct AoG { bool on; double t0; ~AoG() { if (on) g_ol_ms += nib_now_ms() - t0; } } aog{nt_on, ao0};
-        bool any = false;
-        for (int t = 0; t < T; t++) any |= s.ol_n[t] > 0;
-        if (!any) return;
-        int b0s[9]{};
-        for (int i = 0; i < nw; i++) b0s[i + 1] = b0s[i] + pad_rows(ws[i]->m) / kRowBlock;
-        const int ntask = b0s[nw] * T;
-        auto otask = [&](int ti) {
-            const int t = ti % T, gb = ti / T;
-            const int cnt = s.ol_n[t];
-            if (!cnt) return;
-            int li = 0; while (gb >= b0s[li + 1]) li++;
-            const int rb = gb - b0s[li], m = ws[li]->m;
-            const int rows = std::min((int)kRowBlock, m - rb * (int)kRowBlock);
-            const NibView& v = nv[li];
-            alignas(32) float acc[64];
-            for (int r = 0; r < 64; r++) acc[r] = 0.f;
-            const int32_t* oi = &s.ol_idx[(size_t)t * olcap]; const float* ov = &s.ol_val[(size_t)t * olcap];
-            for (int c = 0; c < cnt; c++) {
-                const int j = oi[c], tl = j >> 7, kk = j & 127, qu = kk >> 5;
-                const int off = (qu & 1) * 32 + (kk & 31), sh = (qu >> 1) * 4;
-                const uint8_t* wt = v.w + ((size_t)rb * ntile + tl) * kNibTileBytes;
-                const size_t gi = ((size_t)rb * ntile + tl) * 64;
-                nib_outlier_acc(wt, v.gs16 ? v.gs16 + gi : nullptr, v.gs16 ? nullptr : v.gs + gi, rows, off, sh, ov[c], acc);
-            }
-            float* o = ys[li] + (size_t)t * m + (size_t)rb * kRowBlock;
-            for (int r = 0; r < rows; r++) o[r] += acc[r];
-        };
-        if (pool && ntask > 1) pool->run(ntask, otask); else for (int i = 0; i < ntask; i++) otask(i);
-    };
     const int nthr = pool ? pool->size() : 1;
     if (nw == 1 && ws[0]->m <= 256) g_nibpath.small_m++;
     bool all_nib = nw > 0;
