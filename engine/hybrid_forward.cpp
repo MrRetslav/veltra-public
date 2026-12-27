@@ -1588,7 +1588,7 @@ void Transformer::hyb_deltanet_batch(int l, int T, DnLayerState* const* st, bool
 #if defined(__x86_64__) || defined(_M_X64)
     const ModelConfig& c = cfg_;
     LayerWeights& w = layers_[l];
-    const int H = c.hidden_size, KH = c.lin_k_heads, VH = c.lin_v_heads, dk = c.lin_k_dim, dv = c.lin_v_dim, Kc = c.lin_conv;
+    const int H = c.hidden_size, KH = c.lin_k_heads, VH = c.lin_v_heads, dk = c.lin_k_dim, dv = c.lin_v_dim;
     const int kd = KH * dk, vd = VH * dv, Cc = 2 * kd + vd;
     hy_qkv_.resize((size_t)T * Cc); hy_z_.resize((size_t)T * vd); hy_ab_.resize((size_t)T * VH); hy_a_.resize((size_t)T * VH);
     hy_qn_.resize((size_t)T * kd); hy_kn_.resize((size_t)T * kd); hy_delta_.resize((size_t)T * vd); hy_y_.resize((size_t)T * vd);

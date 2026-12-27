@@ -616,7 +616,8 @@ int main(int argc, char** argv) {
                     size_t p1 = q.find(',', p0); if (p1 == std::string::npos) p1 = q.size();
                     std::string f = q.substr(p0, p1 - p0);
                     if (!f.empty()) { std::vector<int> ids1; std::string e; if (!lb::load_id_list_file(f, &ids1, &e)) { std::fprintf(stderr, "%s\n", e.c_str()); return 2; } prompts.push_back(std::move(ids1)); }
-                    if (p1 == q.size()) break; p0 = p1 + 1;
+                    if (p1 == q.size()) break;
+                    p0 = p1 + 1;
                 }
             }
             if (prompts.empty()) { const int B = a.count("--batch") ? std::atoi(a["--batch"].c_str()) : 4; for (int b = 0; b < B; b++) prompts.push_back(ids); }
