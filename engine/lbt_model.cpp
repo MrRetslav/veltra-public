@@ -1544,6 +1544,144 @@ void linear_forward_multi(const LbLinear* const* ws, int nw, Isa isa, const floa
     }
 }
 
+bool nibble_hc_fused_tile(const LbLinear& down_w, const LbLinear& up_w, Isa isa,
+                          int T, float* d_buf,
+                          const HcFusedOps& ops, LinearScratch& s, ThreadPool* pool) {
+    static const int hc_sub_env = lb::env_get("HC_TILE_SUB") ? std::atoi(lb::env_get("HC_TILE_SUB")) : 16;
+    const int C_sub = std::clamp(hc_sub_env, 4, 32);
+    const int n_d = down_w.n, m_d = down_w.m, ntile_d = n_d / kTileK, totrb_d = pad_rows(m_d) / kRowBlock;
+    const int n_u = up_w.n, m_u = up_w.m, ntile_u = n_u / kTileK, totrb_u = pad_rows(m_u) / kRowBlock;
+    if (!pool || pool->size() <= 1 || isa != Isa::Avx2 || !ops.pre_at_fn || !ops.mix_loc_at_fn) return false;
+    if (ntile_d < 16 || totrb_d <= 0 || 12 <= totrb_d || totrb_u < 4 * pool->size()) return false;
+    const int ksplit = std::min({(12 + totrb_d - 1) / totrb_d, 4, ntile_d / 4});
+    if (ksplit < 2) return false;
+
+    ensure_nib(down_w);
+    ensure_nib(up_w);
+
+    const int tc_max = std::min(C_sub, T);
+    const size_t qs_d = (size_t)n_d + (n_d % 1024 == 0 ? 64 : 0);
+    const size_t qs_u = (size_t)n_u + (n_u % 1024 == 0 ? 64 : 0);
+    grow_only(s.xs, (size_t)tc_max * n_d);
+    grow_only(s.q, std::max((size_t)tc_max * qs_d, (size_t)tc_max * qs_u));
+    grow_only(s.z, (size_t)tc_max * std::max(ntile_d, ntile_u));
+    grow_only(s.acc, (size_t)tc_max * std::max(ntile_d, ntile_u));
+    grow_only(s.split_y, (size_t)totrb_d * ksplit * (size_t)tc_max * kRowBlock);
+    grow_only(s.yE, (size_t)tc_max * pad_rows(m_u));
+
+    float* norm_sub = s.xs.data();
+    int32_t* A = s.acc.data();
+    float* zsc = s.z.data();
+
+    NibView nv_d{};
+    nv_d.rows = m_d; nv_d.ntile = ntile_d; nv_d.bits = 0; nv_d.w = down_w.nib.w;
+    nv_d.gs = down_w.nib.gs.empty() ? nullptr : down_w.nib.gs.data();
+    nv_d.gs16 = down_w.nib.gs16.empty() ? nullptr : down_w.nib.gs16.data();
+
+    NibView nv_u{};
+    nv_u.rows = m_u; nv_u.ntile = ntile_u; nv_u.bits = 0; nv_u.w = up_w.nib.w;
+    nv_u.gs = up_w.nib.gs.empty() ? nullptr : up_w.nib.gs.data();
+    nv_u.gs16 = up_w.nib.gs16.empty() ? nullptr : up_w.nib.gs16.data();
+
+    const int nthr = pool->size();
+    const int U_down = totrb_d * ksplit * 4;
+    const int H = ops.H, ngrp_u = H / 8, rbH = H / kRowBlock, rp_u = pad_rows(m_u);
+
+    pool->run_static([&](int tid) {
+        for (int t0 = 0; t0 < T; t0 += C_sub) {
+            const int tc = std::min(C_sub, T - t0);
+            for (int t = tid; t < tc; t += nthr) {
+                float* nt = norm_sub + (size_t)t * n_d;
+                ops.pre_at_fn(ops.ctx, t0 + t, nt);
+                int8_t* q1 = s.q.data() + (size_t)t * qs_d;
+                float* sc = zsc + (size_t)t * ntile_d;
+                for (int tl = 0; tl < ntile_d; tl++) {
+                    int32_t a = 0;
+                    sc[tl] = quantize_tile_i8(nt + (size_t)tl * kTileK, kTileK, q1 + (size_t)tl * kTileK, &a);
+                    A[(size_t)t * ntile_d + tl] = a;
+                }
+            }
+            pool->barrier(tid);
+
+            const int u0_d = (tid * U_down) / nthr, u1_d = ((tid + 1) * U_down) / nthr;
+            for (int u = u0_d; u < u1_d;) {
+                const int ti = u / 4, pair0 = u % 4;
+                const int u_end = std::min(u1_d, (ti + 1) * 4);
+                const int pair1 = u_end - ti * 4;
+                const int rb = ti / ksplit, ks = ti % ksplit;
+                const int tl0 = (ks * ntile_d) / ksplit, tl1 = ((ks + 1) * ntile_d) / ksplit, ntl = tl1 - tl0;
+                NibView sub = nv_d;
+                sub.rows = std::min((int)kRowBlock, m_d - rb * kRowBlock);
+                sub.ntile = ntl; sub.rg0 = pair0 * 2; sub.rg1 = pair1 * 2;
+                sub.w = nv_d.w + ((size_t)rb * ntile_d + tl0) * kNibTileBytes;
+                sub.gs = nv_d.gs ? nv_d.gs + ((size_t)rb * ntile_d + tl0) * kRowBlock : nullptr;
+                sub.gs16 = nv_d.gs16 ? nv_d.gs16 + ((size_t)rb * ntile_d + tl0) * kRowBlock : nullptr;
+                int32_t A_stk[2048]; float z_stk[2048];
+                std::vector<int32_t> A_heap; std::vector<float> z_heap;
+                const size_t an = (size_t)tc * ntl;
+                int32_t* Asub = an <= 2048 ? A_stk : (A_heap.resize(an), A_heap.data());
+                float* zsub = an <= 2048 ? z_stk : (z_heap.resize(an), z_heap.data());
+                for (int e = 0; e < tc; e++) {
+                    std::memcpy(Asub + (size_t)e * ntl, A + (size_t)e * ntile_d + tl0, (size_t)ntl * sizeof(int32_t));
+                    std::memcpy(zsub + (size_t)e * ntl, zsc + (size_t)e * ntile_d + tl0, (size_t)ntl * sizeof(float));
+                }
+                float* partial = s.split_y.data() + (size_t)ti * tc * kRowBlock;
+                nibble_gemm(isa, sub, s.q.data() + (size_t)tl0 * kTileK, qs_d, Asub, tc, partial, kRowBlock, 0, 1, zsub);
+                u = u_end;
+            }
+            pool->barrier(tid);
+
+            for (int t = tid; t < tc; t += nthr) {
+                float* o = d_buf + (size_t)t * m_d;
+                for (int rb = 0; rb < totrb_d; rb++) {
+                    const int r0 = rb * kRowBlock, cnt = std::min((int)kRowBlock, m_d - r0);
+                    const size_t base = (size_t)rb * ksplit * tc * kRowBlock;
+                    const float* p0 = s.split_y.data() + base + (size_t)t * kRowBlock;
+                    for (int r = 0; r < cnt; r++) {
+                        float acc = p0[r];
+                        for (int ks = 1; ks < ksplit; ks++) acc += p0[(size_t)ks * tc * kRowBlock + r];
+                        o[r0 + r] = acc;
+                    }
+                }
+                ops.silu_fn(ops.ctx, o, (size_t)m_d);
+                if (ops.inj_tok_fn) ops.inj_tok_fn(ops.ctx, t0 + t, norm_sub + (size_t)t * n_d);
+                int8_t* q1 = s.q.data() + (size_t)t * qs_u;
+                float* sc = zsc + (size_t)t * ntile_u;
+                for (int tl = 0; tl < ntile_u; tl++) {
+                    int32_t a = 0;
+                    sc[tl] = quantize_tile_i8(o + (size_t)tl * kTileK, kTileK, q1 + (size_t)tl * kTileK, &a);
+                    A[(size_t)t * ntile_u + tl] = a;
+                }
+            }
+            pool->barrier(tid);
+
+            const int u0_u = (int)((long long)tid * ngrp_u / nthr), u1_u = (int)((long long)(tid + 1) * ngrp_u / nthr);
+            float* yE = s.yE.data();
+            for (int u = u0_u; u < u1_u;) {
+                const int jb = u / 8, lo = u % 8, hi = std::min(8, lo + (u1_u - u));
+                for (int ch = 0; ch < 4; ch++) {
+                    const int rb = jb + ch * rbH;
+                    NibView vw = nv_u; vw.rg0 = lo; vw.rg1 = hi;
+                    nibble_gemm(isa, vw, s.q.data(), qs_u, A, tc, yE, (size_t)rp_u, rb, rb + 1, zsc);
+                }
+                alignas(32) float u_loc[4 * 64];
+                const int r0 = lo * 8, r1 = hi * 8, nc = r1 - r0;
+                for (int t = 0; t < tc; t++) {
+                    const float* pa = yE + (size_t)t * rp_u;
+                    for (int ch = 0; ch < 4; ch++) {
+                        const int off = (jb + ch * rbH) * kRowBlock + r0;
+                        std::memcpy(u_loc + ch * 64, pa + off, (size_t)nc * sizeof(float));
+                    }
+                    ops.mix_loc_at_fn(ops.ctx, t0 + t, norm_sub + (size_t)t * n_d, u_loc, jb * kRowBlock + r0, jb * kRowBlock + r1);
+                }
+                u += hi - lo;
+            }
+            if (t0 + C_sub < T) pool->barrier(tid);
+        }
+    });
+    return true;
+}
+
 void linear_forward(const LbLinear& w, Isa isa, const float* x, int T, float* y, bool use_res, LinearScratch& s, ThreadPool* pool) {
     if (w.is_qk()) {
         LinJob jb;

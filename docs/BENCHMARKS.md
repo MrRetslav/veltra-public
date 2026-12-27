@@ -86,6 +86,23 @@ n-gram extension is slower still, which matches the R&D finding that `ADAPT_NGRA
 tables above (short prompts, shared box); compare rows within this table only. In `--apex` (top-5) mode on Qwen3.6, four alternating runs (same prompts, `--mtp-k 6`) gave fixed 37.93 (first run, cold page cache) / 42.67 and `--adaptive-draft` 42.08 / 42.34 tok/s, all with identical greedy output:
 no measurable difference, which is why `veltra run` adds `--adaptive-draft` there. In exact top-8 mode, where it was about 5% slower, `veltra run` does not add it (you can still pass `--adaptive-draft`).
 
+## Qwen4 prefill: `VELTRA_HC_FUSE_TILE` (27 December 2026)
+
+Opt-in. The hyper-connection block (norm, down, SiLU, up, mix) runs as one parallel region over 16 tokens at a time (`VELTRA_HC_TILE_SUB`) instead of separate passes over the whole chunk, so the data stays in cache.
+
+![prefill chart](charts/prefill_hc_fuse.svg)
+
+| prompt | default (tok/s) | flag on (tok/s) | gain |
+|---|---:|---:|---:|
+| 512 tokens | 130.0 | 139.8 | +8.4% |
+| 2048 tokens | 132.1 | 143.3 | +8.5% |
+
+Ryzen 9 3900, DDR4-2666, 12 threads, Release build, `--apex --moe-k 5 --mtp 0`. Speeds are medians of 7 rounds with the two modes interleaved; the gain is the median of the per-round ratios (range +4.4% to +13.0%). The host was shared (load 9 to 13).
+
+Output is bit-identical: prefill logits at 512, 2048 and 2361 tokens match, decode MD5 is 14/14 in both modes, and the in-engine check (`VELTRA_HCW_VERIFY=1`) reported 0 mismatches over 324 calls.
+
+Not measured here: prefill with MTP on (an earlier R&D build gained less, about 4%), AVX-512 (the option does nothing there), Windows, and other CPUs. Qwen3.6 has no hyper-connections, so it is unaffected.
+
 ## R&D results (not re-measured on this tree)
 
 Qwen4 throughput (single-stream and batched), `--moe-k 4`, 3-bit weights and other experiments are tracked in [TODO_PORT_TO_PUBLIC.md](../TODO_PORT_TO_PUBLIC.md) with their numbers, labelled as R&D.

@@ -117,3 +117,7 @@ repository. Leave it unset unless you are measuring it yourself.
 - Multi-socket and multi-NUMA machines are detected and reported, but the code has no per-NUMA-node placement; threads are only spread over the L3 instances.
 - ARM (NEON) kernels are compile-checked only.
 - The tuner optimizes decode bandwidth. It does not choose a model, a quantization or an expert count for you.
+
+## Faster Qwen4 prefill (opt-in)
+
+Set `VELTRA_HC_FUSE_TILE=1` to read long prompts about 8.5% faster on Qwen4-35B-A3B with identical output. AVX2 only, at most 1024 tokens per forward, and it falls back to the normal path when there are too many threads for the matrix shape (more than 32 on this model). `VELTRA_HC_TILE_SUB` (4 to 32, default 16) sets the tile size. See [BENCHMARKS.md](BENCHMARKS.md#qwen4-prefill-veltra_hc_fuse_tile-27-december-2026).

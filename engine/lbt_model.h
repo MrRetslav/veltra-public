@@ -256,6 +256,19 @@ void linear_forward(const LbLinear& w, Isa isa, const float* x, int T, float* y,
 void linear_forward_multi(const LbLinear* const* ws, int nw, Isa isa, const float* x, int T, float* const* ys, bool use_res, LinearScratch& s,
                           ThreadPool* pool = nullptr);
 
+// Hooks of the hyper-connection block (norm -> down -> SiLU -> up -> mix) for nibble_hc_fused_tile.
+struct HcFusedOps {
+    void (*silu_fn)(void* ctx, float* y, size_t n) = nullptr;
+    void (*pre_at_fn)(void* ctx, int t, float* norm_dst) = nullptr;
+    void (*inj_tok_fn)(void* ctx, int t, const float* norm_t) = nullptr;
+    void (*mix_loc_at_fn)(void* ctx, int t, const float* norm_t, const float* u_loc, int j0, int j1) = nullptr;
+    void* ctx = nullptr;
+    int H = 0;
+};
+// Runs the whole block over T tokens in one persistent parallel region, HC_TILE_SUB tokens at a time, so norm / down / up stay in cache.
+// Bit-identical to the separate calls. Returns false, without touching anything, when the shapes or the thread count do not fit.
+bool nibble_hc_fused_tile(const LbLinear& down_w, const LbLinear& up_w, Isa isa, int T, float* d_buf, const HcFusedOps& ops, LinearScratch& s, ThreadPool* pool);
+
 // Many independent (gate+up / down) linear groups in ONE parallel region (MoE experts): activations of every job are quantised once,
 // then all row blocks of all jobs/linears are spread over the pool. Results are bit-identical to linear_forward_multi per job.
 // Nibble linears only get the fused path; anything else falls back to sequential linear_forward_multi.

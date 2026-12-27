@@ -74,6 +74,7 @@ public:
             n_total_ = std::max(n_base_, pe_n);
         }
         ack_.reset(new Ack[n_total_]);
+        bar_arr_.reset(new Ack[n_total_]);
         parse_pin();
         pin_self(0);
         for (int i = 1; i < n_total_; i++) workers_.emplace_back([this, i] { pin_self(i); worker(i); });
@@ -122,6 +123,24 @@ public:
         run_static_ref(ref);
     }
 
+    // Spin barrier for persistent run_static regions: every thread 0..size()-1 that entered the region must call barrier(tid) the same number of times.
+    void barrier(int tid) {
+        const int n = n_;
+        if (n <= 1) return;
+        const uint32_t seq = bar_rel_.load(std::memory_order_relaxed) + 1;
+        if (tid == 0) {
+            for (int i = 1; i < n; i++) {
+                int spins = 0;
+                while (bar_arr_[i].v.load(std::memory_order_acquire) != seq) { if (++spins < 200000) cpu_relax(); else std::this_thread::yield(); }
+            }
+            bar_rel_.store(seq, std::memory_order_release);
+        } else {
+            bar_arr_[tid].v.store(seq, std::memory_order_release);
+            int spins = 0;
+            while (bar_rel_.load(std::memory_order_acquire) != seq) { if (++spins < 200000) cpu_relax(); else std::this_thread::yield(); }
+        }
+    }
+
     // Asynchronous cache warm-up: the pool threads that are idle (spinning between regions) pull [p, p+bytes) into their caches while the caller does serial work.
     // Pure hint (prefetch instructions only). Up to two ranges; ignored when set to 0 or on a pool of one thread.
     void prefetch_async(const void* p1, size_t b1, const void* p2 = nullptr, size_t b2 = 0) {
@@ -151,6 +170,8 @@ private:
     }
     struct alignas(64) Ack { std::atomic<uint32_t> v{0}; };
     std::unique_ptr<Ack[]> ack_;
+    std::unique_ptr<Ack[]> bar_arr_;
+    alignas(64) std::atomic<uint32_t> bar_rel_{0};
     void run_static_ref(const FnRef& fn) {
         if (!pin_.empty()) pin_caller();
         const int64_t dg_t0 = dgs().tasks ? dg_now() : 0;

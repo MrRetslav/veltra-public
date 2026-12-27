@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased: faster Qwen4 prefill, clean compile
+
+- **Qwen4 prefill about 8.5% faster** with `VELTRA_HC_FUSE_TILE=1` (opt-in, AVX2, bit-identical output): [docs/BENCHMARKS.md](docs/BENCHMARKS.md#qwen4-prefill-veltra_hc_fuse_tile-27-december-2026).
+- All GCC 13 compile warnings fixed (#17).
+
 ## Unreleased: community pull requests #11 to #16
 
 - MTP drafting under sampling (`VELTRA_MTP_SAMP`) and a screened head under sampling (`VELTRA_SAMP_SCREEN`), both off by default (#13, @Reschuna). Fixed while merging: the draft distribution is now stored completely, otherwise the output distribution was biased.
