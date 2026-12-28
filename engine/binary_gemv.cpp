@@ -561,8 +561,10 @@ void build_luts(const int8_t* q, int k_pad, int8_t* lut, bool avx512_layout) {
         if (avx512_layout) build_luts_avx512<true>(q, groups, lut); else build_luts_avx512<false>(q, groups, lut);
         return;
     }
-    if (avx512_layout) { build_luts_avx2<true>(q, groups, lut); return; }
-    if (x86_caps().avx2) { build_luts_avx2<false>(q, groups, lut); return; }
+    if (x86_caps().avx2) {
+        if (avx512_layout) build_luts_avx2<true>(q, groups, lut); else build_luts_avx2<false>(q, groups, lut);
+        return;
+    }
 #endif
     for (int g = 0; g < groups; g++) {
         const int a0 = q[4 * g], a1 = q[4 * g + 1], a2 = q[4 * g + 2], a3 = q[4 * g + 3];
@@ -578,12 +580,14 @@ void build_luts(const int8_t* q, int k_pad, int8_t* lut, bool avx512_layout) {
         sub[7] = sub[4] + sub[3];
         for (int p = 8; p < 16; p++) sub[p] = sub[p - 8] + a3;
         const int total = sub[15];
-        int8_t* dst = lut + (size_t)g * 32;
+        int8_t* dst = avx512_layout
+            ? lut + (size_t)(g >> 3) * 256 + (size_t)(g & 1) * 128 + (size_t)((g >> 1) & 3) * 16
+            : lut + (size_t)g * 32;
         for (int p = 0; p < 16; p++) {
             int t = sub[p] + sub[p] - total;
             uint16_t u = (uint16_t)(int16_t)t;
             dst[p] = (int8_t)(u & 0xff);
-            dst[16 + p] = (int8_t)(u >> 8);
+            dst[avx512_layout ? 64 + p : 16 + p] = (int8_t)(u >> 8);
         }
     }
 }
