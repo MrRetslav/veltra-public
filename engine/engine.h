@@ -52,8 +52,8 @@ struct ModelConfig {
 
 struct ChatMessage {
     std::string role, content;
-    std::vector<ToolCall> tool_calls;  // assistant history: calls the model already made
-    std::string tool_call_id;          // role == "tool": id of the call being answered
+    std::vector<ToolCall> tool_calls = {};  // assistant history: calls the model already made
+    std::string tool_call_id = "";          // role == "tool": id of the call being answered
 };
 
 // One image of a vision request: RGB8, already decoded (stb_image on the server side). The engine

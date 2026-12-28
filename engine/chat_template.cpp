@@ -55,7 +55,9 @@ bool ends_with(const std::string& s, const char* p) {
 
 std::string render_qwen3(const std::vector<ChatMessage>& msgs, bool gen, bool thinking, const std::string& tools_json = "",
                          bool xml_tools = false) {
-    std::string out = tools_block(tools_json);
+    // qwen4 / qwen3.6 (xml_tools): the official XML function-calling instruction;
+    // qwen3 keeps the bare <tools> block it was trained on.
+    std::string out = xml_tools ? tools_block_xml(tools_json) : tools_block(tools_json);
     const long n = static_cast<long>(msgs.size());
     if (n > 0 && msgs[0].role == "system") out += "<|im_start|>system\n" + msgs[0].content + "<|im_end|>\n";
     long last_query = n - 1;

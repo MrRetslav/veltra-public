@@ -57,12 +57,27 @@ std::optional<ToolCall> parse_xml_tool_call(const std::string& text) {
 }  // namespace
 
 std::optional<ToolCall> parse_tool_call_payload(const std::string& payload) {
+    std::string text = payload;
+    // Accept a full <tool_call>...</tool_call> or (plural alias) <tool_calls>...</tool_calls>
+    // wrapper and unwrap it, so callers may pass either the whole block or the inner body.
+    static const char* const opens[] = {"<tool_call>", "<tool_calls>"};
+    static const char* const closes[] = {"</tool_call>", "</tool_calls>"};
+    for (int i = 0; i < 2; ++i) {
+        if (text.rfind(opens[i], 0) == 0) {
+            const size_t close_pos = text.rfind(closes[i]);
+            if (close_pos != std::string::npos &&
+                close_pos + std::string(closes[i]).size() == text.size())
+                text = text.substr(std::string(opens[i]).size(),
+                                   close_pos - std::string(opens[i]).size());
+            break;
+        }
+    }
     // Qwen3.6 / Qwen4 XML form first; fall back to the Qwen3 JSON form.
-    if (payload.find("<function=") != std::string::npos)
-        if (auto tc = parse_xml_tool_call(payload)) return tc;
+    if (text.find("<function=") != std::string::npos)
+        if (auto tc = parse_xml_tool_call(text)) return tc;
     lb::json::Value v;
     std::string err;
-    if (!lb::json::parse(payload, &v, &err) || !v.is_object()) return std::nullopt;
+    if (!lb::json::parse(text, &v, &err) || !v.is_object()) return std::nullopt;
     const lb::json::Value* name = v.find("name");
     const lb::json::Value* args = v.find("arguments");
     if (!name || !name->is_string() || name->as_string().empty()) return std::nullopt;
@@ -86,7 +101,9 @@ ToolCallStreamParser::Step ToolCallStreamParser::feed(const std::string& piece) 
     Step out;
     std::string remaining = piece;
     static constexpr const char* kOpen = "<tool_call>";
+    static constexpr const char* kOpenPlural = "<tool_calls>";
     static constexpr const char* kClose = "</tool_call>";
+    static constexpr const char* kClosePlural = "</tool_calls>";
     static constexpr const char* kOpenFunc = "<function=";
     static constexpr const char* kCloseFunc = "</function>";
     while (!remaining.empty()) {
@@ -94,16 +111,19 @@ ToolCallStreamParser::Step ToolCallStreamParser::feed(const std::string& piece) 
             std::string work = hold_ + remaining;
             hold_.clear();
             const size_t p_call = work.find(kOpen);
+            const size_t p_plural = work.find(kOpenPlural);
             const size_t p_func = work.find(kOpenFunc);
-            // Take the earliest opener; a bare <function= may precede <tool_call>.
-            const size_t pos = (p_call == std::string::npos) ? p_func
-                               : (p_func == std::string::npos || p_call < p_func) ? p_call : p_func;
+            // Take the earliest opener; a bare <function= may precede <tool_call>,
+            // and Qwen4 sometimes emits the plural <tool_calls> alias.
+            const size_t pos = std::min({p_call, p_plural, p_func});
             if (pos == std::string::npos) {
-                // Hold back a trailing suffix that could still grow into either tag.
+                // Hold back a trailing suffix that could still grow into any tag.
                 size_t hold_from = work.size();
-                const size_t max_len = std::max(std::string(kOpen).size(), std::string(kOpenFunc).size()) - 1;
+                const size_t max_len = std::max({std::string(kOpen).size(), std::string(kOpenPlural).size(),
+                                                 std::string(kOpenFunc).size()}) - 1;
                 for (size_t len = std::min(work.size(), max_len); len > 0; --len) {
                     if (is_prefix_of(work.substr(work.size() - len), kOpen) ||
+                        is_prefix_of(work.substr(work.size() - len), kOpenPlural) ||
                         is_prefix_of(work.substr(work.size() - len), kOpenFunc)) { hold_from = work.size() - len; break; }
                 }
                 out.text += work.substr(0, hold_from);
@@ -111,10 +131,10 @@ ToolCallStreamParser::Step ToolCallStreamParser::feed(const std::string& piece) 
                 return out;
             }
             out.text += work.substr(0, pos);
-            if (pos == p_call) {
+            if (pos == p_call || pos == p_plural) {
                 mode_ = Mode::InCall;
                 call_buf_.clear();
-                remaining = work.substr(pos + std::string(kOpen).size());
+                remaining = work.substr(pos + std::string(pos == p_call ? kOpen : kOpenPlural).size());
             } else {
                 mode_ = Mode::InFunction;
                 call_buf_ = kOpenFunc;  // keep the marker: the XML parser needs <function=...
@@ -123,9 +143,20 @@ ToolCallStreamParser::Step ToolCallStreamParser::feed(const std::string& piece) 
             continue;
         }
         // InCall / InFunction: buffer until the matching close tag, then resume Normal.
-        const char* close_tag = (mode_ == Mode::InFunction) ? kCloseFunc : kClose;
-        call_buf_ += remaining;
-        const size_t pos = call_buf_.find(close_tag);
+        // InCall accepts either </tool_call> or the plural </tool_calls> (whichever first).
+        std::string close_tag;
+        size_t pos = std::string::npos;
+        if (mode_ == Mode::InFunction) {
+            close_tag = kCloseFunc;
+            call_buf_ += remaining;
+            pos = call_buf_.find(kCloseFunc);
+        } else {
+            call_buf_ += remaining;
+            const size_t c1 = call_buf_.find(kClose);
+            const size_t c2 = call_buf_.find(kClosePlural);
+            pos = std::min(c1, c2);
+            close_tag = (pos == c1) ? kClose : kClosePlural;
+        }
         if (pos == std::string::npos) return out;
         // InFunction keeps the whole <function=...>...</function> block; InCall
         // passes only the inner body (which may itself be an XML <function=...> block).
@@ -149,16 +180,37 @@ std::string ToolCallStreamParser::flush() {
     return out;
 }
 
-std::string tools_block(const std::string& tools_json) {
+namespace {
+// One re-dumped JSON object per line for a valid tools array; "" if the array
+// is empty or the JSON does not parse.
+std::string tools_lines(const std::string& tools_json) {
     if (tools_json.empty()) return "";
-    // Qwen3's trained format is one JSON object per line inside <tools>, not a
-    // JSON array: parse and re-dump each element separately.
     lb::json::Value v;
     std::string err;
     if (!lb::json::parse(tools_json, &v, &err) || !v.is_array() || v.size() == 0) return "";
-    std::string out = "<tools>\n";
-    for (size_t i = 0; i < v.size(); ++i) out += v[i].dump() + "\n";
-    return out + "</tools>\n";
+    std::string lines;
+    for (size_t i = 0; i < v.size(); ++i) lines += v[i].dump() + "\n";
+    return lines;
+}
+}  // namespace
+
+std::string tools_block(const std::string& tools_json) {
+    // Qwen3's trained format is one JSON object per line inside <tools>, not a
+    // JSON array: parse and re-dump each element separately.
+    const std::string lines = tools_lines(tools_json);
+    if (lines.empty()) return "";
+    return "<tools>\n" + lines + "</tools>\n";
+}
+
+std::string tools_block_xml(const std::string& tools_json) {
+    // Qwen's official XML function-calling instruction for qwen4 / qwen3.6:
+    // same one-object-per-line <tools> block, followed by the <function=...>
+    // format the model is trained to emit instead of the Qwen3 JSON form.
+    const std::string lines = tools_lines(tools_json);
+    if (lines.empty()) return "";
+    return "# Tools\nYou have access to the following functions:\n<tools>\n" + lines + "</tools>\n" +
+           "If you choose to call a function ONLY reply in the following format with no suffix:\n"
+           "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n</function>\n</tool_call>\n";
 }
 
 void append_tool_calls(std::string& out, const std::vector<ToolCall>& calls) {
@@ -301,6 +353,36 @@ int run_toolcall_selftest(std::string& report) {
         p.feed("<function=bash><parameter=command>ls");
         check(p.flush().empty(), "flush drops incomplete <function= block");
     }
+    // Streaming <tool_calls> (plural alias) split across feeds: no leak, parsed.
+    {
+        ToolCallStreamParser p;
+        auto s1 = p.feed("Run <tool_c");
+        check(s1.text == "Run " && s1.completed.empty() && !p.in_call(), "plural <tool_calls> holds partial open tag");
+        auto s2 = p.feed("alls>\n<function=bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_");
+        check(s2.text.empty() && s2.completed.empty() && p.in_call(), "plural <tool_calls> buffers until close");
+        auto s3 = p.feed("calls> tail");
+        check(s3.completed.size() == 1 && s3.completed[0].name == "bash" &&
+                  s3.completed[0].arguments == R"({"command":"ls"})" && s3.text == " tail",
+              "plural <tool_calls> completes with parsed XML arguments");
+    }
+    // Streaming <tool_calls> wrapping a JSON body, closed with the plural tag.
+    {
+        ToolCallStreamParser p;
+        auto s = p.feed("<tool_calls>{\"name\":\"f\",\"arguments\":\"{\\\"x\\\":2}\"}</tool_calls> done");
+        check(s.completed.size() == 1 && s.completed[0].name == "f" && s.text == " done",
+              "<tool_calls> wrapping JSON parses cleanly");
+    }
+    // Non-streaming parse of full plural-wrapped blocks (XML and JSON bodies).
+    {
+        auto xml = parse_tool_call_payload(
+            "<tool_calls>\n<function=bash>\n<parameter=command>\nls -la /workspace\n</parameter>\n</function>\n</tool_calls>");
+        check(xml && xml->name == "bash" && xml->arguments == R"({"command":"ls -la /workspace"})",
+              "<tool_calls> plural wrapper parses XML body");
+        auto js = parse_tool_call_payload(
+            "<tool_calls>{\"name\":\"f\",\"arguments\":\"{\\\"x\\\":3}\"}</tool_calls>");
+        check(js && js->name == "f" && js->arguments == R"({"x":3})",
+              "<tool_calls> plural wrapper parses JSON body");
+    }
     // Render helpers.
     {
         // One JSON object per line inside <tools> (Qwen3's trained format), not an array.
@@ -350,8 +432,26 @@ int run_toolcall_selftest(std::string& report) {
               "qwen4 render emits <tools> block");
         check(prompt.find("<function=list_files>") != std::string::npos &&
                   prompt.find("<parameter=path>\n.\n</parameter>") != std::string::npos &&
-                  prompt.find("<tool_call>") == std::string::npos,
-              "qwen4 render uses XML <function=...> history");
+                  prompt.find("<tool_call>\n{\"name\"") == std::string::npos,
+              "qwen4 render uses XML <function=...> history (no JSON history form)");
+        // The <tools> block carries Qwen's official XML function-calling instruction.
+        check(prompt.find("# Tools\nYou have access to the following functions:\n<tools>") != std::string::npos &&
+                  prompt.find("If you choose to call a function ONLY reply in the following format with no suffix:\n"
+                              "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n"
+                              "</parameter>\n</function>\n</tool_call>") != std::string::npos,
+              "qwen4 <tools> prompt includes the XML function-calling instruction");
+        // qwen35 (Qwen3.6) gets the same XML instruction.
+        const std::string prompt35 = lb::render_chat_template("qwen35", {sys, user}, true, false,
+            R"([{"type":"function","function":{"name":"list_files","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}])");
+        check(prompt35.find("<function=example_function_name>") != std::string::npos &&
+                  prompt35.find("<parameter=example_parameter_1>") != std::string::npos,
+              "qwen35 <tools> prompt includes the XML function-calling instruction");
+        // qwen3 keeps the bare <tools> block: no instruction header.
+        const std::string prompt3 = lb::render_chat_template("qwen3", {sys, user}, true, false,
+            R"([{"type":"function","function":{"name":"list_files","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}])");
+        check(prompt3.rfind("<tools>\n", 0) == 0 && prompt3.find("# Tools") == std::string::npos &&
+                  prompt3.find("<function=example_function_name>") == std::string::npos,
+              "qwen3 <tools> prompt stays the bare block (no XML instruction)");
     }
     // Non-streaming extraction in one feed: call separated from surrounding text.
     {

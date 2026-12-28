@@ -48,7 +48,8 @@ private:
 };
 
 // Render helpers for the Qwen XML templates.
-std::string tools_block(const std::string& tools_json);  // "<tools>...</tools>\n" or ""
+std::string tools_block(const std::string& tools_json);  // "<tools>...</tools>\n" or "" (Qwen3, bare)
+std::string tools_block_xml(const std::string& tools_json);  // "# Tools ..." official XML instruction (Qwen3.6/Qwen4)
 void append_tool_calls(std::string& out, const std::vector<ToolCall>& calls);      // <tool_call> JSON blocks (Qwen3)
 void append_tool_calls_xml(std::string& out, const std::vector<ToolCall>& calls);  // <function=...> blocks (Qwen3.6/Qwen4)
 
