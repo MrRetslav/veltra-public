@@ -63,3 +63,15 @@ See `engine/engine.h`.
 
 ## C API (engine/capi.h), for JNI / python ctypes
 See `engine/capi.h`.
+
+## Tool calling (`/v1/chat/completions`)
+OpenAI-style tool calling is supported end-to-end (engine/toolcall.{h,cpp}, wired in engine/server.cpp):
+request `tools` (function definitions), `tool_choice` (`"auto"|"none"|"required"|{"type":"function","function":{"name":...}}`),
+`parallel_tool_calls`, array content parts, assistant `tool_calls` history and `role:"tool"` messages are rendered
+into the Qwen chat templates as `<tools>...</tools>`, `<tool_call>...</tool_call>` and `<tool_response>...</tool_response>`
+blocks. Model-emitted `<tool_call>` blocks are intercepted by a byte-stream state machine
+(`ToolCallStreamParser`, safe across MTP/EAGLE-3 multi-token steps, never leaks raw tags into `delta.content`):
+non-streaming responses set `message.tool_calls` (unique `call_...` ids, `arguments` stringified), `content: null`
+when only tool calls are emitted and `finish_reason: "tool_calls"`; streaming emits indexed `delta.tool_calls`
+chunks (name first, then arguments) and finishes with `finish_reason: "tool_calls"`.
+Default request-body limit is 8 MiB (env `VELTRA_BODY_MB`, range 1..256) to fit agent tool schemas/context.

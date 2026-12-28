@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "search_verifier.h"
+#include "toolcall.h"
 
 namespace lb {
 
@@ -49,7 +50,11 @@ struct ModelConfig {
     int num_full_layers() const { if (layer_full.empty()) return num_layers; int n = 0; for (auto f : layer_full) n += f; return n; }
 };
 
-struct ChatMessage { std::string role, content; };
+struct ChatMessage {
+    std::string role, content;
+    std::vector<ToolCall> tool_calls;  // assistant history: calls the model already made
+    std::string tool_call_id;          // role == "tool": id of the call being answered
+};
 
 // One image of a vision request: RGB8, already decoded (stb_image on the server side). The engine
 // smart-resizes, runs the vision tower and substitutes the embeddings at the <|image_pad|> positions.
@@ -190,7 +195,8 @@ public:
 
     virtual std::vector<int> encode(const std::string& text, bool add_special = false) const = 0;
     virtual std::string decode(const std::vector<int>& ids) const = 0;
-    virtual std::vector<int> apply_chat_template(const std::vector<ChatMessage>& msgs, bool add_generation_prompt = true) const = 0;
+    virtual std::vector<int> apply_chat_template(const std::vector<ChatMessage>& msgs, bool add_generation_prompt = true,
+                                                 const std::string& tools_json = "") const = 0;
 
     // Single sequence at a time (the engine owns one KV-cache); not thread-safe.
     virtual GenStats generate(const std::vector<int>& prompt, const GenOptions& opt, const TokenCallback& cb) = 0;

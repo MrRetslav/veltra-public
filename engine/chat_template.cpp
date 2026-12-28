@@ -1,4 +1,5 @@
 #include "chat_template.h"
+#include "toolcall.h"
 
 #include <cstdint>
 #include <cstring>
@@ -52,8 +53,9 @@ bool ends_with(const std::string& s, const char* p) {
     return s.size() >= n && s.compare(s.size() - n, n, p) == 0;
 }
 
-std::string render_qwen3(const std::vector<ChatMessage>& msgs, bool gen, bool thinking) {
-    std::string out;
+std::string render_qwen3(const std::vector<ChatMessage>& msgs, bool gen, bool thinking, const std::string& tools_json = "",
+                         bool xml_tools = false) {
+    std::string out = tools_block(tools_json);
     const long n = static_cast<long>(msgs.size());
     if (n > 0 && msgs[0].role == "system") out += "<|im_start|>system\n" + msgs[0].content + "<|im_end|>\n";
     long last_query = n - 1;
@@ -83,12 +85,16 @@ std::string render_qwen3(const std::vector<ChatMessage>& msgs, bool gen, bool th
                 content = strip_nl(content.substr(lt + 8), true, false);
             }
             if (i > last_query && (i == n - 1 || !reasoning.empty())) {
-                out += "<|im_start|>" + m.role + "\n<think>\n" + strip_nl(reasoning, true, true) + "\n</think>\n\n" +
+                out += "< |im_start|>" + m.role + "\n<think>\n" + strip_nl(reasoning, true, true) + "\n</think>\n\n" +
                        strip_nl(content, true, false);
             } else {
-                out += "<|im_start|>" + m.role + "\n" + content;
+                out += "< |im_start|>" + m.role + "\n" + content;
             }
-            out += "<|im_end|>\n";
+            if (!m.tool_calls.empty()) {
+                if (xml_tools) append_tool_calls_xml(out, m.tool_calls);
+                else append_tool_calls(out, m.tool_calls);
+            }
+            out += "< |im_end|>\n";
         } else if (m.role == "tool") {
             if (i == 0 || msgs[i - 1].role != "tool") out += "<|im_start|>user";
             out += "\n<tool_response>\n" + content + "\n</tool_response>";
@@ -102,8 +108,8 @@ std::string render_qwen3(const std::vector<ChatMessage>& msgs, bool gen, bool th
     return out;
 }
 
-std::string render_qwen2(const std::vector<ChatMessage>& msgs, bool gen) {
-    std::string out;
+std::string render_qwen2(const std::vector<ChatMessage>& msgs, bool gen, const std::string& tools_json = "") {
+    std::string out = tools_block(tools_json);
     if (!msgs.empty() && msgs[0].role == "system")
         out += "<|im_start|>system\n" + msgs[0].content + "<|im_end|>\n";
     else
@@ -112,7 +118,9 @@ std::string render_qwen2(const std::vector<ChatMessage>& msgs, bool gen) {
     for (size_t i = 0; i < n; ++i) {
         const ChatMessage& m = msgs[i];
         if (m.role == "user" || m.role == "assistant" || (m.role == "system" && i != 0)) {
-            out += "<|im_start|>" + m.role + "\n" + m.content + "<|im_end|>\n";
+            out += "< |im_start|>" + m.role + "\n" + m.content;
+            if (!m.tool_calls.empty()) append_tool_calls(out, m.tool_calls);
+            out += "< |im_end|>\n";
         } else if (m.role == "tool") {
             if (i == 0 || msgs[i - 1].role != "tool") out += "<|im_start|>user";
             out += "\n<tool_response>\n" + m.content + "\n</tool_response>";
@@ -124,13 +132,15 @@ std::string render_qwen2(const std::vector<ChatMessage>& msgs, bool gen) {
 }
 
 // Qwen3 "Instruct-2507" template (also the tiny test models): plain ChatML, NO default system prompt, NO <think> handling.
-std::string render_chatml(const std::vector<ChatMessage>& msgs, bool gen) {
-    std::string out;
+std::string render_chatml(const std::vector<ChatMessage>& msgs, bool gen, const std::string& tools_json = "") {
+    std::string out = tools_block(tools_json);
     const size_t n = msgs.size();
     for (size_t i = 0; i < n; ++i) {
         const ChatMessage& m = msgs[i];
         if (m.role == "user" || m.role == "assistant" || m.role == "system") {
-            out += "<|im_start|>" + m.role + "\n" + m.content + "<|im_end|>\n";
+            out += "< |im_start|>" + m.role + "\n" + m.content;
+            if (!m.tool_calls.empty()) append_tool_calls(out, m.tool_calls);
+            out += "< |im_end|>\n";
         } else if (m.role == "tool") {
             if (i == 0 || msgs[i - 1].role != "tool") out += "<|im_start|>user";
             out += "\n<tool_response>\n" + m.content + "\n</tool_response>";
@@ -182,25 +192,27 @@ std::string render_llama3(const std::vector<ChatMessage>& msgs, bool gen) {
 }  // namespace
 
 std::string render_chat_template(const std::string& arch, const std::vector<ChatMessage>& messages,
-                                 bool add_generation_prompt, bool enable_thinking) {
-    if (arch == "chatml") return render_chatml(messages, add_generation_prompt);
-    if (arch == "qwen3") return render_qwen3(messages, add_generation_prompt, enable_thinking);
-    // Qwen3.5 / Qwen3.6: same ChatML, but the generation prompt of the thinking mode already opens the think block (assistant, newline, <think>, newline)
-    if (arch == "qwen35") return render_qwen3(messages, add_generation_prompt, enable_thinking) + (add_generation_prompt && enable_thinking ? "<think>\n" : "");
-    // Qwen4: thinking prompt ends with `<think>` (no trailing newline); non-thinking ends with `<think></think>` (no trailing newlines)
+                                 bool add_generation_prompt, bool enable_thinking, const std::string& tools_json) {
+    if (arch == "chatml") return render_chatml(messages, add_generation_prompt, tools_json);
+    if (arch == "qwen3") return render_qwen3(messages, add_generation_prompt, enable_thinking, tools_json);
+    // Qwen3.5 / Qwen3.6: same ChatML, but the generation prompt of the thinking mode already opens the think block (assistant, newline, <think>, newline).
+    // Assistant tool calls in history use the Qwen3.6 XML <function=...> form.
+    if (arch == "qwen35") return render_qwen3(messages, add_generation_prompt, enable_thinking, tools_json, true) + (add_generation_prompt && enable_thinking ? "<think>\n" : "");
+    // Qwen4: thinking prompt ends with `<think>` (no trailing newline); non-thinking ends with `<think></think>` (no trailing newlines).
+    // Assistant tool calls in history use the XML <function=...> form.
     if (arch == "qwen4") {
-        std::string s = render_qwen3(messages, false, enable_thinking);
-        if (add_generation_prompt) s += enable_thinking ? "<|im_start|>assistant\n<think>" : "<|im_start|>assistant\n<think></think>";
+        std::string s = render_qwen3(messages, false, enable_thinking, tools_json, true);
+        if (add_generation_prompt) s += enable_thinking ? "< |im_start|>assistant\n<think>" : "< |im_start|>assistant\n<think></think>";
         return s;
     }
     if (arch == "granite") return render_granite(messages, add_generation_prompt, enable_thinking);
     if (arch == "llama") return render_llama3(messages, add_generation_prompt);
-    return render_qwen2(messages, add_generation_prompt);
+    return render_qwen2(messages, add_generation_prompt, tools_json);
 }
 
 std::vector<int> apply_chat_template(const Tokenizer& tok, const std::string& arch, const std::vector<ChatMessage>& messages,
-                                     bool add_generation_prompt, bool enable_thinking) {
-    return tok.encode(render_chat_template(arch, messages, add_generation_prompt, enable_thinking), false);
+                                     bool add_generation_prompt, bool enable_thinking, const std::string& tools_json) {
+    return tok.encode(render_chat_template(arch, messages, add_generation_prompt, enable_thinking, tools_json), false);
 }
 
 }  // namespace lb
