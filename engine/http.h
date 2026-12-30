@@ -68,14 +68,13 @@ inline constexpr size_t kMaxBodyBytes = 1024 * 1024;     // request body
 inline constexpr size_t kMaxLargeBodyBytes = 2 * 1024 * 1024;   // request body of POST /api/chats (one stored chat)
 
 // VELTRA_BODY_MB=N raises the body limit of the inference routes (/v1/chat/completions, /v1/completions)
-// to N MiB (default 8: typical agent payloads carry dozens of tool schemas plus multi-turn history,
-// and one 896px photo is ~1.5 MB base64). 1..256 MiB accepted, anything else falls back to 8.
-// Other routes keep their fixed limits.
+// to N MiB (default 1 = unchanged). Vision requests carry base64 images: one 896px photo is ~1.5 MB base64.
+// 1..256 MiB accepted, anything else falls back to 1. Other routes keep their fixed limits.
 inline size_t inference_body_bytes() {
     static const size_t bytes = [] {
         const char* e = std::getenv("VELTRA_BODY_MB");
-        const long mb = e ? std::atol(e) : 8;
-        return (mb >= 1 && mb <= 256 ? size_t(mb) : 8) * 1024 * 1024;
+        const long mb = e ? std::atol(e) : 1;
+        return (mb >= 1 && mb <= 256 ? size_t(mb) : 1) * 1024 * 1024;
     }();
     return bytes;
 }

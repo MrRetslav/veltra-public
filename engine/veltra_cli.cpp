@@ -185,11 +185,11 @@ Machine scan_machine() {
     return m;
 }
 
-bool isa_supported(const Machine& m) { return true; }  // Scalar is a real (slow) fallback, not a hard requirement.
+bool isa_supported(const Machine& m) { return m.isa != lb::Isa::Scalar; }
 
-void print_scalar_warning(const Machine& m) {
-    if (m.isa == lb::Isa::Scalar)
-        note("warning: this CPU has no AVX2/NEON: running on the scalar fallback, which is slow but functional.");
+void print_unsupported(const Machine& m) {
+    fail("this CPU is not supported: Veltra's kernels need AVX2 (x86-64) or NEON (ARM); found " +
+         (m.hw.cpu_brand.empty() ? std::string("an unknown CPU") : m.hw.cpu_brand) + ". The scalar fallback only exists for tests.");
 }
 
 // What the model file says about itself, for the model-aware defaults. Opening it maps the file and reads the header and the tensor
@@ -304,7 +304,7 @@ int cmd_tune(const std::vector<std::string>& args) {
     note("Veltra tune: hardware scan and auto-tune");
     const Machine m = scan_machine();
     print_machine(m);
-    print_scalar_warning(m);
+    if (!isa_supported(m)) { print_unsupported(m); return kUnsupported; }
     cfg::LoadStatus st;
     Config c = load_config_or_default(&st);
     c.machine = m.fp;
@@ -657,7 +657,7 @@ int cmd_setup(const std::vector<std::string>& args) {
     note("Veltra setup 1/4: hardware scan and auto-tune");
     const Machine m = scan_machine();
     print_machine(m);
-    print_scalar_warning(m);
+    if (!isa_supported(m)) { print_unsupported(m); return kUnsupported; }
     c.machine = m.fp;
     c.tuning = run_tune(m, 8.0);
     if (!save(c)) return kError;
@@ -909,7 +909,7 @@ int cmd_serve(const std::vector<std::string>& args_in, bool run) {
             return kOk;
         }
     Machine m = scan_machine();
-    print_scalar_warning(m);
+    if (!isa_supported(m)) { print_unsupported(m); return kUnsupported; }
     if (reconfigure) {
         note("Re-tuning this machine first");
         cfg::LoadStatus st;

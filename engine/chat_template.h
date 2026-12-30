@@ -6,7 +6,7 @@
 
 #include "engine.h"     // lb::ChatMessage
 #include "tokenizer.h"
-#include "toolcall.h"   // lb::ToolCall, tools_block, append_tool_calls
+#include "toolcall.h"   // lb::ToolCall
 
 namespace lb {
 
@@ -20,7 +20,7 @@ std::string render_chat_template(const std::string& arch, const std::vector<Chat
                                  const std::string& tools_json = "");
 
 // render_chat_template() followed by tok.encode() (special tokens in the text map to single ids, the
-// literal "< |begin_of_text|>" of the Llama-3 template yields the BOS id; no extra specials are added).
+// literal "<|begin_of_text|>" of the Llama-3 template yields the BOS id; no extra specials are added).
 std::vector<int> apply_chat_template(const Tokenizer& tok, const std::string& arch,
                                      const std::vector<ChatMessage>& messages, bool add_generation_prompt = true,
                                      bool enable_thinking = true, const std::string& tools_json = "");

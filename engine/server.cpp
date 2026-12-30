@@ -613,6 +613,8 @@ ChatRequest parse_chat(const Json& root, const Server& srv) {
         }
     }
     cr.parallel_tool_calls = opt_bool(root, "parallel_tool_calls").value_or(true);
+    // "none": the model is not told about the tools and its output is not parsed.
+    if (cr.tool_choice == "none") cr.tools_json.clear();
 
     cr.stream = opt_bool(root, "stream").value_or(false);
     cr.gen.search.n = static_cast<int>(opt_int(root, "search_n", 1, 16).value_or(srv.opt.search_n));
@@ -743,6 +745,12 @@ public:
           created_(static_cast<int64_t>(std::time(nullptr))),
           filter_(std::move(stops)) {}
 
+    // Turns on tool-call parsing: only for chat requests that offer tools.
+    void enable_tools(lb::ToolSchema schema, bool parallel) {
+        parser_.emplace(std::move(schema));
+        parallel_tools_ = parallel;
+    }
+
     // Engine callback. Returns false to cancel generation (client gone, or a stop string matched).
     bool on_token(std::string_view piece) {
         clear_socket_error();
@@ -762,27 +770,32 @@ public:
         return true;
     }
 
-    // Feed stop-filtered text through the <tool_call> state machine: plain text
+    // Feed stop-filtered text through the <tool_call> state machine (when tools are on): plain text
     // is emitted (buffered or as SSE delta.content), completed calls are
     // collected with unique ids and, when streaming, emitted as delta.tool_calls.
     bool emit(std::string_view text) {
         if (text.empty()) return true;
-        const lb::ToolCallStreamParser::Step s = parser_.feed(std::string(text));
-        if (!s.text.empty()) {
-            if (!stream_) {
-                text_.append(s.text);
-            } else if (!lbhttp::send_chunk(c_, sse(chunk_head() + ",\"choices\":[{\"index\":0,\"text\":" + q(s.text) +
-                                          ",\"delta\":{\"content\":" + q(s.text) + "},\"finish_reason\":null}]}"))) {
-                return false;
-            }
-        }
+        if (!parser_) return send_text(text);
+        const lb::ToolCallStreamParser::Step s = parser_->feed(std::string(text));
+        if (!send_text(s.text)) return false;
         for (const lb::ToolCall& tc : s.completed) {
             lb::ToolCall call = tc;
-            call.id = "call_" + std::to_string(++call_seq_);
+            if (!parallel_tools_ && !tool_calls_.empty()) break;
+            call.id = "call_" + id_.substr(id_.find('-') + 1) + "_" + std::to_string(++call_seq_);   // unique across turns
             tool_calls_.push_back(call);
             if (stream_ && !emit_tool_call_chunk(tool_calls_.back())) return false;
         }
         return true;
+    }
+
+    bool send_text(std::string_view text) {
+        if (text.empty()) return true;
+        if (!stream_) {
+            text_.append(text);
+            return true;
+        }
+        return lbhttp::send_chunk(c_, sse(chunk_head() + ",\"choices\":[{\"index\":0,\"text\":" + q(text) +
+                                          ",\"delta\":{\"content\":" + q(text) + "},\"finish_reason\":null}]}"));
     }
 
     // Two chunks per call: name first, then the (complete) arguments string.
@@ -802,7 +815,7 @@ public:
     // Releases text held back for stop-string matching once generation ends normally.
     bool finish_text() {
         if (!emit(filter_.flush())) return false;
-        return emit(parser_.flush());
+        return !parser_ || send_text(parser_->flush());   // past the parser: it must not hold these bytes again
     }
 
     bool has_tool_calls() const { return !tool_calls_.empty(); }
@@ -819,7 +832,8 @@ public:
             }
             tc_json += "]";
         }
-        const std::string content = text_.empty() && !tool_calls_.empty() ? "null" : q(text_);
+        const bool blank = text_.find_first_not_of(" \t\r\n") == std::string::npos;
+        const std::string content = blank && !tool_calls_.empty() ? "null" : q(text_);
         return "{\"id\":" + q(id_) + ",\"object\":\"chat.completion\",\"created\":" + itos(created_) +
                ",\"model\":" + q(model_) +
                ",\"choices\":[{\"index\":0,\"text\":" + q(text_) + ",\"message\":{\"role\":\"assistant\",\"content\":" + content +
@@ -876,7 +890,8 @@ private:
     std::string id_;
     int64_t created_;
     StopFilter filter_;
-    lb::ToolCallStreamParser parser_;
+    std::optional<lb::ToolCallStreamParser> parser_;
+    bool parallel_tools_ = true;
     std::vector<lb::ToolCall> tool_calls_;
     size_t call_seq_ = 0;
     std::string text_;  // JSON mode accumulates the plain-text completion here
@@ -892,6 +907,7 @@ void generate_and_reply(Server& srv, sock_t c, const ChatRequest& cr, const std:
                         std::unique_lock<std::timed_mutex>* gen_lock = nullptr) {
     const int prompt_tokens = static_cast<int>(prompt.size());
     Reply reply(srv, c, cr.stream, cr.stops);
+    if (!cr.raw && !cr.tools_json.empty()) reply.enable_tools(lb::tool_schema(cr.tools_json), cr.parallel_tool_calls);
     if (cr.stream && !reply.start_stream()) {
         srv.gens_cancelled++;
         log("client left before the first token");
