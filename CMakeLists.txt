@@ -61,6 +61,7 @@ set(LB_CORE_SRC
   engine/engine.cpp
   engine/tokenizer.cpp
   engine/chat_template.cpp
+  engine/toolcall.cpp
   engine/platform.cpp
   engine/backend.cpp
   engine/search.cpp

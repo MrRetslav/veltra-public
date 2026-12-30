@@ -84,6 +84,7 @@
 
 #include "hf_convert.h"
 #include "json.h"
+#include "toolcall.h"
 #include "hub.h"
 #include "platform.h"
 #include "rest_index.h"
@@ -331,6 +332,9 @@ struct ChatRequest {
     bool stream = false;
     bool raw = false;         // /v1/completions style: plain text prompt, no chat template
     std::string raw_prompt;
+    std::string tools_json;    // JSON array of function definitions, for the chat template's <tools> block
+    std::string tool_choice;   // "auto" | "none" | "required" | specific function name ("" = absent)
+    bool parallel_tool_calls = true;
 };
 
 const Json* present(const Json& o, std::string_view key) {
@@ -436,6 +440,35 @@ std::string message_text(const Json& m, std::vector<lb::PromptImage>* images) {
     throw bad_request("'content' must be a string or an array of parts");
 }
 
+// Compact serialisation of an http-Json value (for tool definitions / arguments).
+std::string json_dump(const Json& v) {
+    std::string out;
+    switch (v.kind) {
+        case Json::Kind::Null: out += "null"; break;
+        case Json::Kind::Bool: out += v.boolean ? "true" : "false"; break;
+        case Json::Kind::Number: {
+            if (v.integral) out += itos(v.integer);
+            else { char buf[40]; std::snprintf(buf, sizeof buf, "%.17g", v.number); out += buf; }
+            break;
+        }
+        case Json::Kind::String: out += lbhttp::json_quote(v.str); break;
+        case Json::Kind::Array:
+            out += "[";
+            for (size_t i = 0; i < v.items.size(); ++i) { if (i) out += ","; out += json_dump(v.items[i]); }
+            out += "]";
+            break;
+        case Json::Kind::Object:
+            out += "{";
+            for (size_t i = 0; i < v.keys.size(); ++i) {
+                if (i) out += ",";
+                out += lbhttp::json_quote(v.keys[i]) + ":" + json_dump(v.items[i]);
+            }
+            out += "}";
+            break;
+    }
+    return out;
+}
+
 ChatRequest parse_chat(const Json& root, const Server& srv) {
     if (root.kind != Json::Kind::Object) throw bad_request("the request body must be a JSON object");
 
@@ -468,7 +501,37 @@ ChatRequest parse_chat(const Json& root, const Server& srv) {
             const Json* role = present(m, "role");
             if (!role || role->kind != Json::Kind::String || role->str.empty())
                 throw bad_request("each message needs a non-empty string 'role'");
-            cr.messages.push_back(lb::ChatMessage{role->str, message_text(m, &cr.gen.images)});
+            lb::ChatMessage cm;
+            cm.role = role->str;
+            cm.content = message_text(m, &cr.gen.images);
+            if (const Json* id = present(m, "tool_call_id")) {
+                if (id->kind != Json::Kind::String) throw bad_request("'tool_call_id' must be a string");
+                cm.tool_call_id = id->str;
+            }
+            if (const Json* tc = present(m, "tool_calls")) {
+                if (tc->kind != Json::Kind::Array) throw bad_request("'tool_calls' must be an array");
+                for (const Json& call : tc->items) {
+                    if (call.kind != Json::Kind::Object) throw bad_request("each 'tool_calls' entry must be an object");
+                    const Json* fn = call.get("function");
+                    if (!fn || fn->kind != Json::Kind::Object) throw bad_request("each tool call needs a 'function' object");
+                    const Json* name = fn->get("name");
+                    if (!name || name->kind != Json::Kind::String || name->str.empty())
+                        throw bad_request("each tool call needs function.name");
+                    lb::ToolCall out;
+                    out.name = name->str;
+                    if (const Json* id = call.get("id")) {
+                        if (id->kind != Json::Kind::String) throw bad_request("tool call 'id' must be a string");
+                        out.id = id->str;
+                    }
+                    const Json* args = fn->get("arguments");
+                    if (args && args->kind == Json::Kind::String) out.arguments = args->str;
+                    else if (args && (args->kind == Json::Kind::Object || args->kind == Json::Kind::Array))
+                        out.arguments = json_dump(*args);
+                    else out.arguments = "{}";
+                    cm.tool_calls.push_back(std::move(out));
+                }
+            }
+            cr.messages.push_back(std::move(cm));
         }
     }
 
@@ -514,6 +577,44 @@ ChatRequest parse_chat(const Json& root, const Server& srv) {
         if (cr.stops.size() > kMaxStopStrings)
             throw bad_request("at most " + itos(kMaxStopStrings) + " stop strings are allowed");
     }
+
+    // Tool definitions: validate shapes, keep them as a JSON array for the <tools> template block.
+    if (const Json* tools = present(root, "tools")) {
+        if (tools->kind != Json::Kind::Array) throw bad_request("'tools' must be an array");
+        for (const Json& t : tools->items) {
+            if (t.kind != Json::Kind::Object) throw bad_request("each tool must be an object");
+            const Json* fn = t.get("function");
+            if (!fn || fn->kind != Json::Kind::Object) throw bad_request("each tool needs a 'function' object");
+            const Json* name = fn->get("name");
+            if (!name || name->kind != Json::Kind::String || name->str.empty())
+                throw bad_request("each tool needs function.name");
+            if (const Json* params = fn->get("parameters")) {
+                if (params->kind != Json::Kind::Object)
+                    throw bad_request("function.parameters must be an object (JSON schema)");
+            }
+        }
+        cr.tools_json = json_dump(*tools);
+    }
+    if (const Json* choice = present(root, "tool_choice")) {
+        if (choice->kind == Json::Kind::String) {
+            if (choice->str != "auto" && choice->str != "none" && choice->str != "required")
+                throw bad_request("'tool_choice' string must be \"auto\", \"none\" or \"required\"");
+            cr.tool_choice = choice->str;
+        } else if (choice->kind == Json::Kind::Object) {
+            const Json* type = choice->get("type");
+            const Json* fn = choice->get("function");
+            const Json* name = fn && fn->kind == Json::Kind::Object ? fn->get("name") : nullptr;
+            if (!type || type->kind != Json::Kind::String || type->str != "function" || !name ||
+                name->kind != Json::Kind::String || name->str.empty())
+                throw bad_request("'tool_choice' object must be {\"type\":\"function\",\"function\":{\"name\":...}}");
+            cr.tool_choice = name->str;
+        } else {
+            throw bad_request("'tool_choice' must be a string or an object");
+        }
+    }
+    cr.parallel_tool_calls = opt_bool(root, "parallel_tool_calls").value_or(true);
+    // "none": the model is not told about the tools and its output is not parsed.
+    if (cr.tool_choice == "none") cr.tools_json.clear();
 
     cr.stream = opt_bool(root, "stream").value_or(false);
     cr.gen.search.n = static_cast<int>(opt_int(root, "search_n", 1, 16).value_or(srv.opt.search_n));
@@ -644,6 +745,12 @@ public:
           created_(static_cast<int64_t>(std::time(nullptr))),
           filter_(std::move(stops)) {}
 
+    // Turns on tool-call parsing: only for chat requests that offer tools.
+    void enable_tools(lb::ToolSchema schema, bool parallel) {
+        parser_.emplace(std::move(schema));
+        parallel_tools_ = parallel;
+    }
+
     // Engine callback. Returns false to cancel generation (client gone, or a stop string matched).
     bool on_token(std::string_view piece) {
         clear_socket_error();
@@ -663,6 +770,41 @@ public:
         return true;
     }
 
+    // Feed stop-filtered text through the <tool_call> state machine (when tools are on): plain text
+    // is emitted (buffered or as SSE delta.content), completed calls are
+    // collected with unique ids and, when streaming, emitted as delta.tool_calls.
+    bool emit(std::string_view text) {
+        if (text.empty()) return true;
+        if (!parser_) return send_text(text);
+        const lb::ToolCallStreamParser::Step s = parser_->feed(std::string(text));
+        if (!send_text(s.text)) return false;
+        for (const lb::ToolCall& tc : s.completed) {
+            lb::ToolCall call = tc;
+            if (!parallel_tools_ && !tool_calls_.empty()) break;
+            call.id = "call_" + id_.substr(id_.find('-') + 1) + "_" + std::to_string(++call_seq_);   // unique across turns
+            tool_calls_.push_back(call);
+            if (stream_ && !emit_tool_call_chunk(tool_calls_.back())) return false;
+        }
+        return true;
+    }
+
+    bool send_text(std::string_view text) {
+        if (text.empty()) return true;
+        if (!stream_) {
+            text_.append(text);
+            return true;
+        }
+        return lbhttp::send_chunk(c_, sse(chunk_head() + ",\"choices\":[{\"index\":0,\"text\":" + q(text) +
+                                          ",\"delta\":{\"content\":" + q(text) + "},\"finish_reason\":null}]}"));
+    }
+
+    // Two chunks per call: name first, then the (complete) arguments string.
+    bool emit_tool_call_chunk(const lb::ToolCall& call) {
+        const auto bodies = lb::tool_call_chunk_bodies(tool_calls_.size() - 1, call.id, call.name, call.arguments);
+        return lbhttp::send_chunk(c_, sse(chunk_head() + bodies.first)) &&
+               lbhttp::send_chunk(c_, sse(chunk_head() + bodies.second));
+    }
+
     // Opens an SSE response and sends the role chunk. False if the client is gone.
     bool start_stream() {
         const bool ok = lbhttp::send_sse_head(c_) &&
@@ -671,7 +813,32 @@ public:
     }
 
     // Releases text held back for stop-string matching once generation ends normally.
-    bool finish_text() { return emit(filter_.flush()); }
+    bool finish_text() {
+        if (!emit(filter_.flush())) return false;
+        return !parser_ || send_text(parser_->flush());   // past the parser: it must not hold these bytes again
+    }
+
+    bool has_tool_calls() const { return !tool_calls_.empty(); }
+
+    std::string completion_json(const std::string& finish, const std::string& usage, const std::string& timings) const {
+        std::string tc_json;
+        if (!tool_calls_.empty()) {
+            tc_json = ",\"tool_calls\":[";
+            for (size_t i = 0; i < tool_calls_.size(); ++i) {
+                if (i) tc_json += ",";
+                const lb::ToolCall& c = tool_calls_[i];
+                tc_json += "{\"id\":" + q(c.id) + ",\"type\":\"function\",\"function\":{\"name\":" + q(c.name) +
+                           ",\"arguments\":" + q(c.arguments) + "}}";
+            }
+            tc_json += "]";
+        }
+        const bool blank = text_.find_first_not_of(" \t\r\n") == std::string::npos;
+        const std::string content = blank && !tool_calls_.empty() ? "null" : q(text_);
+        return "{\"id\":" + q(id_) + ",\"object\":\"chat.completion\",\"created\":" + itos(created_) +
+               ",\"model\":" + q(model_) +
+               ",\"choices\":[{\"index\":0,\"text\":" + q(text_) + ",\"message\":{\"role\":\"assistant\",\"content\":" + content +
+               tc_json + "},\"finish_reason\":" + q(finish) + "}],\"usage\":" + usage + ",\"timings\":" + timings + "}";
+    }
 
     // Ends an SSE response: finish chunk, usage chunk, [DONE], terminating chunk.
     bool finish_stream(const std::string& finish, const std::string& usage, const std::string& timings) {
@@ -687,13 +854,6 @@ public:
         lbhttp::send_chunk(c_, sse(error_json(e)));
         lbhttp::send_chunk(c_, "data: [DONE]\n\n");
         lbhttp::send_last_chunk(c_);
-    }
-
-    std::string completion_json(const std::string& finish, const std::string& usage, const std::string& timings) const {
-        return "{\"id\":" + q(id_) + ",\"object\":\"chat.completion\",\"created\":" + itos(created_) +
-               ",\"model\":" + q(model_) +
-               ",\"choices\":[{\"index\":0,\"text\":" + q(text_) + ",\"message\":{\"role\":\"assistant\",\"content\":" + q(text_) +
-               "},\"finish_reason\":" + q(finish) + "}],\"usage\":" + usage + ",\"timings\":" + timings + "}";
     }
 
     bool client_gone() const { return client_gone_; }
@@ -714,16 +874,6 @@ private:
                ",\"model\":" + q(model_);
     }
 
-    bool emit(std::string_view text) {
-        if (text.empty()) return true;
-        if (!stream_) {
-            text_.append(text);
-            return true;
-        }
-        return lbhttp::send_chunk(c_, sse(chunk_head() + ",\"choices\":[{\"index\":0,\"text\":" + q(text) +
-                                          ",\"delta\":{\"content\":" + q(text) + "},\"finish_reason\":null}]}"));
-    }
-
     // Live progress: "x_telemetry" on an empty-delta chunk, every kTelemetryEvery tokens.
     bool send_telemetry() {
         const double elapsed = std::chrono::duration<double>(Clock::now() - first_).count();
@@ -740,7 +890,11 @@ private:
     std::string id_;
     int64_t created_;
     StopFilter filter_;
-    std::string text_;  // JSON mode accumulates the completion here
+    std::optional<lb::ToolCallStreamParser> parser_;
+    bool parallel_tools_ = true;
+    std::vector<lb::ToolCall> tool_calls_;
+    size_t call_seq_ = 0;
+    std::string text_;  // JSON mode accumulates the plain-text completion here
     int tokens_ = 0;
     bool have_first_ = false;
     Clock::time_point first_{};
@@ -753,6 +907,7 @@ void generate_and_reply(Server& srv, sock_t c, const ChatRequest& cr, const std:
                         std::unique_lock<std::timed_mutex>* gen_lock = nullptr) {
     const int prompt_tokens = static_cast<int>(prompt.size());
     Reply reply(srv, c, cr.stream, cr.stops);
+    if (!cr.raw && !cr.tools_json.empty()) reply.enable_tools(lb::tool_schema(cr.tools_json), cr.parallel_tool_calls);
     if (cr.stream && !reply.start_stream()) {
         srv.gens_cancelled++;
         log("client left before the first token");
@@ -817,7 +972,8 @@ void generate_and_reply(Server& srv, sock_t c, const ChatRequest& cr, const std:
         return;
     }
 
-    const std::string finish = (!reply.stop_hit() && st.finish_reason == "length") ? "length" : "stop";
+    const std::string finish = reply.has_tool_calls() ? "tool_calls"
+                        : (!reply.stop_hit() && st.finish_reason == "length") ? "length" : "stop";
     const int completion = st.generated_tokens > 0 ? st.generated_tokens : reply.tokens();
     const std::string usage = usage_json(prompt_tokens, completion);
     const std::string timings = timings_json(st, prompt_tokens, completion, srv.isa);
@@ -886,7 +1042,7 @@ void handle_chat(Server& srv, sock_t c, const lbhttp::Request& req) {
     std::vector<int> prompt;
     try {
         srv.engine->reset();  // every request carries its whole history; no KV-cache reuse
-        prompt = cr.raw ? srv.engine->encode(cr.raw_prompt, false) : srv.engine->apply_chat_template(cr.messages, true);
+        prompt = cr.raw ? srv.engine->encode(cr.raw_prompt, false) : srv.engine->apply_chat_template(cr.messages, true, cr.tools_json);
         if (prompt.empty()) throw bad_request("the prompt produced no tokens");
         if (srv.max_ctx > 0) {
             const int n = static_cast<int>(prompt.size());

@@ -119,10 +119,11 @@ public:
     }
     std::string decode(const std::vector<int>& ids) const override { return tok_->decode(ids, false); }
 
-    std::vector<int> apply_chat_template(const std::vector<ChatMessage>& msgs, bool add_gen) const override {
+    std::vector<int> apply_chat_template(const std::vector<ChatMessage>& msgs, bool add_gen,
+                                         const std::string& tools_json = "") const override {
         // Qwen3 thinking templates mention enable_thinking; the Instruct-2507 template (no think block) does not -> plain ChatML
         const bool plain = cfg_.arch == "qwen3" && !cfg_.chat_template.empty() && cfg_.chat_template.find("enable_thinking") == std::string::npos;
-        return lb::apply_chat_template(*tok_, plain ? "chatml" : (cfg_.hybrid() && cfg_.arch == "qwen3" ? "qwen35" : cfg_.arch), msgs, add_gen, thinking_);
+        return lb::apply_chat_template(*tok_, plain ? "chatml" : (cfg_.hybrid() && cfg_.arch == "qwen3" ? "qwen35" : cfg_.arch), msgs, add_gen, thinking_, tools_json);
     }
 
     GenStats generate(const std::vector<int>& prompt, const GenOptions& opt, const TokenCallback& cb) override {

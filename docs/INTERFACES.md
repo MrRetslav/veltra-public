@@ -63,3 +63,18 @@ See `engine/engine.h`.
 
 ## C API (engine/capi.h), for JNI / python ctypes
 See `engine/capi.h`.
+
+## Tool calling (`/v1/chat/completions`)
+OpenAI-style `tools`, assistant `tool_calls` history and `role:"tool"` messages work with the Qwen models
+(Qwen2.5, Qwen3, Qwen3.6, Qwen4). Llama and Granite prompts ignore `tools`. Tool conversations are rendered like the
+official Qwen chat templates; chats without tools render as before.
+
+- Calls come back as `message.tool_calls` (streaming: `delta.tool_calls`, name first, then the arguments) with
+  `finish_reason: "tool_calls"`.
+- Output is only parsed when the request offers tools. A block that does not parse, names an undeclared function or is
+  cut off is returned as normal text.
+- XML parameter values stay strings unless the tool's JSON schema asks for another type.
+- `tool_choice: "none"` leaves the tools out. `"required"` and a named function are **not** forced on the model
+  (they only steer the verifier when `search_n` > 1).
+- `parallel_tool_calls: false` keeps the first call.
+- Agent clients often send more than the default 1 MiB body limit: start the server with `VELTRA_BODY_MB=8`.

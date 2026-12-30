@@ -9,6 +9,7 @@
 #include "search.h"
 #include "selftest.h"
 #include "setup_selftest.h"
+#include "toolcall.h"
 
 int main(int argc, char** argv) {
     std::string model, report;
@@ -26,6 +27,7 @@ int main(int argc, char** argv) {
     f += lb::run_iq_selftest(report);
     f += lb::search_verifier_selftest(&report);
     f += veltra::run_setup_selftest(report);
+    f += lb::run_toolcall_selftest(report);
     if (!model.empty()) {
         try {
             f += lb::run_shared_prefix_selftest(model, prompt_len, steps, report);
